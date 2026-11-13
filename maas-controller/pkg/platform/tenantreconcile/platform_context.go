@@ -42,6 +42,9 @@ type PlatformContext struct {
 	ExternalOIDC *maasv1alpha1.TenantExternalOIDCConfig
 	SkipIPP      bool
 	Source       string
+	// SubscriptionIdentityMode is the controller-wide default. An explicit
+	// tenant API-keys configuration takes precedence over this value.
+	SubscriptionIdentityMode string
 }
 
 // ErrAITenantGatewayNotReady reports that a tenant's gateway reference cannot

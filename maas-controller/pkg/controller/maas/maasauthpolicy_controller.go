@@ -91,6 +91,11 @@ type MaaSAuthPolicyReconciler struct {
 	// recomputed from metadata on every request.
 	AuthzCacheTTL int64
 
+	// SubscriptionIdentityMode mirrors the maas-api rollout mode. Strict mode
+	// disables metadata caches because identity revocation is not represented in
+	// the cached request key.
+	SubscriptionIdentityMode string
+
 	// Recorder emits Kubernetes events for conflict detection warnings.
 	Recorder events.EventRecorder
 	// MaxConcurrentReconciles is the maximum number of concurrent Reconciles which can be run.
@@ -113,6 +118,24 @@ type oidcConfig struct {
 	AccessTokenPurposeClaim string
 	AccessTokenPurpose      string
 	TTL                     int
+}
+
+func (r *MaaSAuthPolicyReconciler) metadataCacheTTLForIdentity(strictIdentity bool) int64 {
+	if strictIdentity {
+		return 0
+	}
+	return max(r.MetadataCacheTTL, 0)
+}
+
+func (r *MaaSAuthPolicyReconciler) subscriptionIdentityStrictForNamespace(ctx context.Context, namespace string) bool {
+	tenant, err := fetchTenantForNamespace(ctx, r.Client, namespace)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.SubscriptionIdentityMode == subscriptionIdentityModeStrict
+		}
+		return true
+	}
+	return subscriptionIdentityModeForTenant(tenant, r.SubscriptionIdentityMode) == subscriptionIdentityModeStrict
 }
 
 // fetchTenantIdentifier fetches the tenant identifier from the tenant config in the given namespace.
@@ -587,11 +610,12 @@ func lengthPrefixedCacheKey(values ...string) string {
 // per-entry size limit, and raw API keys are never stored. Once Authorino hashes
 // keys itself (Kuadrant/authorino#706) the list is still hashed exactly once, so
 // drop the wrap when every supported RHCL ships that.
-func (r *MaaSAuthPolicyReconciler) withMetadataCache(rule map[string]any, expression string) map[string]any {
-	if r.MetadataCacheTTL > 0 {
+func (r *MaaSAuthPolicyReconciler) withMetadataCache(rule map[string]any, expression string, strictIdentity bool) map[string]any {
+	ttl := r.metadataCacheTTLForIdentity(strictIdentity)
+	if ttl > 0 {
 		rule["cache"] = map[string]any{
 			"key": map[string]any{"expression": "[" + expression + "]"},
-			"ttl": r.MetadataCacheTTL,
+			"ttl": ttl,
 		}
 	}
 	return rule
@@ -913,6 +937,13 @@ func subscriptionInfoStringHeader(jsonField string) map[string]any {
 // Gateway-level policy. Model identity is resolved dynamically via CEL on every request.
 // Guardrail response headers are the tenant catalog's selectable checks.
 func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, xAPIKeyEnabled bool, tenantID, tenantName, gatewayNamespace, gatewayName string, guardrailHeaders []guardrailHeader) map[string]any {
+	return r.buildGatewayAuthPolicySpecForIdentity(
+		oidc, xAPIKeyEnabled, tenantID, tenantName, gatewayNamespace, gatewayName, guardrailHeaders,
+		r.SubscriptionIdentityMode == subscriptionIdentityModeStrict,
+	)
+}
+
+func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpecForIdentity(oidc *oidcConfig, xAPIKeyEnabled bool, tenantID, tenantName, gatewayNamespace, gatewayName string, guardrailHeaders []guardrailHeader, strictIdentity bool) map[string]any {
 	// Construct tenant-specific maas-api service name using TenantIdentifier
 	// Default tenant (tenantID="") uses "maas-api", others use "maas-api-{tenantID}"
 	maasAPIServiceName := "maas-api"
@@ -1284,7 +1315,7 @@ allow {
 				},
 				"metrics":  false,
 				"priority": int64(0),
-			}, `auth.identity.replace("Bearer ", "")`),
+			}, `auth.identity.replace("Bearer ", "")`, strictIdentity),
 			"subscription-info": r.withMetadataCache(map[string]any{
 				// Rejected API keys carry no groups or username, so selection is skipped
 				// for them rather than left to a failing request body.
@@ -1303,7 +1334,7 @@ allow {
 				},
 				"metrics":  false,
 				"priority": int64(1),
-			}, subscriptionGatewayCacheKeyExpression()),
+			}, subscriptionGatewayCacheKeyExpression(), strictIdentity),
 		},
 		"authentication": authenticationRules,
 		"authorization":  authorizationRules,
@@ -1853,7 +1884,10 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 		subscriptionNamespace = "models-as-a-service"
 	}
 
-	spec := r.buildGatewayAuthPolicySpec(oidc, xAPIKeyEnabled, tenantID, tenantName, gatewayNamespace, gatewayName, guardrailHeaders)
+	strictIdentity := r.subscriptionIdentityStrictForNamespace(ctx, subscriptionNamespace)
+	spec := r.buildGatewayAuthPolicySpecForIdentity(
+		oidc, xAPIKeyEnabled, tenantID, tenantName, gatewayNamespace, gatewayName, guardrailHeaders, strictIdentity,
+	)
 	subscriptionHeaders, headerErr := r.subscriptionHeaderNames(ctx, subscriptionNamespace)
 	if headerErr != nil {
 		return false, headerErr

@@ -1478,8 +1478,8 @@ func TestMaaSAuthPolicyReconciler_MisidentifiedTenantDoesNotPoisonDefaultGateway
 }
 
 // TestMaaSAuthPolicyReconciler_CachingConfiguration verifies that metadata rules
-// honor the configured TTL, TTL zero disables caching, and authorization rules
-// are never cached.
+// honor the configured TTL, TTL zero and strict identity mode disable caching,
+// and authorization rules are never cached.
 func TestMaaSAuthPolicyReconciler_CachingConfiguration(t *testing.T) {
 	const (
 		modelName      = "llm"
@@ -1489,12 +1489,37 @@ func TestMaaSAuthPolicyReconciler_CachingConfiguration(t *testing.T) {
 		maasPolicyName = "policy-a"
 	)
 
-	for caseName, metadataTTL := range map[string]int64{
-		"default 60s":         60,
-		"custom 300s":         300,
-		"zero disables cache": 0,
-	} {
-		t.Run(caseName, func(t *testing.T) {
+	tests := []struct {
+		name            string
+		metadataTTL     int64
+		identityMode    string
+		wantMetadataTTL int64
+	}{
+		{
+			name:            "default 60s",
+			metadataTTL:     60,
+			wantMetadataTTL: 60,
+		},
+		{
+			name:            "custom 300s",
+			metadataTTL:     300,
+			wantMetadataTTL: 300,
+		},
+		{
+			name:            "zero disables cache",
+			metadataTTL:     0,
+			wantMetadataTTL: 0,
+		},
+		{
+			name:            "strict identity mode disables metadata caches",
+			metadataTTL:     60,
+			identityMode:    subscriptionIdentityModeStrict,
+			wantMetadataTTL: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
 			model := newMaaSModelRef(modelName, namespace, "ExternalModel", modelName)
 			route := newHTTPRoute(httpRouteName, namespace)
 			maasPolicy := newMaaSAuthPolicy(maasPolicyName, namespace, "team-a", maasv1alpha1.ModelRef{Name: modelName, Namespace: namespace})
@@ -1507,12 +1532,13 @@ func TestMaaSAuthPolicyReconciler_CachingConfiguration(t *testing.T) {
 				Build()
 
 			r := &MaaSAuthPolicyReconciler{
-				Client:           c,
-				Scheme:           scheme,
-				InfraNamespace:   "maas-system",
-				GatewayName:      "maas-default-gateway",
-				GatewayNamespace: gatewayNS,
-				MetadataCacheTTL: metadataTTL,
+				Client:                   c,
+				Scheme:                   scheme,
+				InfraNamespace:           "maas-system",
+				GatewayName:              "maas-default-gateway",
+				GatewayNamespace:         gatewayNS,
+				MetadataCacheTTL:         tc.metadataTTL,
+				SubscriptionIdentityMode: tc.identityMode,
 			}
 
 			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: maasPolicyName, Namespace: namespace}}
@@ -1532,7 +1558,7 @@ func TestMaaSAuthPolicyReconciler_CachingConfiguration(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s cache: %v", name, err)
 				}
-				if metadataTTL == 0 {
+				if tc.wantMetadataTTL == 0 {
 					if found {
 						t.Errorf("%s must not be cached with a TTL of zero: %#v", name, cache)
 					}
@@ -1541,8 +1567,8 @@ func TestMaaSAuthPolicyReconciler_CachingConfiguration(t *testing.T) {
 				if !found {
 					t.Fatalf("%s cache block missing", name)
 				}
-				if ttl, _, _ := unstructured.NestedInt64(cache, "ttl"); ttl != metadataTTL {
-					t.Errorf("%s cache.ttl = %d, want %d", name, ttl, metadataTTL)
+				if ttl, _, _ := unstructured.NestedInt64(cache, "ttl"); ttl != tc.wantMetadataTTL {
+					t.Errorf("%s cache.ttl = %d, want %d", name, ttl, tc.wantMetadataTTL)
 				}
 				if expression, _, _ := unstructured.NestedString(cache, "key", "expression"); expression == "" {
 					t.Errorf("%s cache.key.expression is empty", name)
@@ -1633,6 +1659,44 @@ func TestMaaSAuthPolicyReconciler_RemovesStaleCaches(t *testing.T) {
 				t.Errorf("stale cache at %v survived reconcile", cachePath)
 			}
 		})
+	}
+}
+
+func TestMaaSAuthPolicyReconciler_TenantIdentityModeOverridesGlobalDefault(t *testing.T) {
+	const namespace = "default"
+	tenant := &maasv1alpha1.Tenant{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.TenantInstanceName,
+			Namespace: namespace,
+		},
+		Spec: maasv1alpha1.TenantSpec{
+			APIKeys: &maasv1alpha1.TenantAPIKeysConfig{
+				SubscriptionIdentityMode: "off",
+			},
+		},
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(legacyNamespace(namespace), tenant).
+		Build()
+	r := &MaaSAuthPolicyReconciler{
+		Client:                   c,
+		Scheme:                   scheme,
+		SubscriptionIdentityMode: "strict",
+	}
+
+	if r.subscriptionIdentityStrictForNamespace(context.Background(), namespace) {
+		t.Fatal("tenant off mode must override the global strict default")
+	}
+
+	tenant.Spec.APIKeys.SubscriptionIdentityMode = "strict"
+	r.SubscriptionIdentityMode = "off"
+	if err := c.Update(context.Background(), tenant); err != nil {
+		t.Fatalf("update tenant: %v", err)
+	}
+	if !r.subscriptionIdentityStrictForNamespace(context.Background(), namespace) {
+		t.Fatal("tenant strict mode must override the global off default")
 	}
 }
 
@@ -2102,6 +2166,24 @@ func TestMaaSAuthPolicyReconciler_IdentityHeadersUpstream(t *testing.T) {
 		}
 		if !metricsEnabled {
 			t.Error("filters.identity.metrics must be true for telemetry to access identity data")
+		}
+	})
+
+	t.Run("subscription authorization leaves incarnation binding to API validation", func(t *testing.T) {
+		rego, found, err := unstructured.NestedString(
+			gwPolicy.Object,
+			"spec", "defaults", "rules", "authorization", "subscription-valid", "opa", "rego",
+		)
+		if err != nil || !found {
+			t.Fatalf("subscription-valid rego missing: found=%v err=%v", found, err)
+		}
+		for _, field := range []string{
+			"subscriptionIdentityId",
+			"subscriptionNamespace",
+		} {
+			if strings.Contains(rego, field) {
+				t.Errorf("subscription-valid rego should not compare %s locally; maas-api strict validation owns that decision, got:\n%s", field, rego)
+			}
 		}
 	})
 }
