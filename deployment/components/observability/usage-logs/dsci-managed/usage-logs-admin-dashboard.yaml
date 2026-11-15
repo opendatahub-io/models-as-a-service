@@ -659,6 +659,40 @@ spec:
                     | label_format user_id="{{.user_id}}{{if eq \"${view_by:raw}\" \"api_key\"}} ({{.key_name}}){{end}}"
                     | label_format cached_tokens=`{{ if and (eq .response_type "hit") .tokens_cached }}{{ .tokens_cached }}{{ else }}0{{ end }}`
                     | unwrap cached_tokens [$__range]))
+
+    accessLogs:
+      kind: Panel
+      spec:
+        # No display.name: Perses omits the panel header entirely when a panel
+        # has no title, leaving only the table under the "Access log" group header.
+        plugin:
+          kind: LogsTable
+          spec:
+            showTime: true
+            allowWrap: false
+            enableDetails: true
+        queries:
+          # Bare stream selector + pipeline (no unwrap/metric wrapper) so Loki
+          # returns log lines rather than series. The access-log attributes are
+          # structured metadata (the line itself is only "<code> <path>"), so
+          # line_format renders the handful of fields we want the table to show.
+          - kind: LogQuery
+            spec:
+              plugin:
+                kind: LokiLogQuery
+                spec:
+                  datasource:
+                    kind: LokiDatasource
+                    name: usage-logs-all
+                  query: >-
+                    {service_name="models-as-a-service",
+                    subscription=~"$subscription", model=~"$model"}
+                    | user_id=~"$user"
+                    | label_format api_key="{{.key_name}} ({{.user_id}})"
+                    | label_format __ak_sel="${api_key:regexliteral}"
+                    | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
+                    | __ak_keep="true"
+                    | line_format "{{default \"-\" .response_code}} | key={{default \"-\" .key_name}} ({{default \"-\" .user_id}}) | sub={{default \"-\" .subscription}} | model={{default \"-\" .model}} | tokens(prompt/completion/cached)={{default \"0\" .tokens_prompt}}/{{default \"0\" .tokens_completion}}/{{default \"0\" .tokens_cached}}"
   layouts:
     - kind: Grid
       spec:
@@ -723,6 +757,20 @@ spec:
             height: 8
             content:
               "$ref": "#/spec/panels/tokenConsumptionTable"
+
+    - kind: Grid
+      spec:
+        display:
+          collapse:
+            open: false
+          title: "Access log"
+        items:
+          - x: 0
+            "y": 0
+            width: 24
+            height: 12
+            content:
+              "$ref": "#/spec/panels/accessLogs"
 ---
 apiVersion: perses.dev/v1alpha1
 kind: PersesDatasource
