@@ -10,6 +10,7 @@ require (
 	// Test-only, used by the Authorino gateway tests (see github.com/kuadrant/authorino).
 	github.com/gogo/googleapis v1.4.1
 	github.com/google/cel-go v0.29.2
+	github.com/google/uuid v1.6.0
 	github.com/kserve/kserve v0.19.0-rc0.0.20260715171408-85065ab905e4
 	// Test-only. The gateway AuthPolicy tests use Authorino's CEL package and run its
 	// reconciler and auth pipeline in process (pkg/controller/maas/authorino_gateway_test.go).
@@ -104,7 +105,6 @@ require (
 	github.com/google/gnostic-models v0.7.1 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/pprof v0.0.0-20260402051712-545e8a4df936 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/mux v1.8.1 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 // indirect
