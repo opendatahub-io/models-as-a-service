@@ -251,6 +251,15 @@ func TestEnforceQueryMatchersLabelEndpoints(t *testing.T) {
 		require.Contains(t, query, `tenant_name="tenant-a"`)
 	})
 
+	t.Run("empty selector remains valid", func(t *testing.T) {
+		t.Parallel()
+		require.Equal(
+			t,
+			`{tenant_name="tenant-a"}`,
+			enforcedQuery(t, `{}`, []*labels.Matcher{requiredTenantMatcher()}, false),
+		)
+	})
+
 	t.Run("identity filters are rejected", func(t *testing.T) {
 		t.Parallel()
 		for _, query := range []string{"", `{app="api"}`} {
@@ -318,6 +327,15 @@ func TestEnforceQueryMatchersInvalidQuery(t *testing.T) {
 	values := url.Values{queryParam: []string{`{app="unclosed`}}
 	err := enforceQueryMatchers(values, []*labels.Matcher{requiredTenantMatcher()}, true)
 	require.ErrorIs(t, err, ErrInvalidQuery)
+}
+
+func TestEnforceQueryMatchersTerminatesDoubleHyphenAtEOF(t *testing.T) {
+	t.Parallel()
+
+	values := url.Values{queryParam: []string{"0--000"}}
+	require.NoError(t, enforceQueryMatchers(values, []*labels.Matcher{requiredTenantMatcher()}, true))
+	_, err := logqlv2.ParseExpr(paddedLogQL(values.Get(queryParam)))
+	require.NoError(t, err, "query: %s", values.Get(queryParam))
 }
 
 func TestPartitionRequiredMatchers(t *testing.T) {

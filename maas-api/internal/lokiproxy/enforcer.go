@@ -57,7 +57,7 @@ func enforceQueryMatchers(v url.Values, required []*labels.Matcher, queryEndpoin
 	}
 
 	if queryEndpoint {
-		expr, err := logqlv2.ParseExpr(paramValue)
+		expr, err := logqlv2.ParseExpr(paddedLogQL(paramValue))
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidQuery, err)
 		}
@@ -75,7 +75,7 @@ func enforceQueryMatchers(v url.Values, required []*labels.Matcher, queryEndpoin
 		// The renderer writes label-filter values without escaping, so the
 		// reparsed tree carries the raw required values. Build the expected
 		// log queries from a second copy injected with those raw values.
-		wantExpr, _ := logqlv2.ParseExpr(paramValue)
+		wantExpr, _ := logqlv2.ParseExpr(paddedLogQL(paramValue))
 		wantExpr.Walk(func(e any) {
 			if le, ok := e.(*logqlv2.LogQueryExpr); ok {
 				le.SetMatchers(combineLabelMatchers(le.Matchers(), selectorRequired))
@@ -86,7 +86,7 @@ func enforceQueryMatchers(v url.Values, required []*labels.Matcher, queryEndpoin
 		// Reparse the AST-rendered query. This also rejects raw-log binary
 		// expressions whose operands would need parentheses; the retired
 		// Python proxy rejected the same shape after injecting its user filter.
-		reparsed, err := logqlv2.ParseExpr(rewritten)
+		reparsed, err := logqlv2.ParseExpr(paddedLogQL(rewritten))
 		if err != nil {
 			return fmt.Errorf("%w: rewritten query does not parse: %w", ErrInvalidQuery, err)
 		}
@@ -118,6 +118,12 @@ func logQueryStrings(expr logqlv2.Expr) []string {
 		}
 	})
 	return out
+}
+
+// paddedLogQL prevents the LogQL lexer's double-hyphen scanning loop from
+// running forever when a valid or malformed token ends at EOF.
+func paddedLogQL(query string) string {
+	return query + " "
 }
 
 func countSelectorNodes(expr logqlv2.Expr) int {
@@ -227,6 +233,9 @@ func appendSelectorMatchers(query string, required []*labels.Matcher) (string, e
 	matchers := make([]string, 0, len(required))
 	for _, matcher := range required {
 		matchers = append(matchers, matcher.String())
+	}
+	if strings.TrimSpace(query[selector.start+1:selector.end]) == "" {
+		return query[:selector.start+1] + strings.Join(matchers, ",") + query[selector.end:], nil
 	}
 	return query[:selector.start+1] + strings.Join(matchers, ",") + "," + query[selector.start+1:], nil
 }
