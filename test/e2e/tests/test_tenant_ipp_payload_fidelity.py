@@ -213,10 +213,12 @@ def tenant_pool():
         delete_maas_auth_policy(policy, tenant_ns)
         _delete_cr("maasmodelref", llmis, namespace=tenant_ns)
         _delete_cr("llminferenceservice", llmis, namespace=tenant_ns)
-        _wait_for_cr_absent("maasmodelref", llmis, namespace=tenant_ns)
-        # LLMIS teardown can lag the default 30s CR-absent wait under parallel load.
-        _wait_for_cr_absent("llminferenceservice", llmis, namespace=tenant_ns, timeout=180)
-        cleanup_discovery_case(case)
+        try:
+            _wait_for_cr_absent("maasmodelref", llmis, namespace=tenant_ns)
+            # LLMIS teardown can lag the default 30s CR-absent wait under parallel load.
+            _wait_for_cr_absent("llminferenceservice", llmis, namespace=tenant_ns, timeout=180)
+        finally:
+            cleanup_discovery_case(case)
 
 
 class TestTenantIPPPayloadFidelity:
