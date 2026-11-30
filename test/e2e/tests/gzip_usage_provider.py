@@ -15,6 +15,11 @@ one. The provider waits STREAM_PAUSE seconds after the first event and flushes t
 stream after every event, so a test can tell a gateway that passes events on as they
 arrive from one that waits for the end of the stream.
 
+A request whose last message is LONG_PROMPT gets LONG_REPLY appended to that message: one
+sentence over and over, which gzip packs past the 100:1 where Envoy's decompressor stops
+unless it is configured otherwise. The provider answers 500 rather than send a reply that
+packs less, so a test cannot pass without having crossed that limit.
+
 Listens on port 8000, with TLS when TLS_CERT and TLS_KEY name a certificate and its key.
 """
 
@@ -30,6 +35,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOTAL_TOKENS = 2
 STREAM_PAUSE = 1.0
+# Envoy's default max_inflate_ratio. The gzip format itself cannot exceed 1032:1.
+DEFAULT_INFLATE_RATIO = 100
+LONG_PROMPT = "repeat yourself"
+LONG_REPLY = "The quick brown fox jumps over the lazy dog. " * 2048
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -49,11 +58,18 @@ class Provider(BaseHTTPRequestHandler):
             body += self.rfile.read(size)
             self.rfile.readline()  # CRLF after the chunk
 
-    def _reply(self, payload: dict, *, compress: bool) -> None:
+    def _reply(self, payload: dict, *, compress: bool, min_ratio: int = 0) -> None:
         body = json.dumps(payload).encode()
+        status = 200
         if compress:
-            body = gzip.compress(body)
-        self.send_response(200)
+            packed = gzip.compress(body)
+            if len(body) > min_ratio * len(packed):
+                body = packed
+            else:
+                status, compress = 500, False
+                error = f"the reply packs {len(body) / len(packed):.0f}:1, not over {min_ratio}:1"
+                body = json.dumps({"error": error}).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         if compress:
             self.send_header("Content-Encoding", "gzip")
@@ -121,10 +137,15 @@ class Provider(BaseHTTPRequestHandler):
                 compress=compress,
             )
             return
-        message = {"index": 0, "message": {"role": "assistant", "content": "".join(said)}, "finish_reason": "stop"}
+        content = "".join(said)
+        long = (request.get("messages") or [{}])[-1].get("content") == LONG_PROMPT
+        if long:
+            content += "\n" + LONG_REPLY
+        message = {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
         self._reply(
             {**completion, "object": "chat.completion", "choices": [message], "usage": usage},
             compress=compress,
+            min_ratio=DEFAULT_INFLATE_RATIO if long else 0,
         )
 
 

@@ -47,10 +47,12 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import pytest
 import requests
+from gzip_usage_provider import LONG_PROMPT, LONG_REPLY
 from multitenancy_helpers import (
     delete_namespace_best_effort,
     get_json_or_none,
@@ -638,6 +640,10 @@ class _Stream:
     text: str
     events: list[tuple[float, dict]]
 
+    def json(self) -> dict:
+        """The body of an answer that is not a stream, for _is_transient_gateway_response."""
+        return json.loads(self.text)
+
 
 def _stream_external_chat(
     gateway_url: str, model_namespace: str, client_model_name: str, api_key: str, *, provider_path: str
@@ -677,6 +683,11 @@ def _exhaust_budget(
     the budget was never exhausted. A fresh budget always admits the first
     request (see test_tenant_rate_limit_isolation._exhaust_until_429), so a
     429 with nothing served means the limits are not live yet.
+
+    A 404 is tried again like a transient gateway response: the route or the
+    tenant's ExtProc is still loading the model, and nothing was served or
+    streamed. One that outlasts the wait fails as itself, not as a budget
+    that was never exhausted.
     """
     served = []
     last = None
@@ -694,12 +705,14 @@ def _exhaust_budget(
         elif last.status_code == 429:
             if served:
                 break
-        elif not _is_transient_gateway_response(last):
+        elif last.status_code != 404 and not _is_transient_gateway_response(last):
             raise AssertionError(
                 f"unexpected inference response through {case['gateway_name']} "
                 f"({last.status_code}): {redact_sensitive(last.text)}"
             )
         time.sleep(1.0)
+    if last is not None and last.status_code == 404:
+        raise AssertionError(f"{case['gateway_name']} still answers 404 for {model['client_name']} after 90s")
     return served, last
 
 
@@ -811,8 +824,9 @@ class TestCompressedResponsesAreCounted:
 
     The simulator never compresses, so the model is served by
     ``gzip_usage_provider.py``, which gzips whenever it is asked to and says in
-    its answer what it was asked for and what it sent. Both tests spend the
-    same one-minute budget, so the second one may first wait for it to reset.
+    its answer what it was asked for and what it sent. The tests spend the
+    same one-minute budget, so each one after the first may first wait for it
+    to reset.
     """
 
     @pytest.fixture(scope="class")
@@ -867,18 +881,41 @@ class TestCompressedResponsesAreCounted:
         client_got = {r.headers.get("Content-Encoding") for r in served}
         assert client_got == {"gzip"}, f"client asked for gzip, got Content-Encoding: {client_got}"
 
+    def test_highly_compressible_responses_are_counted(self, shared_env, compressed_model):
+        """A completion that repeats itself inflates to more than 100 times its
+        compressed size. Envoy's decompressor stops there by default and hands
+        the token counter a truncated body, so the gateway raises that limit."""
+        case = shared_env["tenant_a"]
+        model = compressed_model["model"]
+        _require_client_name_alias(model, case)
+
+        served, limited = _exhaust_budget(
+            case,
+            model,
+            compressed_model["access"]["api_key"],
+            compressed_model["usage"]["provider_path"],
+            infer=partial(infer_external_chat, content=LONG_PROMPT),
+        )
+        assert limited is not None and limited.status_code == 429, (
+            f"{len(served)} repetitive responses of two tokens each never exhausted a {LIMITED_TOKEN_LIMIT}-token "
+            "budget: a response that inflates past 100:1 is not counted"
+        )
+        assert served, "hit 429 before any successful inference (limits not live?)"
+        for response in served:
+            said, _, reply = response.json()["choices"][0]["message"]["content"].partition("\n")
+            # The provider only sends this reply when gzip packs it past 100:1.
+            assert said == "accept-encoding=gzip content-encoding=gzip", (
+                f"the provider must be asked for gzip only and answer in it, it reported: {said!r}"
+            )
+            whole = reply == LONG_REPLY
+            assert whole, f"{len(reply)} of {len(LONG_REPLY)} bytes of the completion arrived"
+
     def test_compressed_streams_are_counted_as_they_arrive(self, shared_env, compressed_model):
         case = shared_env["tenant_a"]
         model = compressed_model["model"]
         api_key = compressed_model["access"]["api_key"]
         provider_path = compressed_model["usage"]["provider_path"]
         _require_client_name_alias(model, case)
-
-        # A stream is not retried, so a plain request rides out route propagation
-        # first. Served or limited, either answer shows the route is programmed.
-        infer_external_chat(
-            case["gateway_url"], model["namespace"], model["client_name"], api_key, provider_path=provider_path
-        )
 
         streams, limited = _exhaust_budget(case, model, api_key, provider_path, infer=_stream_external_chat)
         assert limited is not None and limited.status_code == 429, (
