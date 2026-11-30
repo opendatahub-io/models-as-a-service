@@ -108,6 +108,16 @@ func TestInformerSynced(t *testing.T) {
 	assert.InDelta(t, 2.0, findMetric(t, m, "discovery_informer_sync_timeouts_total", map[string]string{"resource": "routes"}), 1e-9)
 }
 
+func TestInformerWatchErrors(t *testing.T) {
+	m := metrics.New()
+	m.IncrInformerWatchError(metrics.ResourceGateways)
+	m.IncrInformerWatchError(metrics.ResourceGateways)
+	m.IncrInformerWatchError(metrics.ResourceRoutes)
+
+	assert.InDelta(t, 2.0, findMetric(t, m, "discovery_informer_watch_errors_total", map[string]string{"resource": "gateways"}), 1e-9)
+	assert.InDelta(t, 1.0, findMetric(t, m, "discovery_informer_watch_errors_total", map[string]string{"resource": "routes"}), 1e-9)
+}
+
 func TestAuthCacheStats_AbsentUntilSourceRegistered(t *testing.T) {
 	m := metrics.New()
 	assert.False(t, hasMetric(t, m, "discovery_auth_cache_hits_total"),

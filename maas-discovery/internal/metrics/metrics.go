@@ -42,6 +42,7 @@ type Metrics struct {
 	tenantsPartial  prometheus.Gauge
 	informerSynced  *prometheus.GaugeVec
 	syncTimeouts    *prometheus.CounterVec
+	watchErrors     *prometheus.CounterVec
 
 	authCacheMu     sync.Mutex
 	authCacheSource func() AuthCacheStats
@@ -77,6 +78,10 @@ func New() *Metrics {
 			Name: "discovery_informer_sync_timeouts_total",
 			Help: "Total number of informer initial-sync timeouts per resource family (service continues in degraded mode).",
 		}, []string{"resource"}),
+		watchErrors: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "discovery_informer_watch_errors_total",
+			Help: "Total number of informer watch errors per resource family, including errors after a successful initial sync.",
+		}, []string{"resource"}),
 	}
 
 	m.registry.MustRegister(
@@ -86,6 +91,7 @@ func New() *Metrics {
 		m.tenantsPartial,
 		m.informerSynced,
 		m.syncTimeouts,
+		m.watchErrors,
 		&authCacheCollector{m: m},
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
@@ -139,6 +145,17 @@ func (m *Metrics) IncrInformerSyncTimeout(resource string) {
 		return
 	}
 	m.syncTimeouts.WithLabelValues(resource).Inc()
+}
+
+// IncrInformerWatchError records one informer watch error for a resource
+// family. Unlike the initial-sync timeout, this counts failures of an
+// already-running watch — client-go reflectors retry internally, so a
+// persistently broken watch shows up here rather than in the synced gauges.
+func (m *Metrics) IncrInformerWatchError(resource string) {
+	if m == nil {
+		return
+	}
+	m.watchErrors.WithLabelValues(resource).Inc()
 }
 
 // Handler returns an HTTP handler exposing the registry in the Prometheus

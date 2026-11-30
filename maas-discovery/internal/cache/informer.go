@@ -146,6 +146,19 @@ func (ic *InformerCache) Start(ctx context.Context) error {
 	)
 	authPolicyInformer := entitlementFactory.ForResource(authPolicyGVR).Informer()
 
+	// Watch errors must be counted per resource family (the reflector
+	// retries internally, so a watch that breaks after the initial sync is
+	// otherwise invisible). The handler must be set before Start.
+	setWatchErrorHandler := func(inf k8scache.SharedIndexInformer, resource string) {
+		_ = inf.SetWatchErrorHandler(func(_ *k8scache.Reflector, err error) {
+			ic.log.Warn("informer watch error", "resource", resource, "error", err)
+			ic.metrics.IncrInformerWatchError(resource)
+		})
+	}
+	setWatchErrorHandler(tenantInformer, metrics.ResourceAITenants)
+	setWatchErrorHandler(gatewayInformer, metrics.ResourceGateways)
+	setWatchErrorHandler(authPolicyInformer, metrics.ResourceEntitlements)
+
 	// Route informer (OpenShift only) — provides external hostnames for gateways
 	// whose status.addresses only contain internal service names.
 	var routeInformer k8scache.SharedIndexInformer
@@ -160,6 +173,7 @@ func (ic *InformerCache) Start(ctx context.Context) error {
 			dynamicClient, 0, ic.gatewayNamespace, nil,
 		)
 		routeInformer = routeFactory.ForResource(routeGVR).Informer()
+		setWatchErrorHandler(routeInformer, metrics.ResourceRoutes)
 	}
 
 	rebuildCh := make(chan struct{}, 1)

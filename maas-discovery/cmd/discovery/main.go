@@ -100,10 +100,14 @@ func run() error {
 	if err := engine.SetTrustedProxies(nil); err != nil {
 		return fmt.Errorf("setting trusted proxies: %w", err)
 	}
+	// Prometheus must be registered before gin.Recovery so it wraps it: a
+	// handler panic unwinds through Recovery before the metrics middleware's
+	// post-handler code runs, so registering it after would never record
+	// panics as 500s.
+	engine.Use(middleware.Prometheus(m))
 	engine.Use(gin.Recovery())
 	engine.Use(middleware.RequestID())
 	engine.Use(middleware.AccessLogger(log))
-	engine.Use(middleware.Prometheus(m))
 
 	var authMiddleware []gin.HandlerFunc
 	var metricsKubeClient kubernetes.Interface

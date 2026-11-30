@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -23,8 +24,9 @@ import (
 // nonResourceURLs rule — the same convention maas-api and controller-runtime
 // use.
 const (
-	metricsAuthzVerb = "get"
-	metricsAuthzURL  = "/metrics"
+	metricsAuthzVerb   = "get"
+	metricsAuthzURL    = "/metrics"
+	metricsAuthTimeout = 5 * time.Second
 )
 
 // ServerOptions configures the standalone Prometheus metrics HTTP(S) server.
@@ -111,7 +113,14 @@ func metricsAuthFilter(log *slog.Logger, kubeClient kubernetes.Interface, next h
 			return
 		}
 
-		tr, err := kubeClient.AuthenticationV1().TokenReviews().Create(r.Context(),
+		// Bound the TokenReview/SAR round trips: the request context is
+		// only cancelled when the scraper disconnects, and an API-server
+		// hang would otherwise hold the connection open indefinitely.
+		// Matches the kubeAPITimeout used by the main auth middleware.
+		authzCtx, cancelAuthz := context.WithTimeout(r.Context(), metricsAuthTimeout)
+		defer cancelAuthz()
+
+		tr, err := kubeClient.AuthenticationV1().TokenReviews().Create(authzCtx,
 			&authv1.TokenReview{
 				Spec: authv1.TokenReviewSpec{Token: token},
 			}, metav1.CreateOptions{})
@@ -127,7 +136,7 @@ func metricsAuthFilter(log *slog.Logger, kubeClient kubernetes.Interface, next h
 			return
 		}
 
-		sar, err := kubeClient.AuthorizationV1().SubjectAccessReviews().Create(r.Context(),
+		sar, err := kubeClient.AuthorizationV1().SubjectAccessReviews().Create(authzCtx,
 			&authzv1.SubjectAccessReview{
 				Spec: authzv1.SubjectAccessReviewSpec{
 					User:   tr.Status.User.Username,

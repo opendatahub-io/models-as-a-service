@@ -82,3 +82,25 @@ func TestPrometheusMiddleware_NilMetricsIsSafe(t *testing.T) {
 	r := newTestRouter(nil)
 	doRequest(r, "/v1/tenants")
 }
+
+// TestPrometheusMiddleware_RecordsHandlerPanicAs500: the metrics middleware
+// must be registered before gin.Recovery (as main.go does) so that a handler
+// panic — converted to a 500 by Recovery — is still recorded by the metrics
+// middleware wrapping it.
+func TestPrometheusMiddleware_RecordsHandlerPanicAs500(t *testing.T) {
+	m := metrics.New()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(middleware.Prometheus(m))
+	r.Use(gin.Recovery())
+	r.GET("/v1/tenants", func(c *gin.Context) { panic("boom") })
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/tenants", nil)
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+
+	count, ok := metricValue(t, m, "discovery_request_total")
+	assert.True(t, ok, "panic request must be recorded")
+	assert.InDelta(t, 1.0, count, 1e-9)
+}
