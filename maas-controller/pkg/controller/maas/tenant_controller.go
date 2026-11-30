@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -90,6 +91,8 @@ type TenantReconciler struct {
 	// UsageLogsManifestPath is the directory containing usage-logs kustomize manifests
 	// (--usage-logs-manifest-path). The EnvoyFilter YAML is resolved from this path at reconcile time.
 	UsageLogsManifestPath string
+	// Recorder emits events on the MaasTenantConfig about its payload-processing EnvoyFilter.
+	Recorder events.EventRecorder
 }
 
 // Tenant platform pipeline — resources the TenantReconciler creates and manages on behalf of maas-api.
@@ -360,6 +363,9 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctx := context.Background()
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
+	}
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorder("maas-tenant-controller")
 	}
 
 	b := ctrl.NewControllerManagedBy(mgr).

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -193,33 +194,80 @@ func renderedPayloadProcessingEnvoyFilter(rendered []unstructured.Unstructured) 
 // praxis tenant whose IPP to praxis migration is blocked. ai-gateway-controller waits for the
 // IPP cleanup, so the legacy IPP keeps serving the tenant, and its EnvoyFilter gets the same
 // anchors and ipp response modes as an ipp tenant's. The other legacy IPP objects are left as
-// they are. Nothing applies the rendered plugins ConfigMap for this tenant, so the live one
-// decides the response modes.
+// they are.
 func renderEnvoyFilterWhileMigrationBlocked(
 	ctx context.Context,
 	log logr.Logger,
 	c client.Client,
-	reader client.Reader,
 	ef *unstructured.Unstructured,
 	params *PlatformParams,
 	gatewayRef maasv1alpha1.TenantGatewayRef,
-	cfgUID types.UID,
+	responseOff bool,
 ) (*unstructured.Unstructured, error) {
 	ippParams := *params
 	ippParams.SkipIPP = false
 	if err := resolvePayloadProcessingAnchors(ctx, log, c, gatewayRef, &ippParams); err != nil {
 		return nil, err
 	}
-	off, reason, err := resolveIPPResponseOff(ctx, reader, nil, ippParams, cfgUID, true)
-	if err != nil {
-		return nil, fmt.Errorf("resolve ipp response processing: %w", err)
-	}
-	ippParams.IPPResponseOff = off
-	log.V(1).Info("Rendering the legacy payload-processing EnvoyFilter while migration is blocked",
-		"ippResponseOff", off, "reason", reason)
+	ippParams.IPPResponseOff = responseOff
 	if err := patchResource(log, ef, ippParams); err != nil {
 		return nil, err
 	}
 	params.KuadrantDetectionWarning = ippParams.KuadrantDetectionWarning
 	return ef, nil
+}
+
+// IPPEnvoyFilterState is the tenant's payload-processing EnvoyFilter as a reconcile left it,
+// for the IPPResponseModesApplied condition.
+type IPPEnvoyFilterState struct {
+	// Name is the EnvoyFilter; empty when the tenant has none that maas-controller applies.
+	Name types.NamespacedName
+	// Unmanaged reports opendatahub.io/managed=false on the live EnvoyFilter, which
+	// ApplyRendered leaves as it is, ipp response modes and filter order included.
+	Unmanaged bool
+	// ResponseOff and Reason are the ipp response decision the reconcile rendered.
+	ResponseOff bool
+	Reason      string
+}
+
+// inspectIPPEnvoyFilter reports on the tenant's payload-processing EnvoyFilter in resources
+// before they are applied. A praxis tenant has none, and one controlled by another owner is
+// skipped by ApplyRendered as well; both report an empty Name. A failed read is logged and
+// returns nil, which leaves the condition as it is rather than failing the reconcile.
+func inspectIPPEnvoyFilter(
+	ctx context.Context,
+	log logr.Logger,
+	reader client.Reader,
+	resources []unstructured.Unstructured,
+	params PlatformParams,
+	responseOff bool,
+	reason string,
+	cfgUID types.UID,
+) *IPPEnvoyFilterState {
+	key := types.NamespacedName{
+		Namespace: params.GatewayNamespace,
+		Name:      PayloadProcessingEnvoyFilterName(params.TenantIdentifier),
+	}
+	if !slices.ContainsFunc(resources, func(r unstructured.Unstructured) bool {
+		return r.GroupVersionKind() == GVKEnvoyFilter && r.GetNamespace() == key.Namespace && r.GetName() == key.Name
+	}) {
+		return &IPPEnvoyFilterState{}
+	}
+
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(GVKEnvoyFilter)
+	err := reader.Get(ctx, key, live)
+	switch {
+	case err != nil && !apierrors.IsNotFound(err):
+		log.Error(err, "Cannot read the payload-processing EnvoyFilter; keeping the IPPResponseModesApplied condition", "envoyFilter", key)
+		return nil
+	case err == nil && isControlledByOther(live, cfgUID):
+		return &IPPEnvoyFilterState{}
+	}
+	return &IPPEnvoyFilterState{
+		Name:        key,
+		Unmanaged:   err == nil && isUnmanaged(live),
+		ResponseOff: responseOff,
+		Reason:      reason,
+	}
 }

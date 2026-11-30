@@ -379,6 +379,19 @@ maas-controller also sets the `ext_proc.ipp` response modes in the tenant's `pay
     kubectl annotate envoyfilter payload-processing -n "${GATEWAY_NAMESPACE}" opendatahub.io/managed-
     ```
 
+- If you created a route-level EnvoyFilter that turns `ipp` response processing off instead (the published workaround names it `ipp-response-off`), delete it after upgrading, and before moving to 3.6: its request modes are those of the 3.5 IPP.
+
+    ```bash
+    kubectl delete envoyfilter ipp-response-off -n "${GATEWAY_NAMESPACE}"
+    ```
+
+- maas-controller reports the response modes in the [`IPPResponseModesApplied`](../reference/crds/tenant.md#ippresponsemodesapplied) condition on the `MaasTenantConfig`. It is `False` with reason `EnvoyFilterUnmanaged` while the EnvoyFilter has `opendatahub.io/managed=false`. After you remove the annotation, the next reconcile, within 5 minutes, sets the modes and the condition turns `True`. For the default tenant:
+
+    ```bash
+    kubectl get maastenantconfig default-tenant -n models-as-a-service \
+      -o jsonpath='{.status.conditions[?(@.type=="IPPResponseModesApplied")]}'
+    ```
+
 maas-controller stamps the ConfigMap with `opendatahub.io/managed=false` so it keeps your edits. To reset it to product defaults once, or to have the controller own it continuously:
 
 ```bash

@@ -31,6 +31,7 @@ import pytest
 from multitenancy_helpers import (
     GATEWAY_NAMESPACE,
     PAYLOAD_PROCESSING_TYPE_IPP,
+    TENANT_CR_NAME,
     _oc_run,
     bootstrap_aitenant_tenant,
     cleanup_discovery_case,
@@ -132,6 +133,19 @@ def _renders(envoyfilter: str, want: dict[str, str]) -> bool:
     return bool(modes) and all(mode == want for mode in modes)
 
 
+def _ipp_condition_reason(namespace: str) -> str | None:
+    """The reason of the tenant's IPPResponseModesApplied condition."""
+    tenant = get_json_or_none("maastenantconfig", TENANT_CR_NAME, namespace) or {}
+    for condition in (tenant.get("status") or {}).get("conditions") or []:
+        if condition.get("type") == "IPPResponseModesApplied":
+            return condition.get("reason")
+    return None
+
+
+def _reports(namespace: str, reason: str) -> bool:
+    return _ipp_condition_reason(namespace) == reason
+
+
 def _set_ipp_config(configmap: str, config: str) -> None:
     patch = json.dumps({"data": {IPP_CONFIG_KEY: config}})
     result = _oc_run(["patch", "configmap", configmap, "-n", GATEWAY_NAMESPACE, "--type=merge", "-p", patch])
@@ -230,6 +244,8 @@ class TestTenantIPPPayloadFidelity:
             f"{tenant_pool.envoyfilter}: ipp response modes {_ipp_response_modes(tenant_pool.envoyfilter)}, "
             f"expected {IPP_RESPONSE_OFF}"
         )
+        wait_until(lambda: _reports(tenant_pool.namespace, "ResponseProcessingOff"), RENDER_TIMEOUT,
+                   f"{TENANT_CR_NAME} in {tenant_pool.namespace} did not report ResponseProcessingOff")
 
     def test_large_completions_round_trip(self, tenant_pool):
         """470 KB non-streaming completions, several EPP chunks each, come back byte for byte."""
@@ -257,7 +273,11 @@ class TestTenantIPPPayloadFidelity:
         try:
             wait_until(lambda: _renders(tenant_pool.envoyfilter, IPP_RESPONSE_ON), RENDER_TIMEOUT,
                        f"{tenant_pool.envoyfilter} kept ipp off the response path with a response plugin")
+            wait_until(lambda: _reports(tenant_pool.namespace, "ResponseProcessingOn"), RENDER_TIMEOUT,
+                       f"{TENANT_CR_NAME} in {tenant_pool.namespace} did not report ResponseProcessingOn")
         finally:
             _set_ipp_config(tenant_pool.plugins_configmap, original)
         wait_until(lambda: _renders(tenant_pool.envoyfilter, IPP_RESPONSE_OFF), RENDER_TIMEOUT,
                    f"{tenant_pool.envoyfilter} kept ipp on the response path after the plugin was removed")
+        wait_until(lambda: _reports(tenant_pool.namespace, "ResponseProcessingOff"), RENDER_TIMEOUT,
+                   f"{TENANT_CR_NAME} in {tenant_pool.namespace} did not report ResponseProcessingOff again")
