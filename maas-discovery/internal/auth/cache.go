@@ -175,7 +175,17 @@ func (c *ReviewCache) Review(ctx context.Context, token string) (AuthResult, err
 	// authenticated the token — and is only ever used to shorten the TTL.
 	// A present-but-unparseable exp claim cannot bound the decision's
 	// validity, so caching is skipped for it (ttl 0 below).
-	exp, hasExp, expErr := tokenExpiry(token)
+	// The claim only bounds decisions for tokens the API server
+	// authenticated. A rejected token — e.g. an expired JWT, whose exp is
+	// necessarily in the past — must still be negative-cached: applying the
+	// cap to it would disable the negative cache entirely and let a client
+	// replaying one expired token re-trigger a TokenReview per request.
+	var exp time.Time
+	var hasExp bool
+	var expErr error
+	if result.Authenticated {
+		exp, hasExp, expErr = tokenExpiry(token)
+	}
 
 	c.mu.Lock()
 	// Re-sample the clock after the delegate returned: an entry's lifetime

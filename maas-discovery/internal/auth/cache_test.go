@@ -474,11 +474,15 @@ type slowReviewer struct {
 	clk     *fakeClock
 	latency time.Duration
 	calls   int
+	reject  bool
 }
 
 func (s *slowReviewer) Review(_ context.Context, _ string) (auth.AuthResult, error) {
 	s.calls++
 	s.clk.advance(s.latency)
+	if s.reject {
+		return auth.AuthResult{}, nil
+	}
 	return auth.AuthResult{Authenticated: true, Authorized: true, Username: "alice"}, nil
 }
 
@@ -541,4 +545,36 @@ func TestReviewCache_TokenExpiringDuringReviewIsNotCached(t *testing.T) {
 	_, err = cache.Review(context.Background(), token)
 	require.NoError(t, err)
 	assert.Equal(t, 2, delegate.calls, "a token that expired during the review must not be cached")
+}
+
+// TestReviewCache_ExpiredJWTIsNegativeCached: a rejected token — here an
+// expired JWT, whose exp is in the past — must still be negative-cached.
+// Applying the exp cap to unauthenticated decisions would disable the
+// negative cache for exactly the tokens most likely to be replayed, letting
+// one expired token re-trigger a TokenReview on every request.
+func TestReviewCache_ExpiredJWTIsNegativeCached(t *testing.T) {
+	clk := newFakeClock()
+	delegate := &slowReviewer{clk: clk, reject: true}
+	cache := auth.NewReviewCache(delegate, auth.ReviewCacheOptions{
+		TTL:         30 * time.Second,
+		NegativeTTL: 2 * time.Second,
+		MaxEntries:  8192,
+		Clock:       clk,
+	})
+
+	// The token expired an hour ago; the delegate (TokenReview) rejects it.
+	token := jwtWithExpiry(t, clk.now.Add(-time.Hour).Unix())
+
+	for range 5 {
+		result, err := cache.Review(context.Background(), token)
+		require.NoError(t, err)
+		assert.False(t, result.Authenticated)
+	}
+	assert.Equal(t, 1, delegate.calls, "an expired JWT must be negative-cached, not re-reviewed per request")
+
+	// After the negative TTL elapses the rejection is re-reviewed.
+	clk.advance(2 * time.Second)
+	_, err := cache.Review(context.Background(), token)
+	require.NoError(t, err)
+	assert.Equal(t, 2, delegate.calls)
 }

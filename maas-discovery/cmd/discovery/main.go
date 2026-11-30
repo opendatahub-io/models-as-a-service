@@ -57,6 +57,19 @@ func run() error {
 	authCacheMaxEntries := flag.Int("auth-cache-max-entries", 8192, "maximum cached token auth decisions (LRU eviction)")
 	flag.Parse()
 
+	// Validate the auth cache flags here rather than letting NewReviewCache
+	// panic after the informer sync: a bad value should fail fast, before
+	// anything starts.
+	if *authCacheTTL < 0 {
+		return fmt.Errorf("--auth-cache-ttl must not be negative: %s", *authCacheTTL)
+	}
+	if *authCacheTTL > 0 && *authCacheNegativeTTL <= 0 {
+		return fmt.Errorf("--auth-cache-negative-ttl must be positive when caching is enabled: %s", *authCacheNegativeTTL)
+	}
+	if *authCacheTTL > 0 && *authCacheMaxEntries <= 0 {
+		return fmt.Errorf("--auth-cache-max-entries must be positive when caching is enabled: %d", *authCacheMaxEntries)
+	}
+
 	level, err := parseLogLevel(*logLevel)
 	if err != nil {
 		return err
