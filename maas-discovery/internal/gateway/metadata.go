@@ -231,6 +231,13 @@ func servicePorts(svc map[string]any) []ServicePort {
 		if port == 0 {
 			continue
 		}
+		// OpenShift Routes only ever route TCP HTTP(S) traffic, so a
+		// non-TCP Service port (UDP, SCTP) can never be a Route backend.
+		// Excluding it here keeps it from conflicting with a TCP
+		// translation of the same frontend port during trust computation.
+		if proto, _ := portMap["protocol"].(string); proto != "" && proto != "TCP" {
+			continue
+		}
 		name, _ := portMap["name"].(string)
 		sp := ServicePort{Name: name, Port: port, TargetPort: port}
 		switch tp := portMap["targetPort"].(type) {
@@ -314,11 +321,19 @@ func listenerPodPorts(hostname string, gwServices GatewayServices, listenerPorts
 
 	// No trusted Service identified: require unanimity. A listener frontend
 	// maps to a trusted pod port only when every matching Service exposing
-	// that frontend translates it to the same pod port.
+	// that frontend resolves it to the same pod port. A translation that
+	// cannot be resolved (a named targetPort, or a malformed one) counts as
+	// a disagreement for that frontend: skipping it instead would let a
+	// foreign Service's numeric mapping win by default.
 	podPortsByFrontend := make(map[int64]map[int64]struct{})
+	unresolvableByFrontend := make(map[int64]struct{})
 	for _, entries := range gwServices {
 		for _, entry := range entries {
-			if _, isListener := listenerPorts[entry.Port]; !isListener || entry.TargetPortName != "" || entry.TargetPort <= 0 {
+			if _, isListener := listenerPorts[entry.Port]; !isListener {
+				continue
+			}
+			if entry.TargetPortName != "" || entry.TargetPort <= 0 {
+				unresolvableByFrontend[entry.Port] = struct{}{}
 				continue
 			}
 			if podPortsByFrontend[entry.Port] == nil {
@@ -327,7 +342,10 @@ func listenerPodPorts(hostname string, gwServices GatewayServices, listenerPorts
 			podPortsByFrontend[entry.Port][entry.TargetPort] = struct{}{}
 		}
 	}
-	for _, podPorts := range podPortsByFrontend {
+	for frontend, podPorts := range podPortsByFrontend {
+		if _, unresolved := unresolvableByFrontend[frontend]; unresolved {
+			continue
+		}
 		if len(podPorts) == 1 {
 			for podPort := range podPorts {
 				trusted[podPort] = struct{}{}
@@ -385,6 +403,12 @@ func routeReachesListener(info RouteHostInfo, svcPorts []ServicePort, trustedPod
 
 // gatewayListenerPorts returns the set of ports the Gateway's spec listeners
 // expose.
+// gatewayListenerPorts returns the set of frontend ports exposed by the
+// Gateway's HTTP(S)-capable spec listeners. Only HTTPS, TLS, and HTTP
+// listeners are considered — the same protocols selectBestListener accepts —
+// so a raw TCP listener's port never enters the trusted set and cannot lend
+// its backend to the published external URL. A listener with no protocol
+// defaults to HTTPS.
 func gatewayListenerPorts(spec map[string]any) map[int64]struct{} {
 	ports := make(map[int64]struct{})
 	listenersRaw, ok := spec["listeners"].([]any)
@@ -394,6 +418,13 @@ func gatewayListenerPorts(spec map[string]any) map[int64]struct{} {
 	for _, l := range listenersRaw {
 		listener, ok := l.(map[string]any)
 		if !ok {
+			continue
+		}
+		protocol := protocolHTTPS
+		if proto, ok := listener["protocol"].(string); ok && proto != "" {
+			protocol = proto
+		}
+		if protocol != protocolHTTPS && protocol != protocolTLS && protocol != protocolHTTP {
 			continue
 		}
 		if p := toInt64(listener["port"]); p != 0 {

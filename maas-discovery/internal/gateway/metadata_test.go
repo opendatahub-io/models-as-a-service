@@ -949,3 +949,97 @@ func TestExtractMetadata_RouteFallbackUnresolvableHostnameUnanimousAccepted(t *t
 	require.NoError(t, err)
 	assert.Equal(t, "https://maas.apps.example.com", meta.ExternalURL)
 }
+
+// TestExtractMetadata_RouteFallbackUnresolvableTranslationBreaksUnanimity:
+// when the hostname names no Service and one matching Service exposes a
+// named (unresolvable) targetPort for a listener frontend, that frontend
+// must not fall back to trusting the only numerically-resolved translation —
+// otherwise a foreign Service's metrics mapping wins by default.
+func TestExtractMetadata_RouteFallbackUnresolvableTranslationBreaksUnanimity(t *testing.T) {
+	gw := makeGateway(
+		[]any{httpsListener("", int64(443))},
+		[]any{readyStatus("https", int64(1))},
+		[]any{map[string]any{"value": "my-gw.gw-ns.svc.cluster.local"}},
+	)
+
+	routeHosts := map[string][]gateway.RouteHostInfo{
+		"svc-b": {{Host: "metrics.apps.example.com", Scheme: "https", Port: 443, TargetPort: 8082}},
+	}
+	gwServices := gateway.GatewayServices{
+		"svc-a": {{Name: "https", Port: 443, TargetPortName: "web"}},
+		"svc-b": {{Name: "https", Port: 443, TargetPort: 8082}},
+	}
+
+	_, err := gateway.ExtractMetadata(gw, "my-gw", "gw-ns", routeHosts, gwServices)
+	require.Error(t, err, "an unresolvable translation must break unanimity, not cede it to the metrics mapping")
+	assert.Contains(t, err.Error(), "internal service name")
+}
+
+// TestExtractMetadata_RouteFallbackNonTCPPortDoesNotConflict: OpenShift
+// Routes only route TCP HTTP(S) traffic, so a UDP Service port sharing a
+// frontend number with a TCP translation must not count as a disagreeing
+// translation — the TCP mapping stays trusted.
+func TestExtractMetadata_RouteFallbackNonTCPPortDoesNotConflict(t *testing.T) {
+	gw := makeGateway(
+		[]any{httpsListener("", int64(443))},
+		[]any{readyStatus("https", int64(1))},
+		[]any{map[string]any{"value": "my-gw.gw-ns.svc.cluster.local"}},
+	)
+
+	services := []unstructured.Unstructured{
+		makeServiceObj("svc-tcp", map[string]any{"gateway.networking.k8s.io/gateway-name": "my-gw"},
+			map[string]any{"name": "https", "port": int64(443), "targetPort": int64(8443), "protocol": "TCP"},
+		),
+		makeServiceObj("svc-udp", map[string]any{"gateway.networking.k8s.io/gateway-name": "my-gw"},
+			map[string]any{"name": "quic", "port": int64(443), "targetPort": int64(9443), "protocol": "UDP"},
+		),
+	}
+	gwServices := gateway.SelectGatewayServices(services, "my-gw")
+	// The UDP port must not appear as a routable Service port at all.
+	require.Empty(t, gwServices["svc-udp"])
+
+	routeHosts := map[string][]gateway.RouteHostInfo{
+		"svc-tcp": {{Host: "maas.apps.example.com", Scheme: "https", Port: 443, TargetPort: 8443}},
+	}
+	meta, err := gateway.ExtractMetadata(gw, "my-gw", "gw-ns", routeHosts, gwServices)
+	require.NoError(t, err)
+	assert.Equal(t, "https://maas.apps.example.com", meta.ExternalURL)
+}
+
+// TestExtractMetadata_RouteFallbackIgnoresTCPListeners: a raw TCP Gateway
+// listener's port must not enter the trusted listener set — only the
+// HTTP(S)-capable protocols selectBestListener accepts do — so a Route
+// targeting the TCP listener's backend cannot be published as the Gateway's
+// external URL.
+func TestExtractMetadata_RouteFallbackIgnoresTCPListeners(t *testing.T) {
+	tcpListener := map[string]any{"name": "tcp", "protocol": "TCP", "port": int64(8443)}
+	gw := makeGateway(
+		[]any{httpsListener("", int64(443)), tcpListener},
+		[]any{readyStatus("https", int64(1))},
+		[]any{map[string]any{"value": "my-gw.gw-ns.svc.cluster.local"}},
+	)
+
+	gwServices := gateway.GatewayServices{
+		"svc-a": {
+			{Name: "https", Port: 443, TargetPort: 443},
+			{Name: "tcp", Port: 8443, TargetPort: 8443},
+		},
+	}
+
+	// A Route to the TCP listener's pod port must be rejected even though
+	// a Service entry resolves it.
+	tcpRoute := map[string][]gateway.RouteHostInfo{
+		"svc-a": {{Host: "aaa.tcp.apps.example.com", Scheme: "https", Port: 8443, TargetPort: 8443}},
+	}
+	_, err := gateway.ExtractMetadata(gw, "my-gw", "gw-ns", tcpRoute, gwServices)
+	require.Error(t, err, "a TCP listener backend must not be published as the external URL")
+	assert.Contains(t, err.Error(), "internal service name")
+
+	// Control: the HTTPS listener's backend on the same Service still works.
+	httpsRoute := map[string][]gateway.RouteHostInfo{
+		"svc-a": {{Host: "zzz.apps.example.com", Scheme: "https", Port: 443, TargetPort: 443}},
+	}
+	meta, err := gateway.ExtractMetadata(gw, "my-gw", "gw-ns", httpsRoute, gwServices)
+	require.NoError(t, err)
+	assert.Equal(t, "https://zzz.apps.example.com", meta.ExternalURL)
+}
