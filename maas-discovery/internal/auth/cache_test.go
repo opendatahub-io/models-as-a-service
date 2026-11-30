@@ -466,3 +466,79 @@ func TestReviewCache_ConcurrentRequests(t *testing.T) {
 	tokenReviews, _ := client.counts()
 	assert.Equal(t, 1, tokenReviews, "concurrent requests must share one cached review")
 }
+
+// slowReviewer is a delegate whose review takes wall-clock time: it advances
+// the fake clock while reviewing, standing in for a TokenReview/SAR round
+// trip to the API server.
+type slowReviewer struct {
+	clk     *fakeClock
+	latency time.Duration
+	calls   int
+}
+
+func (s *slowReviewer) Review(_ context.Context, _ string) (auth.AuthResult, error) {
+	s.calls++
+	s.clk.advance(s.latency)
+	return auth.AuthResult{Authenticated: true, Authorized: true, Username: "alice"}, nil
+}
+
+// TestReviewCache_TTLMeasuredFromInsertionNotRequestStart: an entry's
+// lifetime must be measured from when the delegate's decision came back
+// (insertion), not from when the request started — a slow delegate must not
+// consume the TTL. Addresses the time-of-check/time-of-use finding: the
+// clock is read while holding the mutex on the hit path and re-sampled after
+// the delegate returns for the TTL cap and expiresAt.
+func TestReviewCache_TTLMeasuredFromInsertionNotRequestStart(t *testing.T) {
+	clk := newFakeClock()
+	delegate := &slowReviewer{clk: clk, latency: 5 * time.Second}
+	cache := auth.NewReviewCache(delegate, auth.ReviewCacheOptions{
+		TTL:         10 * time.Second,
+		NegativeTTL: 2 * time.Second,
+		MaxEntries:  8192,
+		Clock:       clk,
+	})
+
+	// First review starts at T0; the delegate's latency advances the clock
+	// to T0+5s before the decision is cached. The entry must expire at
+	// T0+15s (insertion + TTL), not T0+10s (request start + TTL).
+	_, err := cache.Review(context.Background(), "token-a")
+	require.NoError(t, err)
+	require.Equal(t, 1, delegate.calls)
+
+	// T0+12s: past request-start+TTL, still within insertion+TTL.
+	clk.advance(7 * time.Second)
+	_, err = cache.Review(context.Background(), "token-a")
+	require.NoError(t, err)
+	assert.Equal(t, 1, delegate.calls, "a slow delegate must not consume the entry's TTL")
+
+	// T0+16s: past insertion+TTL, the entry must have expired.
+	clk.advance(4 * time.Second)
+	_, err = cache.Review(context.Background(), "token-a")
+	require.NoError(t, err)
+	assert.Equal(t, 2, delegate.calls, "the entry must expire insertion+TTL after the request started")
+}
+
+// TestReviewCache_TokenExpiringDuringReviewIsNotCached: when the token's exp
+// passes while the delegate is in flight, the decision must not be cached —
+// its remaining validity is already zero at insertion time.
+func TestReviewCache_TokenExpiringDuringReviewIsNotCached(t *testing.T) {
+	clk := newFakeClock()
+	delegate := &slowReviewer{clk: clk, latency: 5 * time.Second}
+	cache := auth.NewReviewCache(delegate, auth.ReviewCacheOptions{
+		TTL:         time.Minute,
+		NegativeTTL: 2 * time.Second,
+		MaxEntries:  8192,
+		Clock:       clk,
+	})
+
+	// The token expires at T0+1s, before the delegate's 5s latency elapses.
+	token := jwtWithExpiry(t, clk.now.Add(time.Second).Unix())
+
+	_, err := cache.Review(context.Background(), token)
+	require.NoError(t, err)
+	require.Equal(t, 1, delegate.calls)
+
+	_, err = cache.Review(context.Background(), token)
+	require.NoError(t, err)
+	assert.Equal(t, 2, delegate.calls, "a token that expired during the review must not be cached")
+}

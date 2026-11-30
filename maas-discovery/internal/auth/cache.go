@@ -133,9 +133,12 @@ func (c *ReviewCache) Review(ctx context.Context, token string) (AuthResult, err
 	}
 
 	key := tokenKey(token)
-	now := c.clock.Now()
 
 	c.mu.Lock()
+	// Sample the clock while holding the mutex: a request that waits on the
+	// lock must not pass the expiry check against a timestamp sampled before
+	// its wait (CWE-367) — the entry may have expired in the meantime.
+	now := c.clock.Now()
 	if node, ok := c.entries[key]; ok {
 		if now.Before(node.entry.expiresAt) {
 			// Copy the result while holding the mutex: a concurrent
@@ -166,10 +169,6 @@ func (c *ReviewCache) Review(ctx context.Context, token string) (AuthResult, err
 		return result, nil
 	}
 
-	ttl := c.ttl
-	if !result.Authenticated || !result.Authorized {
-		ttl = c.negativeTTL
-	}
 	// The TokenReview API does not return the token's remaining lifetime,
 	// so derive it from the JWT exp claim when present. The claim is read
 	// without verification — the delegate's TokenReview already
@@ -177,43 +176,51 @@ func (c *ReviewCache) Review(ctx context.Context, token string) (AuthResult, err
 	// A present-but-unparseable exp claim cannot bound the decision's
 	// validity, so caching is skipped for it (ttl 0 below).
 	exp, hasExp, expErr := tokenExpiry(token)
+
+	c.mu.Lock()
+	// Re-sample the clock after the delegate returned: an entry's lifetime
+	// is measured from insertion, not from when the request started, so a
+	// slow delegate must not shorten it — and a token that expired while
+	// the delegate was in flight is never cached at all.
+	insertedAt := c.clock.Now()
+	ttl := c.ttl
+	if !result.Authenticated || !result.Authorized {
+		ttl = c.negativeTTL
+	}
 	switch {
 	case expErr != nil:
 		ttl = 0
 	case hasExp:
-		if until := exp.Sub(now); until < ttl {
+		if until := exp.Sub(insertedAt); until < ttl {
 			ttl = until
 		}
 	}
-	if ttl <= 0 {
-		return result, nil
-	}
-
-	c.mu.Lock()
-	if node, ok := c.entries[key]; ok {
-		// Another request may have reviewed the same token concurrently;
-		// refresh the existing entry instead of duplicating it.
-		node.entry = cacheEntry{result: result, expiresAt: now.Add(ttl)}
-		c.lru.MoveToFront(node.elem)
-	} else {
-		for c.lru.Len() >= c.maxEntries {
-			oldest := c.lru.Back()
-			if oldest == nil {
-				break
+	if ttl > 0 {
+		if node, ok := c.entries[key]; ok {
+			// Another request may have reviewed the same token concurrently;
+			// refresh the existing entry instead of duplicating it.
+			node.entry = cacheEntry{result: result, expiresAt: insertedAt.Add(ttl)}
+			c.lru.MoveToFront(node.elem)
+		} else {
+			for c.lru.Len() >= c.maxEntries {
+				oldest := c.lru.Back()
+				if oldest == nil {
+					break
+				}
+				if node, ok := oldest.Value.(*cacheKeyNode); ok {
+					c.removeLocked(node)
+					c.evictions.Add(1)
+				} else {
+					c.lru.Remove(oldest)
+				}
 			}
-			if node, ok := oldest.Value.(*cacheKeyNode); ok {
-				c.removeLocked(node)
-				c.evictions.Add(1)
-			} else {
-				c.lru.Remove(oldest)
+			node := &cacheKeyNode{
+				key:   key,
+				entry: cacheEntry{result: result, expiresAt: insertedAt.Add(ttl)},
 			}
+			node.elem = c.lru.PushFront(node)
+			c.entries[key] = node
 		}
-		node := &cacheKeyNode{
-			key:   key,
-			entry: cacheEntry{result: result, expiresAt: now.Add(ttl)},
-		}
-		node.elem = c.lru.PushFront(node)
-		c.entries[key] = node
 	}
 	c.mu.Unlock()
 
