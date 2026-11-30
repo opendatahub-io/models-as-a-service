@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -49,12 +48,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/oteljson"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
+
+//+kubebuilder:rbac:groups=loki.grafana.com,resources=application,resourceNames=logs,verbs=get;create
+//+kubebuilder:rbac:groups="",resources=secrets,resourceNames=usage-logs-tenancy-proxy-tls,verbs=delete
 
 // CleanupFinalizer was historically added to the maas-controller Deployment for coordinated
 // teardown when ODH removed MaaS. It is no longer set; this constant remains so reconciles
@@ -70,10 +71,6 @@ const usageLogsCollectorClusterRoleBindingName = "usage-collector-application-lo
 // usageLogsDsciManagedKustomizeDir is the kustomization rendered when usageLogging is false or omitted.
 const usageLogsDsciManagedKustomizeDir = "dsci-managed"
 
-// usageLogsMaaSAPILokiDatasourcePath is the Perses datasource path for the
-// maas-api read-only Loki proxy (GET /v1/logs*).
-const usageLogsMaaSAPILokiDatasourcePath = "/v1/logs"
-
 // usageLogsMaaSAPILokiCACertPath is the cluster service-ca bundle mounted in
 // every pod's service account volume; it verifies maas-api's serving cert.
 const usageLogsMaaSAPILokiCACertPath = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"
@@ -82,42 +79,13 @@ const usageLogsMaaSAPILokiCACertPath = "/var/run/secrets/kubernetes.io/serviceac
 // usage-logs LokiStack gateways when DSCI's gateway policy is restrictive.
 const usageLogsLokiAllowMaaSAPINetworkPolicyName = "usage-logs-lokistack-allow-maas-api"
 
-// usageLogsTenancyProxyDeploymentName is the Deployment for the Loki query tenancy proxy.
-const usageLogsTenancyProxyDeploymentName = "usage-logs-tenancy-proxy"
-
-// usageLogsTenancyProxyContainerName is the proxy container in the tenancy proxy Deployment.
-const usageLogsTenancyProxyContainerName = "proxy"
-
-// These names are duplicated in the usage-log Perses manifests. Keep them in
-// sync with deployment/components/observability/usage-logs/dsci-managed.
 const (
-	usageLogsUserDashboardName                = "dashboard-5-maas-usage-logs"
-	usageLogsAdminDashboardName               = "dashboard-4-maas-usage-logs-admin"
-	usageLogsMultiTenancyDatasourceName       = "usage-logs-multi-tenancy"
-	usageLogsAllDatasourceName                = "usage-logs-all"
-	usageLogsPortalUserDashboardName          = "maas-portal-usage-logs"
-	usageLogsPortalAdminDashboardName         = "maas-portal-usage-logs-admin"
-	usageLogsPortalMultiTenancyDatasourceName = "maas-portal-usage-logs-multi-tenancy"
-	usageLogsPortalAllDatasourceName          = "maas-portal-usage-logs-all"
+	usageLogsTenancyProxyServiceName   = "usage-logs-tenancy-proxy"
+	usageLogsTenancyProxyTLSSecretName = usageLogsTenancyProxyServiceName + "-tls"
+	serviceCAServiceNameAnnotation     = "service.beta.openshift.io/originating-service-name"
+	serviceCAServiceUIDAnnotation      = "service.beta.openshift.io/originating-service-uid"
+	serviceCAComponentAnnotation       = "openshift.io/owning-component"
 )
-
-const (
-	persesDatasourceCRDName = "persesdatasources.perses.dev"
-	persesDashboardCRDName  = "persesdashboards.perses.dev"
-)
-
-// usageLogsPortalCopies maps the shared usage-log Perses resources to
-// Portal-only copies. The copy names intentionally do not start with
-// "dashboard-", so the RHOAI Dashboard does not list them.
-var usageLogsPortalCopies = []struct {
-	source      string
-	destination string
-}{
-	{source: usageLogsUserDashboardName, destination: usageLogsPortalUserDashboardName},
-	{source: usageLogsAdminDashboardName, destination: usageLogsPortalAdminDashboardName},
-	{source: usageLogsMultiTenancyDatasourceName, destination: usageLogsPortalMultiTenancyDatasourceName},
-	{source: usageLogsAllDatasourceName, destination: usageLogsPortalAllDatasourceName},
-}
 
 // LifecycleReconciler watches the maas-controller Deployment. It is the sole creator of the
 // cluster-scoped Config/default anchor when the Deployment exists and is not terminating (so
@@ -132,6 +100,7 @@ var usageLogsPortalCopies = []struct {
 type LifecycleReconciler struct {
 	client.Client
 	Scheme                      *runtime.Scheme
+	APIReader                   client.Reader
 	DeploymentName              string
 	DeploymentNS                string
 	TenantSubscriptionNamespace string
@@ -141,9 +110,8 @@ type LifecycleReconciler struct {
 	ObservabilityManifestsPath  string
 	MonitoringNamespace         string
 	UsageLogsManifestPath       string
-	// InfraNamespace is where maas-api runs; the usage-logs-loki Secret is
-	// looked up there to switch the Perses datasources to the maas-api Loki
-	// proxy (see ensureUsageLogs / patchPersesDatasourceMaaSAPILoki).
+	// InfraNamespace is where the shared maas-api service runs; usage-log
+	// Perses datasources point to its read-only Loki proxy.
 	InfraNamespace        string
 	DiscoveryEnabled      bool
 	DiscoveryManifestPath string
@@ -166,9 +134,6 @@ type LifecycleReconciler struct {
 //+kubebuilder:rbac:groups=perses.dev,resources=persesdashboards;persesdatasources,verbs=get;list;watch;create;patch;delete
 //+kubebuilder:rbac:groups=opentelemetry.io,resources=opentelemetrycollectors,verbs=get;list;watch;create;patch;delete
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterrolebindings;rolebindings,verbs=get;list;watch;create;patch;delete
-//+kubebuilder:rbac:groups=loki.grafana.com,resources=application,resourceNames=logs,verbs=create;get
-//+kubebuilder:rbac:groups="",resources=pods/log,verbs=get
-//+kubebuilder:rbac:groups=security.openshift.io,resources=securitycontextconstraints,resourceNames=nonroot-v2,verbs=use
 
 func (r *LifecycleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	ctx = oteljson.IntoContext(ctx)
@@ -638,7 +603,7 @@ func (r *LifecycleReconciler) ensureUsageDashboard(ctx context.Context, log logr
 	return nil
 }
 
-// ensureUsageLogs deploys usage-log dashboards, the tenancy proxy, and related RBAC.
+// ensureUsageLogs deploys usage-log dashboards.
 // usageLogging true renders usage-logs. false and omitted render dsci-managed.
 // Objects rendered by both bundles are applied in place. Controller-owned objects
 // rendered only by the other bundle are deleted.
@@ -668,69 +633,28 @@ func (r *LifecycleReconciler) ensureUsageLogs(ctx context.Context, log logr.Logg
 		return fmt.Errorf("render inactive usage logs: %w", err)
 	}
 
-	// The maas-api Loki proxy is always enabled. Portal-only copies use that
-	// proxy while the shared resources keep their rendered LokiStack gateway /
-	// tenancy proxy defaults.
-	maasAPILoki, err := r.maasAPILokiEnabled(ctx, log)
-	if err != nil {
-		return err
-	}
-	portalCopies, err := usageLogsPortalPersesCopies(resources)
-	if err != nil {
-		return err
-	}
-	if maasAPILoki {
-		resources = append(resources, portalCopies...)
-	} else if err := r.deleteOwnedRenderedResources(ctx, log, cfg, portalCopies, "maasAPILoki"); err != nil {
-		return err
-	}
-
 	// Track if the collector is skipped due to missing CRD (CWE-863).
 	// If the OpenTelemetryCollector CRD is unavailable, we must skip the entire
 	// bundle to prevent orphaned ClusterRoleBinding from granting cluster-logging-application-write
 	// permissions to a ServiceAccount (usage-logs-collector) that anyone could then create and exploit.
 	collectorSkipped := false
-	portalDatasourceReady := make(map[string]bool)
-	portalDashboards := make(map[string]unstructured.Unstructured, 2)
-	for _, portalCopy := range portalCopies {
-		if portalCopy.GetKind() == tenantreconcile.GVKPersesDashboard.Kind {
-			portalDashboards[usageLogsPortalDatasourceName(portalCopy.GetName())] = portalCopy
-		}
-	}
 
 	for _, resource := range resources {
 		if collectorSkipped {
 			continue
 		}
 		res := resource // avoid loop variable aliasing
-		if err := patchTenancyProxyImage(&res); err != nil {
+		if err := patchPersesDatasourceURL(&res); err != nil {
 			return fmt.Errorf("patch %s %s: %w", res.GetKind(), res.GetName(), err)
 		}
-		if err := patchPersesDatasourceURL(&res); err != nil {
+		if err := patchPersesDatasourceMaaSAPILoki(&res, r.InfraNamespace); err != nil {
 			return fmt.Errorf("patch %s %s: %w", res.GetKind(), res.GetName(), err)
 		}
 		if err := patchUsageLogsLokiAllowMaaSAPINetworkPolicy(&res, r.InfraNamespace); err != nil {
 			return fmt.Errorf("patch %s %s: %w", res.GetKind(), res.GetName(), err)
 		}
-		if maasAPILoki {
-			if err := patchPersesDatasourceMaaSAPILoki(&res, r.InfraNamespace); err != nil {
-				return fmt.Errorf("patch %s %s: %w", res.GetKind(), res.GetName(), err)
-			}
-		}
 		if err := controllerutil.SetControllerReference(&cfg, &res, r.Scheme); err != nil {
 			return fmt.Errorf("set controller reference on %s %s: %w", res.GetKind(), res.GetName(), err)
-		}
-
-		if isUsageLogsPortalDatasource(&res) || isUsageLogsPortalDashboard(&res) {
-			applied, err := r.reconcileUsageLogsPortalCopy(ctx, log, cfg, &res,
-				portalDashboards, portalDatasourceReady[usageLogsPortalDatasourceName(res.GetName())])
-			if err != nil {
-				return err
-			}
-			if isUsageLogsPortalDatasource(&res) && applied {
-				portalDatasourceReady[res.GetName()] = true
-			}
-			continue
 		}
 
 		if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(&res), client.ForceOwnership, client.FieldOwner("maas-controller")); err != nil {
@@ -776,61 +700,16 @@ func (r *LifecycleReconciler) ensureUsageLogs(ctx context.Context, log logr.Logg
 		return err
 	}
 
-	return nil
-}
-
-func (r *LifecycleReconciler) reconcileUsageLogsPortalCopy(
-	ctx context.Context,
-	log logr.Logger,
-	cfg maasv1alpha1.Config,
-	res *unstructured.Unstructured,
-	portalDashboards map[string]unstructured.Unstructured,
-	datasourceReady bool,
-) (bool, error) {
-	if isUsageLogsPortalDashboard(res) && !datasourceReady {
-		log.Info("skipping Portal usage-log dashboard because its datasource was not reconciled",
-			"kind", res.GetKind(), "name", res.GetName(), "namespace", res.GetNamespace())
-		return false, nil
+	if err := r.cleanupLegacyUsageLogsTenancyProxySecret(ctx, log, cfg.UID, r.MonitoringNamespace); err != nil {
+		return err
 	}
-
-	owned, uid, resourceVersion, err := r.ensureUsageLogsPortalCopyOwnership(ctx, log, cfg.UID, res)
-	if err != nil {
-		if isOptionalAPIGroup(res.GroupVersionKind().Group) && (apimeta.IsNoMatchError(err) || apierrors.IsNotFound(err)) {
-			log.Info("skipping usage-logs resource: optional CRD not yet registered, will apply once installed",
-				"group", res.GroupVersionKind().Group, "kind", res.GetKind(),
-				"name", res.GetName(), "namespace", res.GetNamespace())
-			return false, nil
-		}
-		return false, err
-	}
-	if !owned {
-		if dashboard, ok := portalDashboards[res.GetName()]; ok {
-			if err := r.deleteOwnedRenderedResources(ctx, log, cfg,
-				[]unstructured.Unstructured{dashboard}, "maasAPILoki"); err != nil {
-				return false, err
-			}
-		}
-		return false, nil
-	}
-
-	res.SetUID(uid)
-	res.SetResourceVersion(resourceVersion)
-	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(res),
-		client.ForceOwnership, client.FieldOwner("maas-controller")); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, fmt.Errorf("apply %s %s/%s: %w",
-				res.GetKind(), res.GetNamespace(), res.GetName(), err)
-		}
-		if isOptionalAPIGroup(res.GroupVersionKind().Group) && apimeta.IsNoMatchError(err) {
-			log.Info("skipping usage-logs resource: optional CRD not yet registered, will apply once installed",
-				"group", res.GroupVersionKind().Group, "kind", res.GetKind(),
-				"name", res.GetName(), "namespace", res.GetNamespace())
-			return false, nil
-		}
-		return false, fmt.Errorf("apply %s %s/%s: %w",
-			res.GetKind(), res.GetNamespace(), res.GetName(), err)
-	}
-	return true, nil
+	return r.deleteOwnedRenderedResources(
+		ctx,
+		log,
+		cfg,
+		legacyUsageLogsTenancyProxyResources(r.MonitoringNamespace),
+		"removed Python usage-logs tenancy proxy",
+	)
 }
 
 // resourcesAbsentFrom returns objects in have whose group, version, kind,
@@ -853,128 +732,6 @@ func resourcesAbsentFrom(have, keep []unstructured.Unstructured) []unstructured.
 func renderedResourceID(obj unstructured.Unstructured) string {
 	gvk := obj.GroupVersionKind()
 	return strings.Join([]string{gvk.Group, gvk.Version, gvk.Kind, obj.GetNamespace(), obj.GetName()}, "/")
-}
-
-// usageLogsPortalPersesCopies clones the shared usage-log Perses resources.
-// Dashboard clones are rewritten to reference the cloned datasources, so the
-// copies never fall back to the shared datasources.
-func usageLogsPortalPersesCopies(resources []unstructured.Unstructured) ([]unstructured.Unstructured, error) {
-	renames := make(map[string]string, len(usageLogsPortalCopies))
-	for _, mapping := range usageLogsPortalCopies {
-		renames[mapping.source] = mapping.destination
-	}
-
-	found := make(map[string]struct{}, len(renames))
-	dashboardCopies := make([]unstructured.Unstructured, 0, 2)
-	datasourceCopies := make([]unstructured.Unstructured, 0, 2)
-	for i := range resources {
-		newName, ok := renames[resources[i].GetName()]
-		if !ok {
-			continue
-		}
-		if resources[i].GetKind() != tenantreconcile.GVKPersesDashboard.Kind &&
-			resources[i].GetKind() != tenantreconcile.GVKPersesDatasource.Kind {
-			continue
-		}
-		if _, exists := found[resources[i].GetName()]; exists {
-			return nil, fmt.Errorf("duplicate usage-log resource %s %s", resources[i].GetKind(), resources[i].GetName())
-		}
-		found[resources[i].GetName()] = struct{}{}
-
-		portalCopy := resources[i].DeepCopy()
-		portalCopy.SetName(newName)
-		if portalCopy.GetKind() == tenantreconcile.GVKPersesDashboard.Kind {
-			renameNestedNames(portalCopy.Object, renames)
-			dashboardCopies = append(dashboardCopies, *portalCopy)
-		} else {
-			if err := unstructured.SetNestedField(portalCopy.Object, newName+"-secret",
-				"spec", "config", "plugin", "spec", "proxy", "spec", "secret"); err != nil {
-				return nil, fmt.Errorf("set Portal datasource secret for %s: %w", newName, err)
-			}
-			datasourceCopies = append(datasourceCopies, *portalCopy)
-		}
-	}
-
-	for name := range renames {
-		if _, ok := found[name]; !ok {
-			return nil, fmt.Errorf("usage-log resource %s is missing from rendered manifests", name)
-		}
-	}
-	return append(datasourceCopies, dashboardCopies...), nil
-}
-
-func renameNestedNames(value any, renames map[string]string) {
-	switch typed := value.(type) {
-	case map[string]any:
-		for key, child := range typed {
-			if key == "name" {
-				if name, ok := child.(string); ok {
-					if newName, renamed := renames[name]; renamed {
-						typed[key] = newName
-					}
-				}
-			}
-			renameNestedNames(typed[key], renames)
-		}
-	case []any:
-		for _, child := range typed {
-			renameNestedNames(child, renames)
-		}
-	}
-}
-
-func isUsageLogsPortalDatasource(res *unstructured.Unstructured) bool {
-	return res.GetKind() == tenantreconcile.GVKPersesDatasource.Kind && isUsageLogsPortalDatasourceName(res.GetName())
-}
-
-func isUsageLogsPortalDatasourceName(name string) bool {
-	return name == usageLogsPortalMultiTenancyDatasourceName || name == usageLogsPortalAllDatasourceName
-}
-
-func isUsageLogsPortalDashboard(res *unstructured.Unstructured) bool {
-	return res.GetKind() == tenantreconcile.GVKPersesDashboard.Kind && usageLogsPortalDatasourceName(res.GetName()) != ""
-}
-
-func usageLogsPortalDatasourceName(name string) string {
-	switch name {
-	case usageLogsPortalUserDashboardName:
-		return usageLogsPortalMultiTenancyDatasourceName
-	case usageLogsPortalAdminDashboardName:
-		return usageLogsPortalAllDatasourceName
-	case usageLogsPortalMultiTenancyDatasourceName, usageLogsPortalAllDatasourceName:
-		return name
-	default:
-		return ""
-	}
-}
-
-// ensureUsageLogsPortalCopyOwnership creates a new copy atomically. If an object
-// with the same identity already exists, it is applied only when MaaS owns it.
-// This prevents forced SSA from taking over a foreign object with a Portal name.
-func (r *LifecycleReconciler) ensureUsageLogsPortalCopyOwnership(
-	ctx context.Context,
-	log logr.Logger,
-	configUID types.UID,
-	res *unstructured.Unstructured,
-) (bool, types.UID, string, error) {
-	created := res.DeepCopy()
-	if err := r.Create(ctx, created); err == nil {
-		return true, created.GetUID(), created.GetResourceVersion(), nil
-	} else if !apierrors.IsAlreadyExists(err) {
-		return false, "", "", fmt.Errorf("create %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
-	}
-
-	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(res.GroupVersionKind())
-	if err := r.Get(ctx, client.ObjectKeyFromObject(res), existing); err != nil {
-		return false, "", "", fmt.Errorf("get %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
-	}
-	if !isOwnedByConfigOrController(existing, configUID) {
-		log.Info("skipping unowned Portal usage-log copy",
-			"kind", res.GetKind(), "name", res.GetName(), "namespace", res.GetNamespace())
-		return false, "", "", nil
-	}
-	return true, existing.GetUID(), existing.GetResourceVersion(), nil
 }
 
 // usageLogsKustomizeDir selects the usage-logs kustomization.
@@ -1016,10 +773,11 @@ func (r *LifecycleReconciler) deleteOwnedRenderedResources(
 			continue
 		}
 
-		uid := existing.GetUID()
-		resourceVersion := existing.GetResourceVersion()
-		preconditions := client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}
-		if err := r.Delete(ctx, existing, preconditions); err != nil {
+		uid, resourceVersion := existing.GetUID(), existing.GetResourceVersion()
+		if err := r.Delete(ctx, existing, client.Preconditions{
+			UID:             &uid,
+			ResourceVersion: &resourceVersion,
+		}); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
@@ -1057,7 +815,7 @@ func isOwnedByConfigOrController(obj client.Object, configUID types.UID) bool {
 // using the datasource's deployed namespace. This allows YAML to use simple service references
 // while ensuring they work correctly in any namespace.
 func patchPersesDatasourceURL(res *unstructured.Unstructured) error {
-	if res.GetKind() != tenantreconcile.GVKPersesDatasource.Kind {
+	if res.GetKind() != "PersesDatasource" {
 		return nil
 	}
 
@@ -1092,41 +850,30 @@ func patchPersesDatasourceURL(res *unstructured.Unstructured) error {
 	return nil
 }
 
-// maasAPILokiEnabled reports whether the always-on maas-api Loki proxy can be
-// addressed. A missing InfraNamespace leaves the feature off.
-func (r *LifecycleReconciler) maasAPILokiEnabled(_ context.Context, log logr.Logger) (bool, error) {
-	if r.InfraNamespace == "" {
-		return false, nil
-	}
-	log.Info("maas-api Loki proxy enabled; Portal usage-log copies use it")
-	return true, nil
-}
-
-func usageLogsMaaSAPILokiDatasourceURL(infraNamespace string) string {
-	return fmt.Sprintf("https://maas-api.%s.svc.cluster.local:8443%s", infraNamespace, usageLogsMaaSAPILokiDatasourcePath)
-}
-
-// patchPersesDatasourceMaaSAPILoki repoints the Portal-only usage-log
-// PersesDatasources at the maas-api read-only Loki proxy. The admin datasource
-// keeps the organization-wide view; the multi-tenancy datasource appends
-// only_user=true for the caller-scoped view. The CA switches from a ConfigMap
-// bundle to the service-ca.crt file mounted in every pod, which verifies
-// maas-api's service-ca-signed serving certificate.
+// patchPersesDatasourceMaaSAPILoki repoints the usage-log Perses datasources at
+// the maas-api read-only Loki proxy.
+// usage-logs-all keeps the organization-wide (admin) view; usage-logs-multi-tenancy
+// appends only_user=true for the caller-scoped view. The CA switches from a
+// ConfigMap bundle to the service-ca.crt file mounted in every pod, which
+// verifies maas-api's service-ca-signed serving certificate.
 func patchPersesDatasourceMaaSAPILoki(res *unstructured.Unstructured, infraNamespace string) error {
-	if res.GetKind() != tenantreconcile.GVKPersesDatasource.Kind {
+	if res.GetKind() != "PersesDatasource" {
 		return nil
 	}
 
 	var onlyUser bool
 	switch res.GetName() {
-	case usageLogsPortalAllDatasourceName:
-	case usageLogsPortalMultiTenancyDatasourceName:
+	case "usage-logs-all":
+	case "usage-logs-multi-tenancy":
 		onlyUser = true
 	default:
 		return nil
 	}
 
-	url := usageLogsMaaSAPILokiDatasourceURL(infraNamespace)
+	if infraNamespace == "" {
+		return errors.New("infrastructure namespace is required for the maas-api Loki datasource URL")
+	}
+	url := fmt.Sprintf("https://maas-api.%s.svc.cluster.local:8443/v1/logs", infraNamespace)
 	if onlyUser {
 		url += "?only_user=true"
 	}
@@ -1149,6 +896,100 @@ func patchPersesDatasourceMaaSAPILoki(res *unstructured.Unstructured, infraNames
 	unstructured.RemoveNestedField(res.Object, "spec", "client", "tls", "insecureSkipVerify")
 
 	return nil
+}
+
+func (r *LifecycleReconciler) cleanupLegacyUsageLogsTenancyProxySecret(ctx context.Context, log logr.Logger, configUID types.UID, namespace string) error {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+
+	secret := &corev1.Secret{}
+	key := client.ObjectKey{Namespace: namespace, Name: usageLogsTenancyProxyTLSSecretName}
+	if err := reader.Get(ctx, key, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get legacy Secret %s/%s: %w", namespace, usageLogsTenancyProxyTLSSecretName, err)
+	}
+	if !isServiceCAGeneratedTenancyProxySecret(secret) {
+		log.V(1).Info("skipping deletion of unowned legacy TLS Secret",
+			"kind", secret.Kind, "name", secret.Name, "namespace", secret.Namespace)
+		return nil
+	}
+
+	service := &corev1.Service{}
+	serviceKey := client.ObjectKey{Namespace: namespace, Name: usageLogsTenancyProxyServiceName}
+	if err := r.Get(ctx, serviceKey, service); err != nil {
+		if apierrors.IsNotFound(err) {
+			log.V(1).Info("skipping deletion of legacy TLS Secret because its Service is absent",
+				"kind", secret.Kind, "name", secret.Name, "namespace", secret.Namespace)
+			return nil
+		}
+		return fmt.Errorf("get legacy Service %s/%s: %w", namespace, usageLogsTenancyProxyServiceName, err)
+	}
+	if !isOwnedByConfigOrController(service, configUID) {
+		log.V(1).Info("skipping deletion of legacy TLS Secret because its Service is not owned by MaaS",
+			"kind", secret.Kind, "name", secret.Name, "namespace", secret.Namespace)
+		return nil
+	}
+	if string(service.UID) != strings.TrimSpace(secret.Annotations[serviceCAServiceUIDAnnotation]) {
+		log.V(1).Info("skipping deletion of legacy TLS Secret because its Service UID does not match",
+			"kind", secret.Kind, "name", secret.Name, "namespace", secret.Namespace)
+		return nil
+	}
+
+	uid, resourceVersion := secret.UID, secret.ResourceVersion
+	err := r.Delete(ctx, secret, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
+	if apierrors.IsNotFound(err) {
+		log.V(1).Info("skipped deletion of already removed legacy TLS Secret",
+			"kind", secret.Kind, "name", secret.Name, "namespace", secret.Namespace)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("delete legacy Secret %s/%s: %w", namespace, usageLogsTenancyProxyTLSSecretName, err)
+	}
+	log.Info("deleted service-ca Secret for the removed Python usage-logs tenancy proxy",
+		"name", usageLogsTenancyProxyTLSSecretName, "namespace", namespace)
+	return nil
+}
+
+func isServiceCAGeneratedTenancyProxySecret(secret *corev1.Secret) bool {
+	return secret.Type == corev1.SecretTypeTLS &&
+		secret.Annotations[serviceCAServiceNameAnnotation] == usageLogsTenancyProxyServiceName &&
+		strings.TrimSpace(secret.Annotations[serviceCAServiceUIDAnnotation]) != "" &&
+		secret.Annotations[serviceCAComponentAnnotation] == "service-ca"
+}
+
+func legacyUsageLogsTenancyProxyResources(namespace string) []unstructured.Unstructured {
+	objects := []struct {
+		apiVersion string
+		kind       string
+		name       string
+		namespace  string
+	}{
+		{"apps/v1", "Deployment", "usage-logs-tenancy-proxy", namespace},
+		{"v1", "Service", "usage-logs-tenancy-proxy", namespace},
+		{"v1", "ServiceAccount", "usage-tenancy-proxy", namespace},
+		{"v1", "ConfigMap", "usage-tenancy-proxy-source", namespace},
+		{"v1", "ConfigMap", "usage-logs-tenancy-proxy-ca-bundle", namespace},
+		{"rbac.authorization.k8s.io/v1", "ClusterRole", "usage-tenancy-proxy", ""},
+		{"rbac.authorization.k8s.io/v1", "ClusterRoleBinding", "usage-tenancy-proxy", ""},
+		{"rbac.authorization.k8s.io/v1", "RoleBinding", "usage-tenancy-proxy-scc-nonroot-v2", namespace},
+		{"networking.k8s.io/v1", "NetworkPolicy", "usage-tenancy-proxy-allow-perses", namespace},
+		{"networking.k8s.io/v1", "NetworkPolicy", "usage-tenancy-proxy-egress-restrict", namespace},
+	}
+
+	resources := make([]unstructured.Unstructured, 0, len(objects))
+	for _, object := range objects {
+		resource := unstructured.Unstructured{}
+		resource.SetAPIVersion(object.apiVersion)
+		resource.SetKind(object.kind)
+		resource.SetNamespace(object.namespace)
+		resource.SetName(object.name)
+		resources = append(resources, resource)
+	}
+	return resources
 }
 
 func patchUsageLogsLokiAllowMaaSAPINetworkPolicy(res *unstructured.Unstructured, infraNamespace string) error {
@@ -1192,40 +1033,6 @@ func patchUsageLogsLokiAllowMaaSAPINetworkPolicy(res *unstructured.Unstructured,
 		return fmt.Errorf("set maas-api Loki ingress rules: %w", err)
 	}
 	return nil
-}
-
-// patchTenancyProxyImage sets the tenancy-proxy container image to RELATED_IMAGE_ODH_PYTHON_312_IMAGE
-// if configured, otherwise uses DefaultUsageLogsTenancyProxyImage. This enables disconnected deployments
-// to mirror the image while maintaining a code-defined default.
-func patchTenancyProxyImage(res *unstructured.Unstructured) error {
-	if res.GetKind() != "Deployment" || res.GetName() != usageLogsTenancyProxyDeploymentName {
-		return nil
-	}
-
-	image := os.Getenv("RELATED_IMAGE_ODH_PYTHON_312_IMAGE")
-	if image == "" {
-		image = DefaultUsageLogsTenancyProxyImage
-	}
-
-	containers, found, err := unstructured.NestedSlice(res.Object, "spec", "template", "spec", "containers")
-	if err != nil {
-		return fmt.Errorf("read containers in deployment: %w", err)
-	}
-	if !found {
-		return errors.New("containers not found in usage-logs-tenancy-proxy deployment")
-	}
-
-	for i, c := range containers {
-		cm, ok := c.(map[string]any)
-		if !ok || cm["name"] != usageLogsTenancyProxyContainerName {
-			continue
-		}
-		cm["image"] = image
-		containers[i] = cm
-		return unstructured.SetNestedSlice(res.Object, containers, "spec", "template", "spec", "containers")
-	}
-
-	return errors.New("proxy container not found in usage-logs-tenancy-proxy deployment")
 }
 
 // tenantsHealthReason enumerates reasons used for ConfigConditionTenantsHealthy.
@@ -1440,34 +1247,6 @@ func formatTenantList(tenants []string, maxItems int) string {
 	return strings.Join(tenants[:maxItems], ", ") + fmt.Sprintf(" (and %d more)", len(tenants)-maxItems)
 }
 
-// enqueueLokiReadSecret schedules the lifecycle reconcile when the Secret that
-// switches the shared Perses datasources changes in the infrastructure namespace.
-func (r *LifecycleReconciler) enqueueLokiReadSecret(_ context.Context, obj client.Object) []reconcile.Request {
-	if r.InfraNamespace == "" || obj.GetNamespace() != r.InfraNamespace || obj.GetName() != tenantreconcile.LokiReadSecretName {
-		return nil
-	}
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{
-		Namespace: r.DeploymentNS,
-		Name:      r.DeploymentName,
-	}}}
-}
-
-func (r *LifecycleReconciler) enqueueSelf(_ context.Context, _ client.Object) []reconcile.Request {
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{
-		Namespace: r.DeploymentNS,
-		Name:      r.DeploymentName,
-	}}}
-}
-
-func (r *LifecycleReconciler) isUsageLogsPortalDatasource(obj client.Object) bool {
-	return obj.GetNamespace() == r.MonitoringNamespace && isUsageLogsPortalDatasourceName(obj.GetName())
-}
-
-func (r *LifecycleReconciler) isUsageLogsPortalDashboardWatch(obj client.Object) bool {
-	return obj.GetNamespace() == r.MonitoringNamespace &&
-		(obj.GetName() == usageLogsPortalUserDashboardName || obj.GetName() == usageLogsPortalAdminDashboardName)
-}
-
 // SetupWithManager registers the lifecycle controller and its platform resource watches.
 func (r *LifecycleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	selfOnly := predicate.NewPredicateFuncs(func(o client.Object) bool {
@@ -1486,12 +1265,8 @@ func (r *LifecycleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// (ensureDefaultAITenantReferencesConfig) and the cross-tenant health
 	// aggregation (syncTenantsHealth) stay current.
 
-	controllerBuilder := ctrl.NewControllerManagedBy(mgr).
+	return ctrl.NewControllerManagedBy(mgr).
 		For(&appsv1.Deployment{}, builder.WithPredicates(selfOnly)).
-		Watches(
-			&corev1.Secret{},
-			handler.EnqueueRequestsFromMapFunc(r.enqueueLokiReadSecret),
-		).
 		Watches(
 			&maasv1alpha1.Config{},
 			handler.EnqueueRequestsFromMapFunc(func(_ context.Context, _ client.Object) []reconcile.Request {
@@ -1590,59 +1365,8 @@ func (r *LifecycleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 				return o.GetName() == discoveryDeploymentName && o.GetNamespace() == discoveryNS
 			})),
-		)
-
-	persesWatches := []struct {
-		gvk     schema.GroupVersionKind
-		crdName string
-		matches func(client.Object) bool
-	}{
-		{
-			gvk:     tenantreconcile.GVKPersesDatasource,
-			crdName: persesDatasourceCRDName,
-			matches: r.isUsageLogsPortalDatasource,
-		},
-		{
-			gvk:     tenantreconcile.GVKPersesDashboard,
-			crdName: persesDashboardCRDName,
-			matches: r.isUsageLogsPortalDashboardWatch,
-		},
-	}
-
-	persesCRDsInstalled := make([]bool, len(persesWatches))
-	for index, persesWatch := range persesWatches {
-		persesCRDsInstalled[index] = crdExists(context.Background(), mgr.GetAPIReader(), persesWatch.crdName)
-		if persesCRDsInstalled[index] {
-			watchObject := &unstructured.Unstructured{}
-			watchObject.SetGroupVersionKind(persesWatch.gvk)
-			controllerBuilder = controllerBuilder.Watches(
-				watchObject,
-				handler.EnqueueRequestsFromMapFunc(r.enqueueSelf),
-				builder.WithPredicates(predicate.NewPredicateFuncs(persesWatch.matches)),
-			)
-		}
-	}
-
-	lifecycleController, err := controllerBuilder.Build(r)
-	if err != nil {
-		return err
-	}
-	for index, persesWatch := range persesWatches {
-		if persesCRDsInstalled[index] {
-			continue
-		}
-		if err := registerWatchWhenCRDAppears(lifecycleController, mgr, persesWatch.crdName, func() source.Source {
-			watchObject := &unstructured.Unstructured{}
-			watchObject.SetGroupVersionKind(persesWatch.gvk)
-			return source.Kind[client.Object](mgr.GetCache(), watchObject,
-				handler.EnqueueRequestsFromMapFunc(r.enqueueSelf),
-				predicate.NewPredicateFuncs(persesWatch.matches),
-			)
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+		).
+		Complete(r)
 }
 
 // aitenantReadyChanged admits an AITenant event only when the Ready condition

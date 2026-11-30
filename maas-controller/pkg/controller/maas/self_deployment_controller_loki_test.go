@@ -3,8 +3,13 @@ package maas
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
+	goruntime "runtime"
+	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -12,12 +17,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
@@ -42,7 +44,7 @@ func persesDatasourceFixture(name string) *unstructured.Unstructured {
 							"proxy": map[string]any{
 								"kind": "HTTPProxy",
 								"spec": map[string]any{
-									"url": "https://usage-logs-tenancy-proxy.opendatahub.svc:8443",
+									"url": "https://maas-api.redhat-ai-gateway-infra.svc.cluster.local:8443/v1/logs",
 									"allowedEndpoints": []any{
 										map[string]any{"endpointPattern": "/loki/api/v1/query_range", "method": "GET"},
 									},
@@ -68,139 +70,32 @@ func persesDatasourceFixture(name string) *unstructured.Unstructured {
 	}
 }
 
-func TestLifecycleReconciler_LokiReadSecretEvents(t *testing.T) {
-	const infraNS = "redhat-ai-gateway-infra"
-	for _, tc := range []struct {
-		name      string
-		infraNS   string
-		secretNS  string
-		secret    string
-		wantQueue bool
-	}{
-		{name: "Loki configuration", infraNS: infraNS, secretNS: infraNS, secret: tenantreconcile.LokiReadSecretName, wantQueue: true},
-		{name: "other namespace", infraNS: infraNS, secretNS: "other-infra", secret: tenantreconcile.LokiReadSecretName},
-		{name: "other Secret", infraNS: infraNS, secretNS: infraNS, secret: tenantreconcile.MaaSDBSecretName},
-		{name: "infrastructure namespace unset", secretNS: infraNS, secret: tenantreconcile.LokiReadSecretName},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := &LifecycleReconciler{DeploymentName: "maas-controller", DeploymentNS: "controller-ns", InfraNamespace: tc.infraNS}
-			h := handler.EnqueueRequestsFromMapFunc(r.enqueueLokiReadSecret)
-			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tc.secret, Namespace: tc.secretNS}}
-			updated := secret.DeepCopy()
-			updated.ResourceVersion = "2"
-			updated.Data = map[string][]byte{tenantreconcile.LokiReadSecretKey: []byte("https://loki.example.svc")}
-			for _, ev := range []struct {
-				name string
-				send func(context.Context, workqueue.TypedRateLimitingInterface[reconcile.Request])
-			}{
-				{name: "create", send: func(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-					h.Create(ctx, event.CreateEvent{Object: secret}, queue)
-				}},
-				{name: "update", send: func(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-					h.Update(ctx, event.UpdateEvent{ObjectOld: secret, ObjectNew: updated}, queue)
-				}},
-				{name: "delete", send: func(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-					h.Delete(ctx, event.DeleteEvent{Object: secret}, queue)
-				}},
-			} {
-				t.Run(ev.name, func(t *testing.T) {
-					g := NewWithT(t)
-					queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
-					defer queue.ShutDown()
-					ev.send(context.Background(), queue)
-					if !tc.wantQueue {
-						g.Expect(queue.Len()).To(BeZero())
-						return
-					}
-					g.Expect(queue.Len()).To(Equal(1))
-					request, shutdown := queue.Get()
-					g.Expect(shutdown).To(BeFalse())
-					g.Expect(request.NamespacedName).To(Equal(types.NamespacedName{Namespace: r.DeploymentNS, Name: r.DeploymentName}))
-					queue.Done(request)
-				})
-			}
-		})
-	}
-}
-
-func TestLifecycleReconciler_UsageLogsPortalDatasourceWatchPredicate(t *testing.T) {
-	r := &LifecycleReconciler{MonitoringNamespace: "opendatahub"}
-
-	for _, tc := range []struct {
-		name      string
-		namespace string
-		objName   string
-		want      bool
-	}{
-		{name: "multi-tenancy copy", namespace: "opendatahub", objName: "maas-portal-usage-logs-multi-tenancy", want: true},
-		{name: "all copy", namespace: "opendatahub", objName: "maas-portal-usage-logs-all", want: true},
-		{name: "unrelated datasource", namespace: "opendatahub", objName: "usage-logs-multi-tenancy"},
-		{name: "dashboard name", namespace: "opendatahub", objName: "maas-portal-usage-logs"},
-		{name: "other namespace", namespace: "other", objName: "maas-portal-usage-logs-all"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			datasource := &unstructured.Unstructured{}
-			datasource.SetNamespace(tc.namespace)
-			datasource.SetName(tc.objName)
-			g.Expect(r.isUsageLogsPortalDatasource(datasource)).To(Equal(tc.want))
-		})
-	}
-}
-
-func TestLifecycleReconciler_UsageLogsPortalDashboardWatchPredicate(t *testing.T) {
-	r := &LifecycleReconciler{MonitoringNamespace: "opendatahub"}
-
-	for _, tc := range []struct {
-		name      string
-		namespace string
-		objName   string
-		want      bool
-	}{
-		{name: "user dashboard", namespace: "opendatahub", objName: "maas-portal-usage-logs", want: true},
-		{name: "admin dashboard", namespace: "opendatahub", objName: "maas-portal-usage-logs-admin", want: true},
-		{name: "shared dashboard", namespace: "opendatahub", objName: "dashboard-5-maas-usage-logs"},
-		{name: "datasource name", namespace: "opendatahub", objName: "maas-portal-usage-logs-all"},
-		{name: "other namespace", namespace: "other", objName: "maas-portal-usage-logs"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			dashboard := &unstructured.Unstructured{}
-			dashboard.SetNamespace(tc.namespace)
-			dashboard.SetName(tc.objName)
-			g.Expect(r.isUsageLogsPortalDashboardWatch(dashboard)).To(Equal(tc.want))
-		})
-	}
-}
-
 func TestPatchPersesDatasourceMaaSAPILoki(t *testing.T) {
 	g := NewWithT(t)
-	const infraNS = "custom-infra"
-	expectedURL := usageLogsMaaSAPILokiDatasourceURL(infraNS)
 
-	t.Run("Portal admin datasource gets maas-api URL without only_user", func(t *testing.T) {
-		ds := persesDatasourceFixture("maas-portal-usage-logs-all")
-		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, infraNS)).To(Succeed())
+	t.Run("usage-logs-all gets the infrastructure-qualified maas-api URL", func(t *testing.T) {
+		ds := persesDatasourceFixture("usage-logs-all")
+		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, "redhat-ai-gateway-infra")).To(Succeed())
 
 		url, found, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(found).To(BeTrue())
-		g.Expect(url).To(Equal(expectedURL))
+		g.Expect(url).To(Equal("https://maas-api.redhat-ai-gateway-infra.svc.cluster.local:8443/v1/logs"))
 	})
 
-	t.Run("Portal user datasource gets maas-api URL with only_user=true", func(t *testing.T) {
-		ds := persesDatasourceFixture("maas-portal-usage-logs-multi-tenancy")
-		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, infraNS)).To(Succeed())
+	t.Run("usage-logs-multi-tenancy gets maas-api URL with only_user=true", func(t *testing.T) {
+		ds := persesDatasourceFixture("usage-logs-multi-tenancy")
+		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, "odh-ai-gateway-infra")).To(Succeed())
 
 		url, found, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(found).To(BeTrue())
-		g.Expect(url).To(Equal(expectedURL + "?only_user=true"))
+		g.Expect(url).To(Equal("https://maas-api.odh-ai-gateway-infra.svc.cluster.local:8443/v1/logs?only_user=true"))
 	})
 
-	t.Run("caCert switches to service-ca file and configmap fields are dropped", func(t *testing.T) {
-		ds := persesDatasourceFixture("maas-portal-usage-logs-all")
-		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, infraNS)).To(Succeed())
+	t.Run("caCert switches to the pod service-ca file", func(t *testing.T) {
+		ds := persesDatasourceFixture("usage-logs-all")
+		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, "redhat-ai-gateway-infra")).To(Succeed())
 
 		caCert, found, err := unstructured.NestedMap(ds.Object, "spec", "client", "tls", "caCert")
 		g.Expect(err).NotTo(HaveOccurred())
@@ -209,362 +104,570 @@ func TestPatchPersesDatasourceMaaSAPILoki(t *testing.T) {
 			"type":     "file",
 			"certPath": "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
 		}))
-
-		_, found, err = unstructured.NestedString(ds.Object, "spec", "client", "tls", "caCert", "name")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeFalse(), "configmap caCert name should be removed")
-	})
-
-	t.Run("allowedEndpoints keep the /loki prefix on top of the /v1/logs base URL", func(t *testing.T) {
-		ds := persesDatasourceFixture("maas-portal-usage-logs-multi-tenancy")
-		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, infraNS)).To(Succeed())
-
-		endpoints, found, err := unstructured.NestedSlice(ds.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "allowedEndpoints")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(endpoints).To(HaveLen(1))
 	})
 
 	t.Run("other datasources and kinds are untouched", func(t *testing.T) {
 		ds := persesDatasourceFixture("some-other-datasource")
-		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, infraNS)).To(Succeed())
+		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, "redhat-ai-gateway-infra")).To(Succeed())
 		url, _, _ := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
-		g.Expect(url).To(Equal("https://usage-logs-tenancy-proxy.opendatahub.svc:8443"))
+		g.Expect(url).To(Equal("https://maas-api.redhat-ai-gateway-infra.svc.cluster.local:8443/v1/logs"))
 
 		dep := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "apps/v1", "kind": "Deployment"}}
-		g.Expect(patchPersesDatasourceMaaSAPILoki(dep, infraNS)).To(Succeed())
+		g.Expect(patchPersesDatasourceMaaSAPILoki(dep, "redhat-ai-gateway-infra")).To(Succeed())
+	})
+
+	t.Run("missing infrastructure namespace fails closed", func(t *testing.T) {
+		ds := persesDatasourceFixture("usage-logs-all")
+		err := patchPersesDatasourceMaaSAPILoki(ds, "")
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(err.Error()).To(ContainSubstring("infrastructure namespace is required"))
 	})
 }
 
-func TestLifecycleReconciler_MaasAPILokiPortalCopies(t *testing.T) {
-	const (
-		infraNS  = "custom-infra"
-		monNS    = "opendatahub"
-		proxyURL = "https://usage-logs-tenancy-proxy.opendatahub.svc:8443"
-		adminURL = "https://data-science-usage-logs-lokistack-gateway-http.opendatahub.svc:8080/api/logs/v1/application"
-	)
-	maasAPIURL := usageLogsMaaSAPILokiDatasourceURL(infraNS)
+func TestMaaSAPILokiRBACIncludesApplicationLogsRead(t *testing.T) {
+	_, testFile, _, ok := goruntime.Caller(0)
+	require.True(t, ok, "resolve Loki RBAC test file path")
+	rbacPath := filepath.Join(filepath.Dir(testFile), "../../../../deployment/base/maas-api/rbac")
 
-	persesGV := schema.GroupVersion{Group: "perses.dev", Version: "v1alpha1"}
+	resources, err := tenantreconcile.RenderKustomize(rbacPath, "redhat-ai-gateway-infra")
+	require.NoError(t, err)
 
-	newReconciler := func(t *testing.T, withSecret bool) (*LifecycleReconciler, client.Client) {
-		t.Helper()
-		s := lifecycleTestScheme(t)
-
-		cfg := &maasv1alpha1.Config{
-			ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
-		}
-
-		builder := newSSAFakeClientBuilder(s).WithStatusSubresource(&maasv1alpha1.Config{}).WithObjects(cfg)
-		if withSecret {
-			builder = builder.WithObjects(&corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      tenantreconcile.LokiReadSecretName,
-					Namespace: infraNS,
-				},
-				Data: map[string][]byte{
-					tenantreconcile.LokiReadSecretKey: []byte("https://data-science-usage-logs-lokistack-gateway-http.opendatahub.svc:8080/api/logs/v1/application"),
-				},
-			})
-		}
-		// perses.dev is an optional API group; without an explicit mapping the
-		// fake client reports NoMatch and ensureUsageLogs skips the datasources.
-		mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{persesGV})
-		mapper.Add(persesGV.WithKind("PersesDatasource"), apimeta.RESTScopeNamespace)
-		mapper.Add(persesGV.WithKind("PersesDashboard"), apimeta.RESTScopeNamespace)
-		cl := builder.WithRESTMapper(mapper).Build()
-
-		return &LifecycleReconciler{
-			Client:                cl,
-			Scheme:                s,
-			UsageLogsManifestPath: lifecycleUsageLogsPath(t),
-			MonitoringNamespace:   monNS,
-			InfraNamespace:        infraNS,
-		}, cl
-	}
-
-	getPerses := func(t *testing.T, cl client.Client, kind, name string) *unstructured.Unstructured {
-		t.Helper()
-		g := NewWithT(t)
-		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(persesGV.WithKind(kind))
-		obj.SetName(name)
-		obj.SetNamespace(monNS)
-		g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)).To(Succeed())
-		return obj
-	}
-
-	getDatasource := func(t *testing.T, cl client.Client, name string) *unstructured.Unstructured {
-		t.Helper()
-		return getPerses(t, cl, "PersesDatasource", name)
-	}
-
-	nestedNames := func(value any) map[string]struct{} {
-		names := map[string]struct{}{}
-		var collect func(any)
-		collect = func(node any) {
-			switch typed := node.(type) {
-			case map[string]any:
-				for key, child := range typed {
-					if key == "name" {
-						if name, ok := child.(string); ok {
-							names[name] = struct{}{}
-						}
-					}
-					collect(child)
-				}
-			case []any:
-				for _, child := range typed {
-					collect(child)
-				}
+	for _, roleName := range []string{"maas-api", "maas-api-supplemental"} {
+		var role *unstructured.Unstructured
+		for i := range resources {
+			if resources[i].GetKind() == "ClusterRole" && resources[i].GetName() == roleName {
+				role = &resources[i]
+				break
 			}
 		}
-		collect(value)
-		return names
+		require.NotNil(t, role, "ClusterRole %s should be rendered", roleName)
+
+		rules, found, err := unstructured.NestedSlice(role.Object, "rules")
+		require.NoError(t, err)
+		require.True(t, found, "ClusterRole %s should have rules", roleName)
+		require.True(t, hasApplicationLogsReadRule(rules), "ClusterRole %s should grant least-privilege Loki application log reads", roleName)
+		require.True(t, hasOnlyApplicationLogsReadRule(rules), "ClusterRole %s should not grant excess Loki permissions", roleName)
+	}
+}
+
+func hasOnlyApplicationLogsReadRule(rules []any) bool {
+	lokiRuleCount := 0
+	for _, ruleValue := range rules {
+		rule, ok := ruleValue.(map[string]any)
+		if !ok {
+			continue
+		}
+		apiGroups, _, _ := unstructured.NestedStringSlice(rule, "apiGroups")
+		if !slices.Contains(apiGroups, "loki.grafana.com") && !slices.Contains(apiGroups, "*") {
+			continue
+		}
+
+		lokiRuleCount++
+		if lokiRuleCount > 1 {
+			return false
+		}
+		resources, _, _ := unstructured.NestedStringSlice(rule, "resources")
+		resourceNames, _, _ := unstructured.NestedStringSlice(rule, "resourceNames")
+		verbs, _, _ := unstructured.NestedStringSlice(rule, "verbs")
+		if !slices.Equal(apiGroups, []string{"loki.grafana.com"}) ||
+			!slices.Equal(resources, []string{"application"}) ||
+			!slices.Equal(resourceNames, []string{"logs"}) ||
+			!slices.Equal(verbs, []string{"get"}) {
+			return false
+		}
+	}
+	return lokiRuleCount == 1
+}
+
+func TestHasOnlyApplicationLogsReadRuleRejectsWildcardExcessGrant(t *testing.T) {
+	rules := []any{
+		map[string]any{
+			"apiGroups":     []any{"loki.grafana.com"},
+			"resources":     []any{"application"},
+			"resourceNames": []any{"logs"},
+			"verbs":         []any{"get"},
+		},
+		map[string]any{
+			"apiGroups":     []any{"*"},
+			"resources":     []any{"application"},
+			"resourceNames": []any{"logs"},
+			"verbs":         []any{"delete"},
+		},
 	}
 
-	expectPortalCopyNotFound := func(g *WithT, cl client.Client, kind, name string) {
-		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(persesGV.WithKind(kind))
-		obj.SetName(name)
-		obj.SetNamespace(monNS)
-		err := cl.Get(context.Background(), client.ObjectKeyFromObject(obj), obj)
-		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "Portal copy %s %s should be deleted: %v", kind, name, err)
+	require.False(t, hasOnlyApplicationLogsReadRule(rules))
+}
+
+func hasApplicationLogsReadRule(rules []any) bool {
+	for _, ruleValue := range rules {
+		rule, ok := ruleValue.(map[string]any)
+		if !ok {
+			continue
+		}
+		apiGroups, _, _ := unstructured.NestedStringSlice(rule, "apiGroups")
+		resources, _, _ := unstructured.NestedStringSlice(rule, "resources")
+		resourceNames, _, _ := unstructured.NestedStringSlice(rule, "resourceNames")
+		verbs, _, _ := unstructured.NestedStringSlice(rule, "verbs")
+		if slices.Contains(apiGroups, "loki.grafana.com") &&
+			slices.Contains(resources, "application") &&
+			slices.Contains(resourceNames, "logs") &&
+			slices.Contains(verbs, "get") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLifecycleReconciler_MaasAPILokiDatasource(t *testing.T) {
+	const (
+		infraNS = "redhat-ai-gateway-infra"
+		monNS   = "opendatahub"
+	)
+
+	g := NewWithT(t)
+	s := lifecycleTestScheme(t)
+	cfg := &maasv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
 	}
 
-	t.Run("creates Portal copies and keeps originals legacy", func(t *testing.T) {
-		g := NewWithT(t)
-		r, cl := newReconciler(t, true)
+	persesGV := schema.GroupVersion{Group: "perses.dev", Version: "v1alpha1"}
+	mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{persesGV})
+	mapper.Add(persesGV.WithKind("PersesDatasource"), apimeta.RESTScopeNamespace)
+	mapper.Add(persesGV.WithKind("PersesDashboard"), apimeta.RESTScopeNamespace)
+	cl := newSSAFakeClientBuilder(s).
+		WithStatusSubresource(&maasv1alpha1.Config{}).
+		WithObjects(cfg).
+		WithRESTMapper(mapper).
+		Build()
+	r := &LifecycleReconciler{
+		Client:                cl,
+		Scheme:                s,
+		UsageLogsManifestPath: lifecycleUsageLogsPath(t),
+		MonitoringNamespace:   monNS,
+		InfraNamespace:        infraNS,
+	}
 
-		g.Expect(r.ensureUsageLogs(context.Background(), ctrl.Log)).To(Succeed())
+	g.Expect(r.ensureUsageLogs(context.Background(), ctrl.Log)).To(Succeed())
 
-		admin := getDatasource(t, cl, "usage-logs-all")
-		url, found, err := unstructured.NestedString(admin.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(url).To(Equal(adminURL))
+	datasources := map[string]bool{
+		"usage-logs-all":           false,
+		"usage-logs-multi-tenancy": true,
+	}
+	for name, onlyUser := range datasources {
+		ds := &unstructured.Unstructured{}
+		ds.SetGroupVersionKind(persesGV.WithKind("PersesDatasource"))
+		ds.SetName(name)
+		ds.SetNamespace(monNS)
+		g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(ds), ds)).To(Succeed())
 
-		multi := getDatasource(t, cl, "usage-logs-multi-tenancy")
-		url, found, err = unstructured.NestedString(multi.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(url).To(Equal(proxyURL))
-
-		portalAdmin := getDatasource(t, cl, "maas-portal-usage-logs-all")
-		url, found, err = unstructured.NestedString(portalAdmin.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(url).To(Equal(maasAPIURL))
-		secret, found, err := unstructured.NestedString(portalAdmin.Object,
-			"spec", "config", "plugin", "spec", "proxy", "spec", "secret")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(secret).To(Equal("maas-portal-usage-logs-all-secret"))
-
-		portalMulti := getDatasource(t, cl, "maas-portal-usage-logs-multi-tenancy")
-		url, found, err = unstructured.NestedString(portalMulti.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(url).To(Equal(maasAPIURL + "?only_user=true"))
-		secret, found, err = unstructured.NestedString(portalMulti.Object,
-			"spec", "config", "plugin", "spec", "proxy", "spec", "secret")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(secret).To(Equal("maas-portal-usage-logs-multi-tenancy-secret"))
-
-		portalDashboard := getPerses(t, cl, "PersesDashboard", "maas-portal-usage-logs")
-		names := nestedNames(portalDashboard.Object)
-		g.Expect(names).To(HaveKey("maas-portal-usage-logs-multi-tenancy"))
-		g.Expect(names).NotTo(HaveKey("usage-logs-multi-tenancy"))
-
-		portalAdminDashboard := getPerses(t, cl, "PersesDashboard", "maas-portal-usage-logs-admin")
-		names = nestedNames(portalAdminDashboard.Object)
-		g.Expect(names).To(HaveKey("maas-portal-usage-logs-all"))
-		g.Expect(names).NotTo(HaveKey("usage-logs-all"))
-
-		sharedDashboard := getPerses(t, cl, "PersesDashboard", "dashboard-5-maas-usage-logs")
-		names = nestedNames(sharedDashboard.Object)
-		g.Expect(names).To(HaveKey("usage-logs-multi-tenancy"))
-		g.Expect(names).NotTo(HaveKey("maas-portal-usage-logs-multi-tenancy"))
-
-		networkPolicy := &unstructured.Unstructured{}
-		networkPolicy.SetGroupVersionKind(schema.GroupVersionKind{
-			Group:   "networking.k8s.io",
-			Version: "v1",
-			Kind:    "NetworkPolicy",
-		})
-		networkPolicy.SetName("usage-logs-lokistack-allow-maas-api")
-		networkPolicy.SetNamespace(monNS)
-		g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(networkPolicy), networkPolicy)).To(Succeed())
-
-		ingressRules, found, err := unstructured.NestedSlice(networkPolicy.Object, "spec", "ingress")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(ingressRules).To(HaveLen(1))
-		ingressRule, ok := ingressRules[0].(map[string]any)
-		g.Expect(ok).To(BeTrue())
-		from, ok := ingressRule["from"].([]any)
-		g.Expect(ok).To(BeTrue())
-		g.Expect(from).To(HaveLen(1))
-		peer, ok := from[0].(map[string]any)
-		g.Expect(ok).To(BeTrue())
-		namespaceSelector, ok := peer["namespaceSelector"].(map[string]any)
-		g.Expect(ok).To(BeTrue())
-		matchLabels, ok := namespaceSelector["matchLabels"].(map[string]any)
-		g.Expect(ok).To(BeTrue())
-		g.Expect(matchLabels).To(HaveKeyWithValue("kubernetes.io/metadata.name", infraNS))
-
-		matchExpressions, found, err := unstructured.NestedSlice(networkPolicy.Object,
-			"spec", "podSelector", "matchExpressions")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(matchExpressions).To(HaveLen(1))
-		matchExpression, ok := matchExpressions[0].(map[string]any)
-		g.Expect(ok).To(BeTrue())
-		rawInstances, ok := matchExpression["values"].([]any)
-		g.Expect(ok).To(BeTrue())
-		instances := make([]string, 0, len(rawInstances))
-		for _, rawInstance := range rawInstances {
-			instance, ok := rawInstance.(string)
-			g.Expect(ok).To(BeTrue())
-			instances = append(instances, instance)
+		expected := "https://maas-api." + infraNS + ".svc.cluster.local:8443/v1/logs"
+		if onlyUser {
+			expected += "?only_user=true"
 		}
-		g.Expect(instances).To(ConsistOf("data-science-usage-logs-lokistack", "usage"))
-	})
-
-	t.Run("secret absent still creates Portal copies", func(t *testing.T) {
-		g := NewWithT(t)
-		r, cl := newReconciler(t, false)
-
-		g.Expect(r.ensureUsageLogs(context.Background(), ctrl.Log)).To(Succeed())
-
-		multi := getDatasource(t, cl, "usage-logs-multi-tenancy")
-		url, found, err := unstructured.NestedString(multi.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
+		url, found, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(found).To(BeTrue())
-		g.Expect(url).To(Equal(proxyURL))
+		g.Expect(url).To(Equal(expected))
 
-		caType, found, err := unstructured.NestedString(multi.Object, "spec", "client", "tls", "caCert", "type")
+		dropHeaders, found, err := unstructured.NestedStringSlice(ds.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "dropHeaders")
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(found).To(BeTrue())
-		g.Expect(caType).To(Equal("configmap"))
+		g.Expect(dropHeaders).To(ConsistOf(
+			"X-MaaS-Username",
+			"X-MaaS-Group",
+			"X-MaaS-Organization-Id",
+		))
 
-		getDatasource(t, cl, "maas-portal-usage-logs-all")
-		getDatasource(t, cl, "maas-portal-usage-logs-multi-tenancy")
-		getPerses(t, cl, "PersesDashboard", "maas-portal-usage-logs")
-		getPerses(t, cl, "PersesDashboard", "maas-portal-usage-logs-admin")
-	})
+		caType, found, err := unstructured.NestedString(ds.Object, "spec", "client", "tls", "caCert", "type")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(found).To(BeTrue())
+		g.Expect(caType).To(Equal("file"))
+	}
 
-	t.Run("upgrade restores shared datasources and retains Portal copies", func(t *testing.T) {
-		g := NewWithT(t)
-		r, cl := newReconciler(t, true)
-		ctx := context.Background()
+	np := &unstructured.Unstructured{}
+	np.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.k8s.io", Version: "v1", Kind: "NetworkPolicy"})
+	np.SetName("usage-logs-lokistack-allow-maas-api")
+	np.SetNamespace(monNS)
+	g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(np), np)).To(Succeed())
 
-		for _, name := range []string{"usage-logs-all", "usage-logs-multi-tenancy"} {
-			previous := persesDatasourceFixture(name)
-			g.Expect(unstructured.SetNestedField(previous.Object, maasAPIURL,
-				"spec", "config", "plugin", "spec", "proxy", "spec", "url")).To(Succeed())
-			g.Expect(unstructured.SetNestedMap(previous.Object, map[string]any{
-				"type":     "file",
-				"certPath": usageLogsMaaSAPILokiCACertPath,
-			}, "spec", "client", "tls", "caCert")).To(Succeed())
-			g.Expect(cl.Apply(ctx, client.ApplyConfigurationFromUnstructured(previous),
-				client.FieldOwner("maas-controller"))).To(Succeed())
-		}
+	ingress, found, err := unstructured.NestedSlice(np.Object, "spec", "ingress")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(found).To(BeTrue())
+	g.Expect(ingress).To(HaveLen(1))
+	rule, ok := ingress[0].(map[string]any)
+	g.Expect(ok).To(BeTrue())
+	from, ok := rule["from"].([]any)
+	g.Expect(ok).To(BeTrue())
+	g.Expect(from).To(HaveLen(1))
+	peer, ok := from[0].(map[string]any)
+	g.Expect(ok).To(BeTrue())
+	namespaceSelector, ok := peer["namespaceSelector"].(map[string]any)
+	g.Expect(ok).To(BeTrue())
+	matchLabels, ok := namespaceSelector["matchLabels"].(map[string]any)
+	g.Expect(ok).To(BeTrue())
+	g.Expect(matchLabels).To(HaveKeyWithValue("kubernetes.io/metadata.name", infraNS))
+}
 
-		g.Expect(r.ensureUsageLogs(ctx, ctrl.Log)).To(Succeed())
+func TestLifecycleReconciler_RemovesLegacyTenancyProxy(t *testing.T) {
+	const monitoringNS = "opendatahub"
 
-		for _, tc := range []struct {
-			name     string
-			expected string
-		}{
-			{name: "usage-logs-all", expected: adminURL},
-			{name: "usage-logs-multi-tenancy", expected: proxyURL},
-		} {
-			ds := getDatasource(t, cl, tc.name)
-			url, found, err := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(found).To(BeTrue())
-			g.Expect(url).To(Equal(tc.expected))
-
-			caType, found, err := unstructured.NestedString(ds.Object, "spec", "client", "tls", "caCert", "type")
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(found).To(BeTrue())
-			g.Expect(caType).To(Equal("configmap"))
-		}
-
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tenantreconcile.LokiReadSecretName, Namespace: infraNS}}
-		g.Expect(cl.Delete(ctx, secret)).To(Succeed())
-		g.Expect(r.ensureUsageLogs(ctx, ctrl.Log)).To(Succeed())
-
-		getDatasource(t, cl, "maas-portal-usage-logs-all")
-		getDatasource(t, cl, "maas-portal-usage-logs-multi-tenancy")
-		getPerses(t, cl, "PersesDashboard", "maas-portal-usage-logs")
-		getPerses(t, cl, "PersesDashboard", "maas-portal-usage-logs-admin")
-	})
-
-	t.Run("foreign Portal copies are not adopted or deleted", func(t *testing.T) {
-		g := NewWithT(t)
-		r, cl := newReconciler(t, true)
-		ctx := context.Background()
-
-		foreign := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "perses.dev/v1alpha1",
-			"kind":       "PersesDatasource",
-			"metadata": map[string]any{
-				"name":      "maas-portal-usage-logs-multi-tenancy",
-				"namespace": monNS,
+	g := NewWithT(t)
+	s := lifecycleTestScheme(t)
+	cfg := &maasv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
+	}
+	legacy := unstructured.Unstructured{}
+	legacy.SetAPIVersion("apps/v1")
+	legacy.SetKind("Deployment")
+	legacy.SetName("usage-logs-tenancy-proxy")
+	legacy.SetNamespace(monitoringNS)
+	legacy.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "maas-controller"})
+	legacyService := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyServiceName,
+			Namespace: monitoringNS,
+			UID:       types.UID("legacy-service-uid"),
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "maas-controller"},
+		},
+	}
+	legacySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyTLSSecretName,
+			Namespace: monitoringNS,
+			Annotations: map[string]string{
+				serviceCAServiceNameAnnotation: usageLogsTenancyProxyServiceName,
+				serviceCAServiceUIDAnnotation:  "legacy-service-uid",
+				serviceCAComponentAnnotation:   "service-ca",
 			},
-			"spec": map[string]any{"foreign": true},
-		}}
-		g.Expect(cl.Create(ctx, foreign)).To(Succeed())
-		g.Expect(r.ensureUsageLogs(ctx, ctrl.Log)).To(Succeed())
+		},
+		Type: corev1.SecretTypeTLS,
+	}
 
-		stored := getDatasource(t, cl, foreign.GetName())
-		g.Expect(stored.GetOwnerReferences()).To(BeEmpty())
-		foreignSpec, found, err := unstructured.NestedBool(stored.Object, "spec", "foreign")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(foreignSpec).To(BeTrue())
-		expectPortalCopyNotFound(g, cl, "PersesDashboard", "maas-portal-usage-logs")
+	cl := newSSAFakeClientBuilder(s).
+		WithStatusSubresource(&maasv1alpha1.Config{}).
+		WithObjects(cfg, &legacy, legacyService, legacySecret).
+		Build()
+	r := &LifecycleReconciler{
+		Client:                cl,
+		Scheme:                s,
+		UsageLogsManifestPath: lifecycleUsageLogsPath(t),
+		MonitoringNamespace:   monitoringNS,
+		InfraNamespace:        "redhat-ai-gateway-infra",
+	}
 
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tenantreconcile.LokiReadSecretName, Namespace: infraNS}}
-		g.Expect(cl.Delete(ctx, secret)).To(Succeed())
-		g.Expect(r.ensureUsageLogs(ctx, ctrl.Log)).To(Succeed())
+	g.Expect(r.ensureUsageLogs(context.Background(), ctrl.Log)).To(Succeed())
 
-		stored = getDatasource(t, cl, foreign.GetName())
-		g.Expect(stored.GetOwnerReferences()).To(BeEmpty())
-		foreignSpec, found, err = unstructured.NestedBool(stored.Object, "spec", "foreign")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(foreignSpec).To(BeTrue())
-		expectPortalCopyNotFound(g, cl, "PersesDashboard", "maas-portal-usage-logs")
-	})
+	got := &unstructured.Unstructured{}
+	got.SetGroupVersionKind(legacy.GroupVersionKind())
+	err := cl.Get(context.Background(), client.ObjectKeyFromObject(&legacy), got)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 
-	t.Run("foreign datasource replacement withdraws its dashboard", func(t *testing.T) {
-		g := NewWithT(t)
-		r, cl := newReconciler(t, true)
-		ctx := context.Background()
+	err = cl.Get(context.Background(), client.ObjectKeyFromObject(legacySecret), &corev1.Secret{})
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+}
 
-		g.Expect(r.ensureUsageLogs(ctx, ctrl.Log)).To(Succeed())
-		getPerses(t, cl, "PersesDashboard", "maas-portal-usage-logs")
+func TestLifecycleReconciler_ReadsLegacyTenancyProxySecretThroughAPIReader(t *testing.T) {
+	const monitoringNS = "opendatahub"
 
-		ownedDatasource := getDatasource(t, cl, "maas-portal-usage-logs-multi-tenancy")
-		g.Expect(cl.Delete(ctx, ownedDatasource)).To(Succeed())
-		foreign := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"foreign": true}}}
-		foreign.SetGroupVersionKind(persesGV.WithKind("PersesDatasource"))
-		foreign.SetName(ownedDatasource.GetName())
-		foreign.SetNamespace(ownedDatasource.GetNamespace())
-		g.Expect(cl.Create(ctx, foreign)).To(Succeed())
+	g := NewWithT(t)
+	s := lifecycleTestScheme(t)
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyServiceName,
+			Namespace: monitoringNS,
+			UID:       types.UID("legacy-service-uid"),
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "maas-controller"},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyTLSSecretName,
+			Namespace: monitoringNS,
+			Annotations: map[string]string{
+				serviceCAServiceNameAnnotation: usageLogsTenancyProxyServiceName,
+				serviceCAServiceUIDAnnotation:  "legacy-service-uid",
+				serviceCAComponentAnnotation:   "service-ca",
+			},
+		},
+		Type: corev1.SecretTypeTLS,
+	}
 
-		g.Expect(r.ensureUsageLogs(ctx, ctrl.Log)).To(Succeed())
+	cl := newSSAFakeClientBuilder(s).WithObjects(service, secret).Build()
+	r := &LifecycleReconciler{
+		Client:    &cachedSecretReaderErrorClient{Client: cl},
+		APIReader: cl,
+	}
 
-		stored := getDatasource(t, cl, foreign.GetName())
-		g.Expect(stored.GetOwnerReferences()).To(BeEmpty())
-		foreignSpec, found, err := unstructured.NestedBool(stored.Object, "spec", "foreign")
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(found).To(BeTrue())
-		g.Expect(foreignSpec).To(BeTrue())
-		expectPortalCopyNotFound(g, cl, "PersesDashboard", "maas-portal-usage-logs")
-	})
+	g.Expect(r.cleanupLegacyUsageLogsTenancyProxySecret(
+		context.Background(), ctrl.Log, "cfg-uid", monitoringNS,
+	)).To(Succeed())
+	err := cl.Get(context.Background(), client.ObjectKeyFromObject(secret), &corev1.Secret{})
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+}
+
+type cachedSecretReaderErrorClient struct {
+	client.Client
+}
+
+func (c *cachedSecretReaderErrorClient) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		return errors.New("cached Secret is outside the informer namespace scope")
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestLifecycleReconciler_PreservesUnrelatedTenancyProxyTLSSecret(t *testing.T) {
+	const monitoringNS = "opendatahub"
+
+	g := NewWithT(t)
+	s := lifecycleTestScheme(t)
+	cfg := &maasv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyTLSSecretName,
+			Namespace: monitoringNS,
+			Annotations: map[string]string{
+				serviceCAServiceNameAnnotation: "another-service",
+				serviceCAServiceUIDAnnotation:  "another-service-uid",
+				serviceCAComponentAnnotation:   "service-ca",
+			},
+		},
+		Type: corev1.SecretTypeTLS,
+	}
+
+	cl := newSSAFakeClientBuilder(s).
+		WithStatusSubresource(&maasv1alpha1.Config{}).
+		WithObjects(cfg, secret).
+		Build()
+	r := &LifecycleReconciler{
+		Client:                cl,
+		Scheme:                s,
+		UsageLogsManifestPath: lifecycleUsageLogsPath(t),
+		MonitoringNamespace:   monitoringNS,
+		InfraNamespace:        "redhat-ai-gateway-infra",
+	}
+
+	g.Expect(r.ensureUsageLogs(context.Background(), ctrl.Log)).To(Succeed())
+	g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(secret), &corev1.Secret{})).To(Succeed())
+}
+
+func TestLifecycleReconciler_PreservesTenancyProxyTLSSecretWithMismatchedServiceUID(t *testing.T) {
+	const monitoringNS = "opendatahub"
+
+	g := NewWithT(t)
+	s := lifecycleTestScheme(t)
+	cfg := &maasv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
+	}
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyServiceName,
+			Namespace: monitoringNS,
+			UID:       types.UID("actual-service-uid"),
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "maas-controller"},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyTLSSecretName,
+			Namespace: monitoringNS,
+			Annotations: map[string]string{
+				serviceCAServiceNameAnnotation: usageLogsTenancyProxyServiceName,
+				serviceCAServiceUIDAnnotation:  "claimed-service-uid",
+				serviceCAComponentAnnotation:   "service-ca",
+			},
+		},
+		Type: corev1.SecretTypeTLS,
+	}
+
+	cl := newSSAFakeClientBuilder(s).
+		WithStatusSubresource(&maasv1alpha1.Config{}).
+		WithObjects(cfg, service, secret).
+		Build()
+	r := &LifecycleReconciler{
+		Client:                cl,
+		Scheme:                s,
+		UsageLogsManifestPath: lifecycleUsageLogsPath(t),
+		MonitoringNamespace:   monitoringNS,
+		InfraNamespace:        "redhat-ai-gateway-infra",
+	}
+
+	g.Expect(r.ensureUsageLogs(context.Background(), ctrl.Log)).To(Succeed())
+	g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(secret), &corev1.Secret{})).To(Succeed())
+}
+
+func TestLifecycleReconciler_PreservesTenancyProxyTLSSecretForUnownedService(t *testing.T) {
+	const monitoringNS = "opendatahub"
+
+	g := NewWithT(t)
+	s := lifecycleTestScheme(t)
+	cfg := &maasv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
+	}
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyServiceName,
+			Namespace: monitoringNS,
+			UID:       types.UID("foreign-service-uid"),
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyTLSSecretName,
+			Namespace: monitoringNS,
+			Annotations: map[string]string{
+				serviceCAServiceNameAnnotation: usageLogsTenancyProxyServiceName,
+				serviceCAServiceUIDAnnotation:  "foreign-service-uid",
+				serviceCAComponentAnnotation:   "service-ca",
+			},
+		},
+		Type: corev1.SecretTypeTLS,
+	}
+
+	cl := newSSAFakeClientBuilder(s).
+		WithStatusSubresource(&maasv1alpha1.Config{}).
+		WithObjects(cfg, service, secret).
+		Build()
+	r := &LifecycleReconciler{
+		Client:                cl,
+		Scheme:                s,
+		UsageLogsManifestPath: lifecycleUsageLogsPath(t),
+		MonitoringNamespace:   monitoringNS,
+		InfraNamespace:        "redhat-ai-gateway-infra",
+	}
+
+	g.Expect(r.ensureUsageLogs(context.Background(), ctrl.Log)).To(Succeed())
+	g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(secret), &corev1.Secret{})).To(Succeed())
+}
+
+func TestLifecycleReconciler_PreservesReplacedTenancyProxyTLSSecret(t *testing.T) {
+	const monitoringNS = "opendatahub"
+
+	g := NewWithT(t)
+	s := lifecycleTestScheme(t)
+	cfg := &maasv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
+	}
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyServiceName,
+			Namespace: monitoringNS,
+			UID:       types.UID("legacy-service-uid"),
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "maas-controller"},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      usageLogsTenancyProxyTLSSecretName,
+			Namespace: monitoringNS,
+			UID:       types.UID("legacy-secret-uid"),
+			Annotations: map[string]string{
+				serviceCAServiceNameAnnotation: usageLogsTenancyProxyServiceName,
+				serviceCAServiceUIDAnnotation:  "legacy-service-uid",
+				serviceCAComponentAnnotation:   "service-ca",
+			},
+		},
+		Type: corev1.SecretTypeTLS,
+	}
+
+	cl := newSSAFakeClientBuilder(s).
+		WithStatusSubresource(&maasv1alpha1.Config{}).
+		WithObjects(cfg, service, secret).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() != usageLogsTenancyProxyTLSSecretName {
+					return c.Delete(ctx, obj, opts...)
+				}
+				replacement, ok := obj.DeepCopyObject().(*corev1.Secret)
+				g.Expect(ok).To(BeTrue())
+				replacement.UID = types.UID("replacement-secret-uid")
+				replacement.ResourceVersion = ""
+				if err := c.Delete(ctx, obj); err != nil {
+					return err
+				}
+				if err := c.Create(ctx, replacement); err != nil {
+					return err
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	r := &LifecycleReconciler{
+		Client:                cl,
+		Scheme:                s,
+		UsageLogsManifestPath: lifecycleUsageLogsPath(t),
+		MonitoringNamespace:   monitoringNS,
+		InfraNamespace:        "redhat-ai-gateway-infra",
+	}
+
+	err := r.ensureUsageLogs(context.Background(), ctrl.Log)
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+	got := &corev1.Secret{}
+	g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(secret), got)).To(Succeed())
+	g.Expect(got.UID).To(Equal(types.UID("replacement-secret-uid")))
+}
+
+func TestDeleteOwnedRenderedResourcesPreservesReplacedResource(t *testing.T) {
+	const monitoringNS = "opendatahub"
+
+	g := NewWithT(t)
+	s := lifecycleTestScheme(t)
+	cfg := &maasv1alpha1.Config{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
+	}
+	resource := lifecycleTestUnstructured(
+		schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"},
+		monitoringNS,
+		"usage-logs-tenancy-proxy",
+	)
+	resource.SetUID(types.UID("legacy-resource-uid"))
+	resource.SetResourceVersion("1")
+	resource.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "maas-controller"})
+	deleteAttempted := false
+
+	cl := newSSAFakeClientBuilder(s).
+		WithStatusSubresource(&maasv1alpha1.Config{}).
+		WithObjects(cfg, resource).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() != resource.GetName() {
+					return c.Delete(ctx, obj, opts...)
+				}
+				deleteAttempted = true
+				options := (&client.DeleteOptions{}).ApplyOptions(opts)
+				g.Expect(options.Preconditions).NotTo(BeNil())
+				g.Expect(string(*options.Preconditions.UID)).To(Equal("legacy-resource-uid"))
+				g.Expect(*options.Preconditions.ResourceVersion).To(Equal("1"))
+				return apierrors.NewConflict(
+					schema.GroupResource{Group: "apps", Resource: "deployments"},
+					resource.GetName(),
+					errors.New("resource was replaced"),
+				)
+			},
+		}).
+		Build()
+	r := &LifecycleReconciler{Client: cl, Scheme: s}
+
+	err := r.deleteOwnedRenderedResources(
+		context.Background(),
+		ctrl.Log,
+		*cfg,
+		[]unstructured.Unstructured{*resource},
+		"removed Python usage-logs tenancy proxy",
+	)
+	g.Expect(deleteAttempted).To(BeTrue())
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+	g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(resource), resource.DeepCopy())).To(Succeed())
 }

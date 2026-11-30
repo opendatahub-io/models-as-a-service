@@ -950,7 +950,7 @@ func TestEnsureUsageLogs(t *testing.T) {
 				g.Expect(apierrors.IsNotFound(crbErr)).To(BeTrue(), "collector ClusterRoleBinding should not be deployed")
 			}
 
-			expectUsageLogsProxyPresent(t, g, cl, monitoringNS)
+			expectUsageLogsProxyAbsent(t, g, cl, monitoringNS)
 		})
 	}
 
@@ -992,7 +992,7 @@ func TestEnsureUsageLogs(t *testing.T) {
 
 		expectUsageLogsOnlyResources(t, g, cl, monitoringNS, false)
 
-		expectUsageLogsProxyPresent(t, g, cl, monitoringNS)
+		expectUsageLogsProxyAbsent(t, g, cl, monitoringNS)
 	})
 
 	t.Run("enabling usageLogging creates usage-logs resources and keeps shared ones", func(t *testing.T) {
@@ -1024,7 +1024,7 @@ func TestEnsureUsageLogs(t *testing.T) {
 		expectUsageLogsOnlyResources(t, g, cl, monitoringNS, true)
 
 		g.Expect(r.ensureUsageLogs(context.Background(), ctrl.Log)).To(Succeed())
-		expectUsageLogsProxyPresent(t, g, cl, monitoringNS)
+		expectUsageLogsProxyAbsent(t, g, cl, monitoringNS)
 		expectUsageLogsOnlyResources(t, g, cl, monitoringNS, true)
 	})
 
@@ -1097,7 +1097,7 @@ func expectUsageLogsOnlyResources(t *testing.T, g *WithT, cl client.Client, name
 	}
 }
 
-func expectUsageLogsProxyPresent(t *testing.T, g *WithT, cl client.Client, namespace string) {
+func expectUsageLogsProxyAbsent(t *testing.T, g *WithT, cl client.Client, namespace string) {
 	t.Helper()
 	objs := []struct {
 		gvk  schema.GroupVersionKind
@@ -1115,7 +1115,7 @@ func expectUsageLogsProxyPresent(t *testing.T, g *WithT, cl client.Client, names
 			ns = ""
 		}
 		err := cl.Get(context.Background(), client.ObjectKey{Name: obj.name, Namespace: ns}, got)
-		g.Expect(err).NotTo(HaveOccurred(), "%s %s should exist", obj.gvk.Kind, obj.name)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "%s %s should be absent", obj.gvk.Kind, obj.name)
 	}
 }
 
