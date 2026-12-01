@@ -173,3 +173,151 @@ func TestMaasModelRefToModel_ExternalModelIDFallsBackToCRName(t *testing.T) {
 		t.Fatalf("ID = %q, want %q", got, want)
 	}
 }
+
+// Tests for GetSupportedRateLimitTypes mapping function
+func TestGetSupportedRateLimitTypes_ChatCompletions(t *testing.T) {
+	caps := []string{"chat-completions"}
+	got := models.GetSupportedRateLimitTypes(caps)
+	want := []string{"token", "request"}
+	if !stringSlicesEqual(got, want) {
+		t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v", caps, got, want)
+	}
+}
+
+func TestGetSupportedRateLimitTypes_Rerank(t *testing.T) {
+	caps := []string{"rerank"}
+	got := models.GetSupportedRateLimitTypes(caps)
+	want := []string{"request"}
+	if !stringSlicesEqual(got, want) {
+		t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v", caps, got, want)
+	}
+}
+
+func TestGetSupportedRateLimitTypes_Embeddings(t *testing.T) {
+	caps := []string{"embeddings"}
+	got := models.GetSupportedRateLimitTypes(caps)
+	want := []string{"token", "request"}
+	if !stringSlicesEqual(got, want) {
+		t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v", caps, got, want)
+	}
+}
+
+func TestGetSupportedRateLimitTypes_Image(t *testing.T) {
+	caps := []string{"image-text-inferencing"}
+	got := models.GetSupportedRateLimitTypes(caps)
+	want := []string{"request"}
+	if !stringSlicesEqual(got, want) {
+		t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v", caps, got, want)
+	}
+}
+
+func TestGetSupportedRateLimitTypes_Audio(t *testing.T) {
+	caps := []string{"audio-speech-recognition"}
+	got := models.GetSupportedRateLimitTypes(caps)
+	want := []string{"request"}
+	if !stringSlicesEqual(got, want) {
+		t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v", caps, got, want)
+	}
+}
+
+func TestGetSupportedRateLimitTypes_Empty(t *testing.T) {
+	caps := []string{}
+	got := models.GetSupportedRateLimitTypes(caps)
+	want := []string{"request"}
+	if !stringSlicesEqual(got, want) {
+		t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v", caps, got, want)
+	}
+}
+
+func TestGetSupportedRateLimitTypes_Unknown(t *testing.T) {
+	caps := []string{"unknown-capability"}
+	got := models.GetSupportedRateLimitTypes(caps)
+	want := []string{"request"}
+	if !stringSlicesEqual(got, want) {
+		t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v", caps, got, want)
+	}
+}
+
+// Tests for model details integration with model capabilities
+func TestMaasModelRefToModel_SupportedRateLimitTypesFromChatCapability(t *testing.T) {
+	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
+	u.SetAnnotations(map[string]string{
+		"opendatahub.io/model-capabilities": `["chat-completions"]`,
+	})
+	m := models.MaasModelRefToModel(u)
+	if m == nil || m.Details == nil {
+		t.Fatalf("expected model with details")
+	}
+	want := []string{"token", "request"}
+	if !stringSlicesEqual(m.Details.SupportedRateLimitTypes, want) {
+		t.Fatalf("SupportedRateLimitTypes = %v, want %v", m.Details.SupportedRateLimitTypes, want)
+	}
+}
+
+func TestMaasModelRefToModel_SupportedRateLimitTypesFromRerankCapability(t *testing.T) {
+	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
+	u.SetAnnotations(map[string]string{
+		"opendatahub.io/model-capabilities": `["rerank"]`,
+	})
+	m := models.MaasModelRefToModel(u)
+	if m == nil || m.Details == nil {
+		t.Fatalf("expected model with details")
+	}
+	want := []string{"request"}
+	if !stringSlicesEqual(m.Details.SupportedRateLimitTypes, want) {
+		t.Fatalf("SupportedRateLimitTypes = %v, want %v", m.Details.SupportedRateLimitTypes, want)
+	}
+}
+
+func TestMaasModelRefToModel_SupportedRateLimitTypesFromEmbeddingCapability(t *testing.T) {
+	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
+	u.SetAnnotations(map[string]string{
+		"opendatahub.io/model-capabilities": `["embeddings"]`,
+	})
+	m := models.MaasModelRefToModel(u)
+	if m == nil || m.Details == nil {
+		t.Fatalf("expected model with details")
+	}
+	want := []string{"token", "request"}
+	if !stringSlicesEqual(m.Details.SupportedRateLimitTypes, want) {
+		t.Fatalf("SupportedRateLimitTypes = %v, want %v", m.Details.SupportedRateLimitTypes, want)
+	}
+}
+
+func TestMaasModelRefToModel_SupportedRateLimitTypesNoCapabilities(t *testing.T) {
+	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
+	m := models.MaasModelRefToModel(u)
+	if m == nil {
+		t.Fatalf("expected model")
+	}
+	if m.Details != nil {
+		t.Fatalf("expected nil Details when no annotations, got %#v", m.Details)
+	}
+}
+
+func TestMaasModelRefToModel_SupportedRateLimitTypesInvalidJSON(t *testing.T) {
+	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
+	u.SetAnnotations(map[string]string{
+		"opendatahub.io/model-capabilities": `invalid-json`,
+	})
+	m := models.MaasModelRefToModel(u)
+	if m == nil {
+		t.Fatalf("expected model")
+	}
+	if m.Details != nil {
+		t.Fatalf("expected nil Details when capabilities JSON is invalid, got %#v", m.Details)
+	}
+}
+
+// stringSlicesEqual compares two string slices for equality
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
