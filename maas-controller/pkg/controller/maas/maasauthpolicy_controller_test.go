@@ -1477,6 +1477,139 @@ func TestMaaSAuthPolicyReconciler_MisidentifiedTenantDoesNotPoisonDefaultGateway
 	}
 }
 
+// An unmanaged MaasTenantConfig in a discovered namespace resolves to the default tenant
+// identity and falls back to the default gateway, which the default tenant namespace owns.
+func newDefaultGatewayFallbackFixture(t *testing.T) (client.Client, *MaaSAuthPolicyReconciler, ctrl.Request) {
+	t.Helper()
+	const (
+		defaultNamespace  = "models-as-a-service"
+		fallbackNamespace = "unmanaged-tenant"
+		modelName         = "llm"
+		policyName        = "fallback-policy"
+	)
+	objects := []client.Object{
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: defaultNamespace}},
+		&maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+			Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: defaultNamespace,
+			Labels: map[string]string{tenantreconcile.LabelManagedByAITenant: "true"},
+		}},
+		&maasv1alpha1.AITenant{
+			ObjectMeta: metav1.ObjectMeta{Name: tenantreconcile.DefaultAITenantName, Namespace: tenantreconcile.DefaultAITenantNamespace},
+			Status:     maasv1alpha1.AITenantStatus{TenantNamespace: defaultNamespace},
+		},
+		newDiscoveredTenantNamespace(fallbackNamespace, "unmanaged"),
+		&maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+			Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: fallbackNamespace,
+		}},
+		newMaaSModelRef(modelName, fallbackNamespace, "ExternalModel", modelName),
+		newHTTPRoute("maas-"+modelName, fallbackNamespace),
+		newMaaSAuthPolicy(policyName, fallbackNamespace, "team-a", maasv1alpha1.ModelRef{Name: modelName, Namespace: fallbackNamespace}),
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(objects...).
+		WithStatusSubresource(&maasv1alpha1.MaaSAuthPolicy{}).
+		Build()
+	r := &MaaSAuthPolicyReconciler{
+		Client:                          c,
+		Scheme:                          scheme,
+		GatewayNamespace:                "openshift-ingress",
+		GatewayName:                     "maas-default-gateway",
+		TenantNamespace:                 defaultNamespace,
+		TenantNamespaceDiscoveryEnabled: true,
+	}
+	return c, r, ctrl.Request{NamespacedName: types.NamespacedName{Name: policyName, Namespace: fallbackNamespace}}
+}
+
+func getGatewayAuthPolicy(t *testing.T, c client.Client, r *MaaSAuthPolicyReconciler) (*unstructured.Unstructured, error) {
+	t.Helper()
+	policy := &unstructured.Unstructured{}
+	policy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
+	err := c.Get(t.Context(), types.NamespacedName{Name: maasGatewayAuthPolicyName, Namespace: r.GatewayNamespace}, policy)
+	return policy, err
+}
+
+func TestMaaSAuthPolicyReconciler_FallbackNamespaceLeavesDefaultGatewayPolicyToOwner(t *testing.T) {
+	// given: the default tenant namespace wrote the default gateway's policy with its
+	// guardrail catalog, and Kuadrant enforces it
+	c, r, req := newDefaultGatewayFallbackFixture(t)
+	if _, err := r.reconcileGatewayAuthPolicy(t.Context(), logr.Discard(), nil, false, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName); err != nil {
+		t.Fatalf("seed gateway AuthPolicy from %s: %v", r.TenantNamespace, err)
+	}
+	seeded, err := getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get seeded gateway AuthPolicy: %v", err)
+	}
+	_ = unstructured.SetNestedSlice(seeded.Object, []any{
+		map[string]any{"type": "Accepted", "status": "True"},
+		map[string]any{"type": "Enforced", "status": "True"},
+	}, "status", "conditions")
+	_ = unstructured.SetNestedField(seeded.Object, seeded.GetGeneration(), "status", "observedGeneration")
+	if err := c.Update(t.Context(), seeded); err != nil {
+		t.Fatalf("mark gateway AuthPolicy enforced: %v", err)
+	}
+	seeded, err = getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get enforced gateway AuthPolicy: %v", err)
+	}
+
+	// when: a MaaSAuthPolicy in the fallback namespace reconciles
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile fallback policy: %v", err)
+	}
+
+	// then: the gateway policy is untouched and the fallback policy is Active
+	got, err := getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get gateway AuthPolicy: %v", err)
+	}
+	if got.GetResourceVersion() != seeded.GetResourceVersion() {
+		t.Errorf("gateway AuthPolicy rewritten from %s: resourceVersion %s, want %s",
+			req.Namespace, got.GetResourceVersion(), seeded.GetResourceVersion())
+	}
+	authorizationRules := nestedMapRequired(t, got, "spec", "defaults", "rules", "authorization")
+	if _, exists := authorizationRules["guardrail-checks-known"]; !exists {
+		t.Error("gateway AuthPolicy lost the default tenant's guardrail catalog rule")
+	}
+	policy := &maasv1alpha1.MaaSAuthPolicy{}
+	if err := c.Get(t.Context(), req.NamespacedName, policy); err != nil {
+		t.Fatalf("Get MaaSAuthPolicy: %v", err)
+	}
+	if policy.Status.Phase != maasv1alpha1.PhaseActive {
+		t.Errorf("fallback MaaSAuthPolicy phase = %q, want %q", policy.Status.Phase, maasv1alpha1.PhaseActive)
+	}
+	if len(policy.Status.AuthPolicies) != 0 {
+		t.Errorf("fallback MaaSAuthPolicy status.authPolicies = %v, want none", policy.Status.AuthPolicies)
+	}
+}
+
+func TestMaaSAuthPolicyReconciler_FallbackNamespaceWaitsForDefaultGatewayPolicy(t *testing.T) {
+	// given: the default gateway has no AuthPolicy yet
+	c, r, req := newDefaultGatewayFallbackFixture(t)
+
+	// when: a MaaSAuthPolicy in the fallback namespace reconciles
+	result, err := r.Reconcile(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Reconcile fallback policy: %v", err)
+	}
+
+	// then: it waits for the owner instead of creating the policy
+	if _, err := getGatewayAuthPolicy(t, c, r); !apierrors.IsNotFound(err) {
+		t.Errorf("Get gateway AuthPolicy error = %v, want NotFound: the fallback namespace created it", err)
+	}
+	policy := &maasv1alpha1.MaaSAuthPolicy{}
+	if err := c.Get(t.Context(), req.NamespacedName, policy); err != nil {
+		t.Fatalf("Get MaaSAuthPolicy: %v", err)
+	}
+	if policy.Status.Phase != maasv1alpha1.PhasePending {
+		t.Errorf("fallback MaaSAuthPolicy phase = %q, want %q", policy.Status.Phase, maasv1alpha1.PhasePending)
+	}
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("RequeueAfter = %v, want 10s", result.RequeueAfter)
+	}
+}
+
 // TestMaaSAuthPolicyReconciler_CachingConfiguration verifies that metadata rules
 // honor the configured TTL, TTL zero disables caching, and authorization rules
 // are never cached.

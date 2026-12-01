@@ -718,10 +718,20 @@ func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 	}
 
-	gwChanged, reconcileErr := r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, req.Namespace, tenantID, gatewayNs, gatewayName)
-	if reconcileErr != nil {
-		log.Error(reconcileErr, "failed to reconcile gateway AuthPolicy")
-		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile gateway AuthPolicy: %v", reconcileErr), statusSnapshot, reconcileErr)
+	gwChanged := false
+	if r.defaultGatewayPolicyOwnedElsewhere(req.Namespace, gatewayNs, gatewayName) {
+		log.Info("skipping gateway AuthPolicy write: the default gateway's policy is written from the default tenant namespace",
+			"tenantNamespace", req.Namespace,
+			"defaultTenantNamespace", r.TenantNamespace,
+			"gatewayNamespace", gatewayNs,
+			"gatewayName", gatewayName)
+	} else {
+		changed, reconcileErr := r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, req.Namespace, tenantID, gatewayNs, gatewayName)
+		if reconcileErr != nil {
+			log.Error(reconcileErr, "failed to reconcile gateway AuthPolicy")
+			return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile gateway AuthPolicy: %v", reconcileErr), statusSnapshot, reconcileErr)
+		}
+		gwChanged = changed
 	}
 	if gwChanged || legacyPolicyExists || policy.Status.Phase != maasv1alpha1.PhaseActive {
 		gatewayPolicyReady, readinessMessage, readinessErr := r.gatewayAuthPolicyReady(ctx, gatewayNs, gatewayName)
@@ -1776,6 +1786,17 @@ func isEmptyCollection(v any) bool {
 	default:
 		return false
 	}
+}
+
+// defaultGatewayPolicyOwnedElsewhere reports whether a MaaSAuthPolicy in namespace leaves the
+// default gateway's AuthPolicy to the default tenant namespace. A namespace whose
+// MaasTenantConfig is not managed by an AITenant resolves to the default tenant identity and
+// falls back to the default gateway. The policy holds one tenant's OIDC, guardrail catalog and
+// subscription headers, so a second writer rewrites it in turn. An empty TenantNamespace (unit
+// tests only) keeps every namespace a writer, as in the deletion path.
+func (r *MaaSAuthPolicyReconciler) defaultGatewayPolicyOwnedElsewhere(namespace, gatewayNamespace, gatewayName string) bool {
+	return r.TenantNamespace != "" && namespace != r.TenantNamespace &&
+		gatewayNamespace == r.GatewayNamespace && gatewayName == r.GatewayName
 }
 
 // reconcileGatewayAuthPolicy creates or updates the singleton Gateway-level AuthPolicy in

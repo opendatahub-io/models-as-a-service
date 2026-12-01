@@ -67,7 +67,17 @@ from multitenancy_helpers import (
     _create_expect_failure,
     _oc_run,
 )
-from test_helper import MODEL_NAMESPACE, MODEL_REF, _wait_for_maas_auth_policy_phase
+from test_authpolicy_generation_stability import (
+    POLL_INTERVAL,
+    STABILITY_WINDOW,
+    _get_authpolicy_generation,
+)
+from test_helper import (
+    MODEL_NAMESPACE,
+    MODEL_REF,
+    SIMULATOR_ACCESS_POLICY,
+    _wait_for_maas_auth_policy_phase,
+)
 
 pytestmark = pytest.mark.xdist_group("mt_lc_ns_discovery")
 
@@ -186,6 +196,41 @@ class TestTenantNamespaceDiscovery:
                 case["tenant_ns"],
                 expected_phase="Active",
             )
+        finally:
+            cleanup_discovery_case(case, delete_gateway=False)
+
+    @pytest.mark.full_suite
+    @pytest.mark.serial_exclusive  # measures the shared maas-gateway-auth generation
+    def test_fallback_namespace_leaves_default_gateway_authpolicy(self):
+        """A discovered namespace whose MaasTenantConfig no AITenant manages falls back to the
+        default gateway, but leaves its AuthPolicy to the default tenant namespace."""
+        _wait_for_maas_auth_policy_phase(SIMULATOR_ACCESS_POLICY, require_enforced=False)
+        initial_gen = _get_authpolicy_generation()
+        assert initial_gen is not None, (
+            f"AuthPolicy {GATEWAY_AUTH_POLICY_NAME} not found in {GATEWAY_NAMESPACE}"
+        )
+        case = new_discovery_case(use_default_gateway=True)
+        try:
+            apply_discovery_labels(case["tenant_ns"], case["tenant_label_name"])
+            apply_tenant_cr(case["tenant_ns"], DEFAULT_GATEWAY_NAME)
+            apply_maas_auth_policy(case["policy_name"], case["tenant_ns"])
+            wait_for_status_phase(
+                "maasauthpolicy",
+                case["policy_name"],
+                case["tenant_ns"],
+                expected_phase="Active",
+            )
+
+            deadline = time.monotonic() + STABILITY_WINDOW
+            while True:
+                gen = _get_authpolicy_generation()
+                assert gen == initial_gen, (
+                    f"{GATEWAY_NAMESPACE}/{GATEWAY_AUTH_POLICY_NAME} generation went from {initial_gen} to {gen} "
+                    f"after {case['tenant_ns']} reconciled; only the default tenant namespace may write it"
+                )
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(POLL_INTERVAL)
         finally:
             cleanup_discovery_case(case, delete_gateway=False)
 
