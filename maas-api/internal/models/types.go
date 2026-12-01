@@ -12,11 +12,40 @@ import (
 
 // Details contains additional metadata from LLMInferenceService annotations.
 type Details struct {
-	GenAIUseCase      string   `json:"genaiUseCase,omitempty"`
-	Description       string   `json:"description,omitempty"`
-	DisplayName       string   `json:"displayName,omitempty"`
-	ContextWindow     string   `json:"contextWindow,omitempty"`
-	ModelCapabilities []string `json:"modelCapabilities,omitempty"`
+	GenAIUseCase            string   `json:"genaiUseCase,omitempty"`
+	Description             string   `json:"description,omitempty"`
+	DisplayName             string   `json:"displayName,omitempty"`
+	ContextWindow           string   `json:"contextWindow,omitempty"`
+	ModelCapabilities       []string `json:"modelCapabilities,omitempty"`
+	SupportedRateLimitTypes []string `json:"supportedRateLimitTypes,omitempty"`
+}
+
+// GetSupportedRateLimitTypes derives supported rate-limit mechanisms from model capabilities.
+// Maps each capability to its supported quota types:
+//   - "chat-completions" → ["token", "request"]
+//   - "rerank" → ["request"]
+//   - "embeddings" → ["token", "request"]
+//   - "image-*", "audio-*" → ["request"]
+//   - default → ["request"]
+func GetSupportedRateLimitTypes(capabilities []string) []string {
+	if len(capabilities) == 0 {
+		return []string{"request"}
+	}
+
+	for _, cap := range capabilities {
+		switch {
+		case cap == "rerank":
+			return []string{"request"}
+		case cap == "chat-completions", cap == "embeddings":
+			return []string{"token", "request"}
+		case strings.HasPrefix(cap, "image-"), strings.HasPrefix(cap, "audio-"):
+			return []string{"request"}
+		default:
+			continue
+		}
+	}
+
+	return []string{"request"}
 }
 
 // SubscriptionInfo contains metadata about which subscription provides access to a model.
