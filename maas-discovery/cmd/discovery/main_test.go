@@ -133,18 +133,20 @@ func testLogger() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
 }
 
-func TestNewMetricsServer_DegradesGracefullyWhenCertsMissing(t *testing.T) {
+func TestNewMetricsServer_StartsWithoutCerts(t *testing.T) {
 	m := metrics.New()
 
-	// Secure metrics requested but the service-ca cert dir does not exist:
-	// the tenant API must keep starting, with the failure logged.
+	// The service-ca Secret can appear after the pod starts (the cert
+	// volume is optional), so the metrics server must be constructible
+	// without the certificate files: TLS handshakes fail until the
+	// certificate exists, and the tenant API is unaffected either way.
 	srv := newMetricsServer(testLogger(), m, metrics.ServerOptions{
 		Addr:       "127.0.0.1:0",
 		Secure:     true,
-		CertDir:    t.TempDir(), // empty: no tls.crt/tls.key
+		CertDir:    t.TempDir(), // empty: no tls.crt/tls.key yet
 		KubeClient: kubefake.NewSimpleClientset(),
 	})
-	assert.Nil(t, srv)
+	assert.NotNil(t, srv)
 }
 
 func TestNewMetricsServer_InsecureWithoutKubeRequirements(t *testing.T) {

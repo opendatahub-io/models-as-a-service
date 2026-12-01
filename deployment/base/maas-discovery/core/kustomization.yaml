@@ -5,6 +5,7 @@ resources:
   - deployment.yaml
   - service.yaml
   - metrics_service.yaml
+  - networkpolicy.yaml
 
 images:
   - name: maas-discovery

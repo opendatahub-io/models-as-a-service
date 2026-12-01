@@ -85,10 +85,10 @@ func (m *Metrics) NewServer(opts ServerOptions) (*http.Server, error) {
 	}
 
 	if opts.Secure {
-		tlsCfg, err := buildMetricsTLSConfig(opts.CertDir, opts.MinVersion, opts.CipherSuites)
-		if err != nil {
-			return nil, err
+		if opts.CertDir == "" {
+			return nil, errors.New("metrics cert dir is required when secure serving is enabled")
 		}
+		tlsCfg := buildMetricsTLSConfig(opts.CertDir, opts.MinVersion, opts.CipherSuites)
 		srv.TLSConfig = tlsCfg
 		if !slices.Contains(tlsCfg.NextProtos, "h2") {
 			disableHTTP2(srv)
@@ -102,11 +102,13 @@ func (m *Metrics) NewServer(opts ServerOptions) (*http.Server, error) {
 // authentication (TokenReview) and authorization (SubjectAccessReview for
 // GET /metrics). Any error fails closed.
 func metricsAuthFilter(log *slog.Logger, kubeClient kubernetes.Interface, next http.Handler) http.Handler {
+	// Resolve the default logger once, here: doing it inside the handler
+	// would write the captured variable on every request (a data race for
+	// direct NewServer callers that leave Log unset).
+	if log == nil {
+		log = slog.Default()
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if log == nil {
-			log = slog.Default()
-		}
-
 		token := bearerToken(r)
 		if token == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -201,13 +203,16 @@ func (l *metricsCertLoader) getCertificate(*tls.ClientHelloInfo) (*tls.Certifica
 	return &cert, nil
 }
 
-func buildMetricsTLSConfig(certDir string, profileMinVersion uint16, profileCipherSuites []uint16) (*tls.Config, error) {
+// buildMetricsTLSConfig builds the TLS config for secure metrics serving.
+// The certificate is loaded lazily on every handshake (metricsCertLoader):
+// the optional service-ca Secret can appear after the pod starts on a fresh
+// install, and requiring the files here would leave the metrics endpoint
+// disabled until a process restart. Until the certificate exists, TLS
+// handshakes fail and the endpoint simply serves nothing.
+func buildMetricsTLSConfig(certDir string, profileMinVersion uint16, profileCipherSuites []uint16) *tls.Config {
 	loader := &metricsCertLoader{
 		certFile: filepath.Join(certDir, "tls.crt"),
 		keyFile:  filepath.Join(certDir, "tls.key"),
-	}
-	if _, err := loader.getCertificate(nil); err != nil {
-		return nil, err
 	}
 
 	minVersion := uint16(tls.VersionTLS12)
@@ -224,7 +229,7 @@ func buildMetricsTLSConfig(certDir string, profileMinVersion uint16, profileCiph
 		tlsCfg.CipherSuites = profileCipherSuites
 	}
 
-	return tlsCfg, nil
+	return tlsCfg
 }
 
 func metricsNextProtos(minVersion uint16, cipherSuites []uint16) []string {

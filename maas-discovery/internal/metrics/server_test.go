@@ -238,3 +238,57 @@ func encodePEMKey(c tls.Certificate) []byte {
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
 }
+
+// TestNewServer_SecureStartsWithoutCert: the service-ca Secret can appear
+// after the pod starts (the cert volume is optional), so secure serving must
+// not require the certificate files at construction — the server starts,
+// handshakes fail until the certificate exists, and the first scrape after
+// it appears succeeds without a restart.
+func TestNewServer_SecureStartsWithoutCert(t *testing.T) {
+	m := metrics.New()
+	m.SetInformerSynced(metrics.ResourceAITenants, true)
+
+	// Empty cert dir: construction must succeed.
+	dir := t.TempDir()
+	srv, err := m.NewServer(metrics.ServerOptions{
+		Addr:       "127.0.0.1:0",
+		Secure:     true,
+		CertDir:    dir,
+		KubeClient: fakeAuthzClient("scraper", true),
+	})
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go srv.ServeTLS(ln, "", "") //nolint:errcheck // test server
+
+	url := "https://" + ln.Addr().String() + "/metrics"
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test-only, self-signed
+	}}
+
+	// Before the certificate exists, the handshake fails — but the tenant
+	// API is unaffected and the endpoint is simply not serving.
+	resp, err := client.Get(url)
+	require.Error(t, err, "TLS handshake must fail while the certificate is missing")
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	// The certificate appears (service-ca provisions the Secret, kubelet
+	// projects it into the mounted dir): the next scrape must succeed.
+	tlsCert, err := cert.Generate("maas-discovery-metrics-test")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tls.crt"), encodePEMCert(tlsCert), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "tls.key"), encodePEMKey(tlsCert), 0o600))
+
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer scraper-token")
+
+	resp, err = client.Do(req)
+	require.NoError(t, err, "the metrics endpoint must start serving once the certificate exists")
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
