@@ -44,6 +44,7 @@ jobs:
             const pull_number = pr.number;
             const headSha = pr.head.sha;
             const author = pr.user.login;
+            const isDependabot = author === 'dependabot[bot]';
 
             if (pr.head.repo.full_name !== baseRepo) {
               core.notice(
@@ -57,8 +58,11 @@ jobs:
             const approvalPolicyWorkflow = '.github/workflows/approval-policy.yml';
             const maxListFiles = 3000;
 
-            /** @returns {'docs'|'ci'|'test'|'other'} */
+            /** @returns {'docs'|'ci'|'test'|'deps'|'other'} */
             function classifyPath(filename) {
+              // dependabot only bumps go modules and github actions; its go.mod/go.sum
+              // changes need one review, not two
+              if (isDependabot && /(^|\/)go\.(mod|sum)$/.test(filename)) return 'deps';
               if (filename.startsWith('docs/')) return 'docs';
               if (/^(CONTRIBUTING|README|AGENTS|CLAUDE)\.md$/.test(filename)) return 'docs';
               if (
@@ -131,7 +135,7 @@ jobs:
               required = 1;
             }
 
-            const categoryOrder = ['docs', 'ci', 'test'];
+            const categoryOrder = ['docs', 'ci', 'test', 'deps'];
             const parts = categoryOrder.filter((c) => touched.has(c));
             let tier;
             if (fileListTruncated) {
@@ -224,7 +228,7 @@ jobs:
             core.summary.addHeading('Approval policy');
             core.summary.addRaw(
               `Tier: **${tier}** → requires **${required}** approving GitHub review(s) on commit \`${headSha.slice(0, 7)}\` (author and bots excluded).\n\n` +
-                `**Lightweight (1 review)** — every file is only in docs / ci / test buckets (see CONTRIBUTING.md).\n\n` +
+                `**Lightweight (1 review)** — every file is only in docs / ci / test buckets, or go.mod / go.sum on a Dependabot PR (see CONTRIBUTING.md).\n\n` +
                 `**Standard (2 reviews)** — production paths, renames from production paths, 3000+ listed files, empty file list, or edit to \`${approvalPolicyWorkflow}\`.\n\n` +
                 `**Override:** label \`${singleReviewOverrideLabel}\` on a standard PR lowers the requirement to **1** approving review (maintainers only; see CONTRIBUTING.md).\n\n` +
                 `Current: **${approvingCount}** approving review(s). Status: **${pass ? 'pass' : 'fail'}**.`,

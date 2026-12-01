@@ -203,6 +203,28 @@ Two PrometheusRule alerts monitor gateway authentication health. They cover all 
 
 See [Metrics & Dashboards](../observability/metrics-and-dashboards.md) for all Authorino metrics.
 
+## Troubleshooting: OIDCReady condition
+
+The MaaS controller probes the issuer's discovery document and JWKS endpoint and reports the outcome as the `OIDCReady` condition on the `AITenant`. It is re-probed every 5 minutes while the condition is `False` (every 30 seconds while `Unknown`), so issuer recovery and trusted-CA fixes are picked up without editing the `AITenant`. A `True` condition is not re-probed on a timer: it is refreshed whenever the `AITenant` is reconciled (for example after a spec change or a `MaasTenantConfig` update). A transition to `False` also emits a warning event (visible in `oc describe`). `OIDCReady` is independent of `Ready`: API-key access keeps working during an OIDC outage, so an OIDC failure never marks the tenant degraded.
+
+```sh
+oc get aitenant <name> -n <ns> -o jsonpath='{.status.conditions[?(@.type=="OIDCReady")]}'
+```
+
+| Status | Reason | Meaning | Fix |
+|--------|--------|---------|-----|
+| True | `Available` | Discovery and JWKS are reachable, issuer matches | Nothing. |
+| False | `ClientConfigIncomplete` | `clientId` empty, or the `clientSecretRef` Secret is missing or lacks the key | Set the client ID / fix the Secret. |
+| False | `IssuerUnreachable` | DNS failure, connection refused, timeout — or blocked egress | Check DNS and the IdP; in restricted environments, allow maas-controller egress to the issuer (NetworkPolicy, as for Authorino's JWKS fetch). |
+| False | `TLSUntrusted` | The TLS certificate of the issuer or of its `jwks_uri` endpoint failed verification: unknown CA, expired, or hostname mismatch | Check both certificates' expiry and hostnames (the controller log has the exact error). For an unknown CA, add it to the DSCInitialization `spec.trustedCABundle.customCABundle`; picked up within ~5 minutes. |
+| False | `DiscoveryFailed` | Discovery endpoint returned non-200 or invalid JSON | Check the issuer URL and the IdP. |
+| False | `IssuerMismatch` | Discovery `issuer` does not match `spec.oidc.issuerUrl` (trailing `/` ignored) | Correct `spec.oidc.issuerUrl`. |
+| False | `JWKSUnavailable` | `jwks_uri` missing, non-200, or no keys | Check the IdP's JWKS endpoint. |
+| Unknown | `ClientConfigCheckFailed` | The controller could not read the `clientSecretRef` Secret (API server or RBAC error, not a missing Secret) | Check the maas-controller log and its read access to Secrets in the tenant namespace. Retried every 30 seconds. |
+| Unknown | `TrustedCABundleCheckFailed` | The controller could not read the `MaasTenantConfig` or the `odh-trusted-ca-bundle` ConfigMap, so it did not probe the issuer | Check the maas-controller log and its read access. Retried every 30 seconds. |
+
+**Known limitations:** a wrong client **secret value** cannot be detected by probing (it only fails at token exchange), and the condition reports **issuer health, not the auth proxy's own health** — `OIDCReady=True` beside a crash-looping proxy is possible. Proxy health is reported separately by the AI Gateway controller's `ConsumerPortalProxyReady` condition.
+
 ## Security controls and responsibilities
 
 This table covers the non-functional security requirements (NFRs) raised during GA refinement. Each row states who enforces the control and what an operator needs to know.
