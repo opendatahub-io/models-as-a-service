@@ -186,6 +186,10 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, found)
 			assert.Equal(t, int64(1032), inflateRatio)
+			// The provider is not asked for gzip: RHCL 1.4 does not count a response the
+			// decompressor decoded.
+			assert.False(t, nestedBool(t, decompressor,
+				"patch", "value", "typed_config", "request_direction_config", "advertise_accept_encoding"))
 			// Request bodies stay as the client sent them.
 			assert.False(t, nestedBool(t, decompressor,
 				"patch", "value", "typed_config", "request_direction_config", "common_config", "enabled", "default_value"))

@@ -1,4 +1,4 @@
-"""OpenAI-shaped chat provider that gzips its responses when asked to.
+"""OpenAI-shaped chat provider that gzips its responses when asked to, and unasked on demand.
 
 Not a test module: ``test_tenant_external_model_shared.py`` ships this file to the cluster
 in a ConfigMap and runs it as the provider of a quota model. The simulators the suite
@@ -7,18 +7,22 @@ a compressed response (RHAI-48855). Standard library only, so any Python image r
 
 Every chat completion carries ``usage.total_tokens`` (TOTAL_TOKENS) and says in
 the assistant message what the provider was asked for and what it sent back, for example
-``accept-encoding=gzip content-encoding=gzip``, so a test can tell a counted compressed
-response from a provider that was never asked to compress.
+``accept-encoding=none content-encoding=gzip``, so a test can tell a counted compressed
+response from a provider that did not compress.
+
+A request is answered in gzip when its Accept-Encoding asks for it, like any provider, or
+when its last message is UNASKED_PROMPT or LONG_PROMPT: a gateway that does not ask for
+gzip still has to count a provider that sends it.
 
 A request with ``"stream": true`` is answered as server-sent events, the usage in the last
 one. The provider waits STREAM_PAUSE seconds after the first event and flushes the gzip
 stream after every event, so a test can tell a gateway that passes events on as they
 arrive from one that waits for the end of the stream.
 
-A request whose last message is LONG_PROMPT gets LONG_REPLY appended to that message: one
-sentence over and over, which gzip packs past the 100:1 where Envoy's decompressor stops
-unless it is configured otherwise. The provider answers 500 rather than send a reply that
-packs less, so a test cannot pass without having crossed that limit.
+LONG_PROMPT also gets LONG_REPLY appended to the assistant message: one sentence over and
+over, which gzip packs past the 100:1 where Envoy's decompressor stops unless it is
+configured otherwise. The provider answers 500 rather than send a reply that packs less,
+so a test cannot pass without having crossed that limit.
 
 Listens on port 8000, with TLS when TLS_CERT and TLS_KEY name a certificate and its key.
 """
@@ -37,6 +41,7 @@ TOTAL_TOKENS = 2
 STREAM_PAUSE = 1.0
 # Envoy's default max_inflate_ratio. The gzip format itself cannot exceed 1032:1.
 DEFAULT_INFLATE_RATIO = 100
+UNASKED_PROMPT = "compress anyway"
 LONG_PROMPT = "repeat yourself"
 LONG_REPLY = "The quick brown fox jumps over the lazy dog. " * 2048
 
@@ -108,9 +113,10 @@ class Provider(BaseHTTPRequestHandler):
             request = json.loads(self._request_body() or b"{}")
         except ValueError:
             request = {}
+        prompt = (request.get("messages") or [{}])[-1].get("content")
         # Every Accept-Encoding header, so a second one cannot hide behind the first.
         asked = ", ".join(self.headers.get_all("Accept-Encoding") or [])
-        compress = "gzip" in asked.lower()
+        compress = "gzip" in asked.lower() or prompt in (UNASKED_PROMPT, LONG_PROMPT)
         said = [f"accept-encoding={asked or 'none'}", f" content-encoding={'gzip' if compress else 'identity'}"]
         completion = {
             "id": "chatcmpl-e2e-gzip",
@@ -138,7 +144,7 @@ class Provider(BaseHTTPRequestHandler):
             )
             return
         content = "".join(said)
-        long = (request.get("messages") or [{}])[-1].get("content") == LONG_PROMPT
+        long = prompt == LONG_PROMPT
         if long:
             content += "\n" + LONG_REPLY
         message = {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}

@@ -32,9 +32,9 @@ const (
 	MaxGatewayBodyBufferLimitMB               int64 = 64
 	GatewayBodyBufferLimitEnvoyFilterBaseName       = "maas-gateway-body-buffer-limit"
 
-	// GatewayContentEncodingEnvoyFilterBaseName names the EnvoyFilter that decodes
-	// compressed provider responses before Kuadrant's wasm filter reads token usage
-	// from them, and re-encodes them for clients that asked for compression.
+	// GatewayContentEncodingEnvoyFilterBaseName names the EnvoyFilter that keeps provider
+	// responses uncompressed where Kuadrant's wasm filter reads token usage from them,
+	// and compresses them for clients that asked for it.
 	GatewayContentEncodingEnvoyFilterBaseName = "maas-gateway-encoding"
 	// GatewayContentEncodingEnvoyFilterPriority orders that EnvoyFilter after every other
 	// one that inserts HTTP filters on the gateway: Kuadrant's (0), payload-processing

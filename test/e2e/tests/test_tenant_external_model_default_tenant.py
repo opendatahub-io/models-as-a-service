@@ -491,20 +491,17 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             ("gzip, deflate, br", "gzip"),
             # The Gateway only compresses with gzip, so this client gets a plain body.
             ("br", None),
-            ("identity", None),
         ],
     )
-    def test_provider_is_asked_for_gzip_only(
+    def test_provider_is_not_asked_to_compress(
         self, gateway_url, implicit_model, accept_encoding, client_encoding
     ):
-        """The Gateway takes the client's Accept-Encoding off the request and asks
-        the provider for gzip, the one encoding it decodes before the token counter
-        reads the response; the client still gets the encoding it asked for.
+        """The Gateway takes the client's Accept-Encoding off the request, so the
+        provider answers uncompressed and the token counter can read the response;
+        the client still gets gzip from the Gateway when it accepts it.
 
         Without that a provider answers in whatever the client accepts, the counter
-        cannot parse the body and the request is never counted (RHAI-48855). The
-        echo endpoint compresses on request, so every case also sends a compressed
-        provider response through the Gateway.
+        cannot parse the body and the request is never counted (RHAI-48855).
         """
         response = _infer(
             gateway_url,
@@ -516,9 +513,12 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             f"expected 200 through {DEFAULT_GATEWAY_NAME}, got {response.status_code}: "
             f"{redact_sensitive(response.text)}"
         )
-        assert _provider_header_values(response, "accept-encoding") == ["gzip"], (
+        provider_headers = echo_headers(response)
+        # An answer without echoed headers would pass the next check for nothing.
+        assert provider_headers, f"the provider echoed no request headers: {redact_sensitive(response.text)}"
+        assert "accept-encoding" not in provider_headers, (
             f"client sent Accept-Encoding: {accept_encoding}; "
-            f"provider headers: {redact_sensitive(echo_headers(response))}"
+            f"provider headers: {redact_sensitive(provider_headers)}"
         )
         assert response.headers.get("Content-Encoding") == client_encoding, (
             f"client sent Accept-Encoding: {accept_encoding}, "

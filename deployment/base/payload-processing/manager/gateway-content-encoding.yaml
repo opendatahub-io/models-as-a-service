@@ -13,10 +13,11 @@ spec:
   # gzip by default, so a provider that honours Accept-Encoding went uncounted (RHAI-48855).
   #
   # Two filters fix that without taking compression away from clients:
-  #   compressor (first)             takes the client's Accept-Encoding off the request, and
-  #                                  re-encodes the response for clients that asked for gzip
-  #   decompressor (before router)   asks the provider for gzip only, and decodes the reply
-  #                                  before any other filter reads it
+  #   compressor (first)             takes the client's Accept-Encoding off the request, so
+  #                                  the provider is not asked to compress, and compresses
+  #                                  the response for clients that asked for gzip
+  #   decompressor (before router)   decodes a response the provider gzipped anyway, before
+  #                                  any other filter reads it
   # Response path: router -> decompressor -> EPP -> ext_proc -> wasm -> ... -> compressor.
   #
   # Must be applied AFTER every other EnvoyFilter that inserts HTTP filters on the gateway:
@@ -50,8 +51,8 @@ spec:
             "@type": type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor
             response_direction_config:
               # The filter keeps the client's value for its own decision and removes the
-              # header, so the provider only sees what the decompressor advertises. Without
-              # this a client asking for br or zstd gets a body the decompressor cannot decode.
+              # header, so the provider is not asked for any encoding. Without this it
+              # answers in whatever the client accepts, br and zstd included.
               remove_accept_encoding_header: true
             # Default content types: JSON is compressed, text/event-stream is not, so
             # streamed responses are passed through as they arrive.
@@ -89,10 +90,15 @@ spec:
                 # one read expand (100 times before, 1032 now). Nothing is allocated up
                 # front, so every other response takes the memory it did before.
                 max_inflate_ratio: 1032
-            # Request bodies are left as the client sent them: by the time a request gets
-            # here every filter that reads it has already run. Advertising gzip to the
-            # provider depends on response decompression, not on this flag.
             request_direction_config:
+              # Do not ask the provider for gzip. Envoy ends every response it decompresses
+              # with trailers, and the wasm filter of RHCL 1.4 only reports token usage when
+              # the body ends the stream: asking would leave every response uncounted there.
+              # RHCL 1.5 does count a decompressed response, so on it a provider that
+              # compresses without being asked is counted too.
+              advertise_accept_encoding: false
+              # Request bodies are left as the client sent them: by the time a request gets
+              # here every filter that reads it has already run.
               common_config:
                 enabled:
                   default_value: false

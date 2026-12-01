@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -52,10 +53,11 @@ from pathlib import Path
 
 import pytest
 import requests
-from gzip_usage_provider import LONG_PROMPT, LONG_REPLY
+from gzip_usage_provider import LONG_PROMPT, LONG_REPLY, UNASKED_PROMPT
 from multitenancy_helpers import (
     delete_namespace_best_effort,
     get_json_or_none,
+    list_json,
     redact_sensitive,
     wait_until,
 )
@@ -105,9 +107,11 @@ SA_SERVICE_CA = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"
 SERVING_CERT_ANNOTATION = "service.beta.openshift.io/serving-cert-secret-name"
 
 # The simulator never compresses, so a second provider covers what the gateway
-# does with a compressed response: it gzips whenever it is asked to and reports
-# two tokens on every response.
+# does about compression: it gzips when it is asked to, or unasked for the
+# prompts that say so, and reports two tokens on every response.
 GZIP_USAGE_PROVIDER = Path(__file__).with_name("gzip_usage_provider.py")
+# What that provider reports after gzipping a response the gateway did not ask it to.
+GZIPPED_UNASKED = "accept-encoding=none content-encoding=gzip"
 
 
 @pytest.fixture(scope="module")
@@ -522,8 +526,8 @@ def _usage_provider(
     the simulator's OpenAI-shaped bodies do.
 
     ``compressing`` swaps the simulator for ``gzip_usage_provider.py``, which
-    gzips its responses whenever it is asked to; the Service, certificate and
-    provider config stay the same.
+    can gzip its responses; the Service, certificate and provider config stay
+    the same.
     """
     suffix = uuid.uuid4().hex[:6]
     sim = f"e2e-usage-sim-{suffix}"
@@ -646,7 +650,13 @@ class _Stream:
 
 
 def _stream_external_chat(
-    gateway_url: str, model_namespace: str, client_model_name: str, api_key: str, *, provider_path: str
+    gateway_url: str,
+    model_namespace: str,
+    client_model_name: str,
+    api_key: str,
+    *,
+    provider_path: str,
+    content: str = "multi-tenant external model e2e",
 ) -> _Stream:
     """infer_external_chat for a streamed completion, without the retries: the
     events are read as they arrive, and a stream that has started cannot be
@@ -656,7 +666,7 @@ def _stream_external_chat(
         headers={"Authorization": f"Bearer {api_key}"},
         json={
             "model": client_model_name,
-            "messages": [{"role": "user", "content": "multi-tenant external model e2e"}],
+            "messages": [{"role": "user", "content": content}],
             "stream": True,
         },
         timeout=45,
@@ -714,6 +724,26 @@ def _exhaust_budget(
     if last is not None and last.status_code == 404:
         raise AssertionError(f"{case['gateway_name']} still answers 404 for {model['client_name']} after 90s")
     return served, last
+
+
+def _require_decompressed_responses_counted() -> None:
+    """Skip where the policy engine serves a response the gateway decompressed
+    without counting it.
+
+    Envoy ends such a response with trailers, and an older wasm filter only
+    reports token usage when the body ends the stream: RHCL 1.4.3 does not
+    count it, RHCL 1.5.0 does. Kuadrant 1.6 is the upstream of RHCL 1.5.
+    """
+    counts_since = {"rhcl-operator": (1, 5), "kuadrant-operator": (1, 6)}
+    operator_namespace = os.environ.get("RHCL_NAMESPACE", "kuadrant-system")
+    for csv in list_json("clusterserviceversions.operators.coreos.com", operator_namespace):
+        name = csv["metadata"]["name"]
+        match = re.match(r"(rhcl-operator|kuadrant-operator)\.v(\d+)\.(\d+)", name)
+        if match and (int(match[2]), int(match[3])) < counts_since[match[1]]:
+            pytest.skip(
+                f"{name} does not count a response the gateway decompressed: "
+                "that needs RHCL 1.5 or Kuadrant 1.6"
+            )
 
 
 class TestTenantQuotaIsolation:
@@ -813,20 +843,20 @@ class TestTenantQuotaIsolation:
 
 @pytest.mark.full_suite
 class TestCompressedResponsesAreCounted:
-    """A provider response that is compressed on the wire still counts against
-    the token budget.
+    """Compression does not keep a response out of the token budget.
 
     The token counter reads ``usage.total_tokens`` from the response body and
-    cannot read a compressed one, so the gateway asks the provider for gzip
-    only and decodes the reply before the counter sees it (RHAI-48855). Before
-    that, a client sending ``Accept-Encoding: gzip`` (what ``requests``, httpx
-    and the OpenAI and Anthropic SDKs do by default) was never rate limited.
+    cannot read a compressed one, so a client sending ``Accept-Encoding: gzip``
+    (what ``requests``, httpx and the OpenAI and Anthropic SDKs do by default)
+    was never rate limited (RHAI-48855). The gateway now takes that header off
+    the request, so the provider is not asked to compress, and decodes a
+    response the provider gzipped anyway before the counter sees it.
 
     The simulator never compresses, so the model is served by
-    ``gzip_usage_provider.py``, which gzips whenever it is asked to and says in
-    its answer what it was asked for and what it sent. The tests spend the
-    same one-minute budget, so each one after the first may first wait for it
-    to reset.
+    ``gzip_usage_provider.py``, which gzips when it is asked to, or unasked
+    for the prompts that say so, and says in its answer what it was asked for
+    and what it sent. The tests spend the same one-minute budget, so each one
+    after the first may first wait for it to reset.
     """
 
     @pytest.fixture(scope="class")
@@ -853,10 +883,22 @@ class TestCompressedResponsesAreCounted:
         access = _serve_in_tenant(env, case, model, token_limit=LIMITED_TOKEN_LIMIT, window="1m")
         return {"model": model, "access": access, "usage": usage}
 
-    def test_compressed_responses_exhaust_the_budget(self, shared_env, compressed_model):
+    @pytest.fixture(params=["provider-not-asked", "provider-gzips-anyway"])
+    def provider_case(self, request) -> tuple[dict, str]:
+        """One way the provider answers: the request arguments that make it, and
+        what it then reports. It is never asked to compress, whatever the client
+        accepts, and a response it gzips anyway is only counted by a recent
+        policy engine."""
+        if request.param == "provider-not-asked":
+            return {}, "accept-encoding=none content-encoding=identity"
+        _require_decompressed_responses_counted()
+        return {"content": UNASKED_PROMPT}, GZIPPED_UNASKED
+
+    def test_responses_exhaust_the_budget(self, shared_env, compressed_model, provider_case):
         case = shared_env["tenant_a"]
         model = compressed_model["model"]
         _require_client_name_alias(model, case)
+        prompt, report = provider_case
 
         # requests asks for "gzip, deflate" unless told otherwise: the header
         # is left at the client's default on purpose.
@@ -865,18 +907,16 @@ class TestCompressedResponsesAreCounted:
             model,
             compressed_model["access"]["api_key"],
             compressed_model["usage"]["provider_path"],
+            infer=partial(infer_external_chat, **prompt),
         )
-        provider_saw = {r.json()["choices"][0]["message"]["content"] for r in served}
+        provider_said = {r.json()["choices"][0]["message"]["content"] for r in served}
         assert limited is not None and limited.status_code == 429, (
             f"{len(served)} responses of two tokens each never exhausted a {LIMITED_TOKEN_LIMIT}-token "
-            f"budget: compressed responses are not counted. Provider reported: {sorted(provider_saw)}"
+            f"budget: they are not counted. Provider reported: {sorted(provider_said)}"
         )
         assert served, "hit 429 before any successful inference (limits not live?)"
-        # The 429 only proves the point if the provider did compress: it was
-        # asked for gzip and nothing else, whatever the client accepts.
-        assert provider_saw == {"accept-encoding=gzip content-encoding=gzip"}, (
-            f"the provider must be asked for gzip only and answer in it, it reported: {sorted(provider_saw)}"
-        )
+        # The 429 only proves the point if the provider answered as this case has it.
+        assert provider_said == {report}, f"the provider must report {report!r}, it reported: {sorted(provider_said)}"
         # And the client still gets the compression it asked for.
         client_got = {r.headers.get("Content-Encoding") for r in served}
         assert client_got == {"gzip"}, f"client asked for gzip, got Content-Encoding: {client_got}"
@@ -885,6 +925,7 @@ class TestCompressedResponsesAreCounted:
         """A completion that repeats itself inflates to more than 100 times its
         compressed size. Envoy's decompressor stops there by default and hands
         the token counter a truncated body, so the gateway raises that limit."""
+        _require_decompressed_responses_counted()
         case = shared_env["tenant_a"]
         model = compressed_model["model"]
         _require_client_name_alias(model, case)
@@ -904,32 +945,33 @@ class TestCompressedResponsesAreCounted:
         for response in served:
             said, _, reply = response.json()["choices"][0]["message"]["content"].partition("\n")
             # The provider only sends this reply when gzip packs it past 100:1.
-            assert said == "accept-encoding=gzip content-encoding=gzip", (
-                f"the provider must be asked for gzip only and answer in it, it reported: {said!r}"
-            )
+            assert said == GZIPPED_UNASKED, f"the provider must report {GZIPPED_UNASKED!r}, it reported: {said!r}"
             whole = reply == LONG_REPLY
             assert whole, f"{len(reply)} of {len(LONG_REPLY)} bytes of the completion arrived"
 
-    def test_compressed_streams_are_counted_as_they_arrive(self, shared_env, compressed_model):
+    def test_streams_are_counted_as_they_arrive(self, shared_env, compressed_model, provider_case):
         case = shared_env["tenant_a"]
         model = compressed_model["model"]
-        api_key = compressed_model["access"]["api_key"]
-        provider_path = compressed_model["usage"]["provider_path"]
         _require_client_name_alias(model, case)
+        prompt, report = provider_case
 
-        streams, limited = _exhaust_budget(case, model, api_key, provider_path, infer=_stream_external_chat)
+        streams, limited = _exhaust_budget(
+            case,
+            model,
+            compressed_model["access"]["api_key"],
+            compressed_model["usage"]["provider_path"],
+            infer=partial(_stream_external_chat, **prompt),
+        )
         assert limited is not None and limited.status_code == 429, (
             f"{len(streams)} streams of two tokens each never exhausted a {LIMITED_TOKEN_LIMIT}-token "
-            "budget: compressed streams are not counted"
+            "budget: they are not counted"
         )
         assert streams, "hit 429 before any stream was served (limits not live?)"
         for stream in streams:
             said = "".join(
                 choice["delta"].get("content", "") for _, event in stream.events for choice in event["choices"]
             )
-            assert said == "accept-encoding=gzip content-encoding=gzip", (
-                f"the provider must be asked for gzip only and stream in it, it reported: {said!r}"
-            )
+            assert said == report, f"the provider must report {report!r}, it reported: {said!r}"
             # The provider waits a second after its first event. A gateway that
             # held the stream back until all of it was decoded would deliver
             # the events together.
