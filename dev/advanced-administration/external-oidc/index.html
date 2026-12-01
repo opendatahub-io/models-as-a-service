@@ -2298,6 +2298,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#troubleshooting-oidcready-condition" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Troubleshooting: OIDCReady condition
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#security-controls-and-responsibilities" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3482,6 +3493,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#troubleshooting-oidcready-condition" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Troubleshooting: OIDCReady condition
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#security-controls-and-responsibilities" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3806,6 +3828,77 @@ MaaS uses the same allowlist for every authenticated group, so every group that 
 <li>Consider increasing <code>ttl</code> if the IdP is slow but reliable</li>
 </ul>
 <p>See <a href="../../observability/metrics-and-dashboards/">Metrics &amp; Dashboards</a> for all Authorino metrics.</p>
+<h2 id="troubleshooting-oidcready-condition">Troubleshooting: OIDCReady condition</h2>
+<p>The MaaS controller probes the issuer's discovery document and JWKS endpoint and reports the outcome as the <code>OIDCReady</code> condition on the <code>AITenant</code>. It is re-probed every 5 minutes while the condition is <code>False</code> (every 30 seconds while <code>Unknown</code>), so issuer recovery and trusted-CA fixes are picked up without editing the <code>AITenant</code>. A <code>True</code> condition is not re-probed on a timer: it is refreshed whenever the <code>AITenant</code> is reconciled (for example after a spec change or a <code>MaasTenantConfig</code> update). A transition to <code>False</code> also emits a warning event (visible in <code>oc describe</code>). <code>OIDCReady</code> is independent of <code>Ready</code>: API-key access keeps working during an OIDC outage, so an OIDC failure never marks the tenant degraded.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>oc<span class="w"> </span>get<span class="w"> </span>aitenant<span class="w"> </span>&lt;name&gt;<span class="w"> </span>-n<span class="w"> </span>&lt;ns&gt;<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.conditions[?(@.type==&quot;OIDCReady&quot;)]}&#39;</span>
+</code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Reason</th>
+<th>Meaning</th>
+<th>Fix</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>True</td>
+<td><code>Available</code></td>
+<td>Discovery and JWKS are reachable, issuer matches</td>
+<td>Nothing.</td>
+</tr>
+<tr>
+<td>False</td>
+<td><code>ClientConfigIncomplete</code></td>
+<td><code>clientId</code> empty, or the <code>clientSecretRef</code> Secret is missing or lacks the key</td>
+<td>Set the client ID / fix the Secret.</td>
+</tr>
+<tr>
+<td>False</td>
+<td><code>IssuerUnreachable</code></td>
+<td>DNS failure, connection refused, timeout — or blocked egress</td>
+<td>Check DNS and the IdP; in restricted environments, allow maas-controller egress to the issuer (NetworkPolicy, as for Authorino's JWKS fetch).</td>
+</tr>
+<tr>
+<td>False</td>
+<td><code>TLSUntrusted</code></td>
+<td>The TLS certificate of the issuer or of its <code>jwks_uri</code> endpoint failed verification: unknown CA, expired, or hostname mismatch</td>
+<td>Check both certificates' expiry and hostnames (the controller log has the exact error). For an unknown CA, add it to the DSCInitialization <code>spec.trustedCABundle.customCABundle</code>; picked up within ~5 minutes.</td>
+</tr>
+<tr>
+<td>False</td>
+<td><code>DiscoveryFailed</code></td>
+<td>Discovery endpoint returned non-200 or invalid JSON</td>
+<td>Check the issuer URL and the IdP.</td>
+</tr>
+<tr>
+<td>False</td>
+<td><code>IssuerMismatch</code></td>
+<td>Discovery <code>issuer</code> does not match <code>spec.oidc.issuerUrl</code> (trailing <code>/</code> ignored)</td>
+<td>Correct <code>spec.oidc.issuerUrl</code>.</td>
+</tr>
+<tr>
+<td>False</td>
+<td><code>JWKSUnavailable</code></td>
+<td><code>jwks_uri</code> missing, non-200, or no keys</td>
+<td>Check the IdP's JWKS endpoint.</td>
+</tr>
+<tr>
+<td>Unknown</td>
+<td><code>ClientConfigCheckFailed</code></td>
+<td>The controller could not read the <code>clientSecretRef</code> Secret (API server or RBAC error, not a missing Secret)</td>
+<td>Check the maas-controller log and its read access to Secrets in the tenant namespace. Retried every 30 seconds.</td>
+</tr>
+<tr>
+<td>Unknown</td>
+<td><code>TrustedCABundleCheckFailed</code></td>
+<td>The controller could not read the <code>MaasTenantConfig</code> or the <code>odh-trusted-ca-bundle</code> ConfigMap, so it did not probe the issuer</td>
+<td>Check the maas-controller log and its read access. Retried every 30 seconds.</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Known limitations:</strong> a wrong client <strong>secret value</strong> cannot be detected by probing (it only fails at token exchange), and the condition reports <strong>issuer health, not the auth proxy's own health</strong> — <code>OIDCReady=True</code> beside a crash-looping proxy is possible. Proxy health is reported separately by the AI Gateway controller's <code>ConsumerPortalProxyReady</code> condition.</p>
 <h2 id="security-controls-and-responsibilities">Security controls and responsibilities</h2>
 <p>This table covers the non-functional security requirements (NFRs) raised during GA refinement. Each row states who enforces the control and what an operator needs to know.</p>
 <table>
@@ -3890,7 +3983,7 @@ MaaS uses the same allowlist for every authenticated group, so every group that 
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="November 6, 2026 10:28:52 UTC">November 6, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 1, 2026 08:53:46 UTC">December 1, 2026</span>
   </span>
 
     
