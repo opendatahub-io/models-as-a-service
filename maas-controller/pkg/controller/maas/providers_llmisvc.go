@@ -172,8 +172,7 @@ func (h *llmisvcHandler) GetModelEndpoint(ctx context.Context, log logr.Logger, 
 
 	if len(model.Status.HTTPRouteHostnames) > 0 {
 		hostname := model.Status.HTTPRouteHostnames[0]
-		return h.r.withOpenShiftRouteFallback(
-			ctx, log, fmt.Sprintf("https://%s/%s", hostname, model.Name), gatewayName, gatewayNS)
+		return fmt.Sprintf("https://%s/%s", hostname, model.Name), nil
 	}
 
 	gateway := &gatewayapiv1.Gateway{}

@@ -392,8 +392,7 @@ func (h *externalModelHandler) GetModelEndpoint(ctx context.Context, log logr.Lo
 	gatewayNS := model.Status.HTTPRouteGatewayNamespace
 
 	if len(model.Status.HTTPRouteHostnames) > 0 {
-		return h.r.withOpenShiftRouteFallback(
-			ctx, log, fmt.Sprintf("https://%s", model.Status.HTTPRouteHostnames[0]), gatewayName, gatewayNS)
+		return fmt.Sprintf("https://%s", model.Status.HTTPRouteHostnames[0]), nil
 	}
 
 	gateway := &gatewayapiv1.Gateway{}

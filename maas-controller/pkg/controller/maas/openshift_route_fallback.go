@@ -142,6 +142,11 @@ func admittedHostOnlyRouteEndpoint(
 	if weightFound && targetWeight == 0 {
 		return openShiftRouteEndpoint{}, false
 	}
+	alternateBackends, alternateBackendsFound, _ := unstructured.NestedSlice(
+		route.Object, "spec", "alternateBackends")
+	if alternateBackendsFound && len(alternateBackends) > 0 {
+		return openShiftRouteEndpoint{}, false
+	}
 	routePath, pathFound, _ := unstructured.NestedString(route.Object, "spec", "path")
 	if pathFound && routePath != "" {
 		return openShiftRouteEndpoint{}, false

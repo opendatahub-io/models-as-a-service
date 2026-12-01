@@ -83,6 +83,29 @@ func TestLLMISvcStatusFallsBackToOpenShiftRoute(t *testing.T) {
 	}
 }
 
+func TestLLMISvcGetModelEndpointKeepsClusterLocalHTTPRouteHostname(t *testing.T) {
+	model := newMaaSModelRefForLLMISvc("test-model", "default", "test-llmisvc")
+	model.Status.HTTPRouteGatewayName = "tenant-gateway"
+	model.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	model.Status.HTTPRouteHostnames = []string{"tenant-gateway.tenant-ingress.svc.cluster.local"}
+
+	r, _ := newTestReconcilerWithMapper(
+		model,
+		newGatewayWithStatusAddress("tenant-gateway", "tenant-ingress", "tenant-gateway.tenant-ingress.svc.cluster.local"),
+		newGatewayService("tenant-gateway-service", "tenant-ingress", "tenant-gateway"),
+		newAdmittedRoute("tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true),
+	)
+	handler := &llmisvcHandler{r: r}
+
+	endpoint, err := handler.GetModelEndpoint(context.Background(), zap.New(zap.UseDevMode(true)), model)
+	if err != nil {
+		t.Fatalf("GetModelEndpoint: unexpected error: %v", err)
+	}
+	if endpoint != "https://tenant-gateway.tenant-ingress.svc.cluster.local/test-model" {
+		t.Errorf("GetModelEndpoint = %q, want %q", endpoint, "https://tenant-gateway.tenant-ingress.svc.cluster.local/test-model")
+	}
+}
+
 func TestExternalModelGetModelEndpointFallsBackToOpenShiftRoute(t *testing.T) {
 	model := newExternalModel("shared", "default", "", "")
 	model.Status.HTTPRouteGatewayName = "tenant-gateway"
@@ -105,11 +128,11 @@ func TestExternalModelGetModelEndpointFallsBackToOpenShiftRoute(t *testing.T) {
 	}
 }
 
-func TestExternalModelGetModelEndpointKeepsHTTPRouteHostname(t *testing.T) {
+func TestExternalModelGetModelEndpointKeepsClusterLocalHTTPRouteHostname(t *testing.T) {
 	model := newExternalModel("shared", "default", "", "")
 	model.Status.HTTPRouteGatewayName = "tenant-gateway"
 	model.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
-	model.Status.HTTPRouteHostnames = []string{"maas.example.com"}
+	model.Status.HTTPRouteHostnames = []string{"tenant-gateway.tenant-ingress.svc.cluster.local"}
 
 	r, _ := newTestReconcilerWithMapper(
 		model,
@@ -123,8 +146,24 @@ func TestExternalModelGetModelEndpointKeepsHTTPRouteHostname(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetModelEndpoint: unexpected error: %v", err)
 	}
-	if endpoint != "https://maas.example.com" {
-		t.Errorf("GetModelEndpoint = %q, want %q", endpoint, "https://maas.example.com")
+	if endpoint != "https://tenant-gateway.tenant-ingress.svc.cluster.local" {
+		t.Errorf("GetModelEndpoint = %q, want %q", endpoint, "https://tenant-gateway.tenant-ingress.svc.cluster.local")
+	}
+}
+
+func TestOpenShiftRouteFallbackRejectsAlternateBackends(t *testing.T) {
+	route := newAdmittedRoute(
+		"tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
+	spec := route.Object["spec"].(map[string]any)
+	spec["alternateBackends"] = []any{map[string]any{
+		"kind":   "Service",
+		"name":   "other-service",
+		"weight": int64(100),
+	}}
+
+	if endpoint, ok := admittedHostOnlyRouteEndpoint(
+		*route, map[string]struct{}{"tenant-gateway-service": {}}); ok {
+		t.Fatalf("admittedHostOnlyRouteEndpoint = %+v, want rejected", endpoint)
 	}
 }
 
