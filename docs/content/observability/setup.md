@@ -24,7 +24,7 @@ kubectl get dscinitialization default-dsci -o json | jq '.status.conditions[] | 
 
 Logs-based showback and auditing use the Loki destination selected by `Config.spec.usageLogging`.
 
-When `usageLogging` is `false` or omitted, the gateway EnvoyFilter sends access logs to `data-science-usage-logs-collector`. The tenancy proxy and usage-log dashboards read LokiStack `data-science-usage-logs-lokistack` in the monitoring namespace configured in DSCI `spec.monitoring.namespace`. Verify that the status of its `Ready` condition is `True`:
+When `usageLogging` is `false` or omitted, the gateway EnvoyFilter sends access logs to `data-science-usage-logs-collector`. The usage-log dashboards read LokiStack `data-science-usage-logs-lokistack` in the monitoring namespace configured in DSCI `spec.monitoring.namespace` through maas-api. Verify that the status of its `Ready` condition is `True`:
 
 ```bash
 kubectl get lokistack data-science-usage-logs-lokistack -n <monitoring-namespace> -o json | jq '.status.conditions[] | select(.type=="Ready") | {type, status}'
