@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	// Test-only, used by the Authorino gateway tests (see github.com/kuadrant/authorino).
-	github.com/envoyproxy/go-control-plane/envoy v1.39.1-0.20260819172001-e6e3fd93e4be
+	github.com/envoyproxy/go-control-plane/envoy v1.40.0
 	github.com/go-logr/logr v1.4.4
 	github.com/go-logr/zapr v1.3.0
 	// Test-only, used by the Authorino gateway tests (see github.com/kuadrant/authorino).
