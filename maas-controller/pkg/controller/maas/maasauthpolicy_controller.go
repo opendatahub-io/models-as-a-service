@@ -2822,27 +2822,29 @@ func (r *MaaSAuthPolicyReconciler) enqueueMaaSAuthPoliciesInNamespace(ctx contex
 
 // syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery updates the default gateway AuthPolicy
 // so authentication rules reflect current IPP ExternalModel-driven x-api-key discovery.
+// It renders the default tenant's policy, guardrail catalog included, like the default
+// tenant namespace's own writes; a base-only write would drop guardrail-checks-known
+// until that namespace reconciles again.
 func (r *MaaSAuthPolicyReconciler) syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx context.Context, log logr.Logger) error {
-	oidcNS := r.TenantNamespace
-	if oidcNS == "" {
-		oidcNS = "opendatahub"
-	}
-	oidc := r.fetchOIDCConfig(ctx, log, oidcNS)
 	xAPIKeyEnabled := r.discoverXAPIKeyNeeded(ctx, log)
-	// This fallback runs when no MaaSAuthPolicy exists, so there is no tenant
-	// catalog to resolve. Update only the base Gateway AuthPolicy.
-	_, err := r.reconcileGatewayAuthPolicyWithHeaders(
-		ctx, log, oidc, xAPIKeyEnabled, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName, nil,
-	)
-	return err
+	if r.TenantNamespace == "" {
+		// Only unit tests leave TenantNamespace empty; there is no tenant catalog to resolve.
+		oidc := r.fetchOIDCConfig(ctx, log, "opendatahub")
+		_, err := r.reconcileGatewayAuthPolicyWithHeaders(
+			ctx, log, oidc, xAPIKeyEnabled, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName, nil,
+		)
+		return err
+	}
+	oidc := r.fetchOIDCConfig(ctx, log, r.TenantNamespace)
+	return r.ensureGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName)
 }
 
 // mapIPPExternalModelToMaaSAuthPolicies enqueues all MaaSAuthPolicies when an
 // IPP ExternalModel (inference.opendatahub.io) is created, updated, or deleted.
 // discoverXAPIKeyNeeded scans cluster-wide, so any ExternalModel change may
 // affect whether the x-api-key identity source should be present.
-// When no MaaSAuthPolicies exist yet, enqueuing would be a no-op; sync the default
-// gateway AuthPolicy directly instead.
+// Only policies in the default tenant namespace write the default gateway's
+// AuthPolicy, so when none is listed, sync that policy directly.
 func (r *MaaSAuthPolicyReconciler) mapIPPExternalModelToMaaSAuthPolicies(ctx context.Context, _ client.Object) []reconcile.Request {
 	log := ctrl.LoggerFrom(ctx)
 	policyList := &maasv1alpha1.MaaSAuthPolicyList{}
@@ -2855,7 +2857,15 @@ func (r *MaaSAuthPolicyReconciler) mapIPPExternalModelToMaaSAuthPolicies(ctx con
 		r.scheduleDefaultGatewayXAPIKeySync()
 		return r.enqueueMaaSAuthPoliciesInNamespace(ctx, r.TenantNamespace)
 	}
-	if len(policyList.Items) == 0 {
+	var requests []reconcile.Request
+	defaultGatewayWriterListed := false
+	for _, p := range policyList.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}})
+		if !r.defaultGatewayPolicyOwnedElsewhere(p.Namespace, r.GatewayNamespace, r.GatewayName) {
+			defaultGatewayWriterListed = true
+		}
+	}
+	if !defaultGatewayWriterListed {
 		syncErr := retry.OnError(retry.DefaultBackoff, func(err error) bool { return err != nil }, func() error {
 			return r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log)
 		})
@@ -2863,11 +2873,6 @@ func (r *MaaSAuthPolicyReconciler) mapIPPExternalModelToMaaSAuthPolicies(ctx con
 			log.Error(syncErr, "failed to sync default gateway AuthPolicy for IPP ExternalModel change")
 			r.scheduleDefaultGatewayXAPIKeySync()
 		}
-		return nil
-	}
-	requests := make([]reconcile.Request, len(policyList.Items))
-	for i, p := range policyList.Items {
-		requests[i] = reconcile.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}}
 	}
 	return requests
 }

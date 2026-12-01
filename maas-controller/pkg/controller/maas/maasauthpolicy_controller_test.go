@@ -1610,6 +1610,83 @@ func TestMaaSAuthPolicyReconciler_FallbackNamespaceWaitsForDefaultGatewayPolicy(
 	}
 }
 
+func seedDefaultGatewayPolicyFromDefaultTenant(t *testing.T, r *MaaSAuthPolicyReconciler) {
+	t.Helper()
+	if _, err := r.reconcileGatewayAuthPolicy(t.Context(), logr.Discard(), nil, false, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName); err != nil {
+		t.Fatalf("seed gateway AuthPolicy from %s: %v", r.TenantNamespace, err)
+	}
+}
+
+func newMessagesFormatExternalModel() *unstructured.Unstructured {
+	extModel := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{"name": "claude-model", "namespace": "llm"},
+		"spec": map[string]any{
+			"externalProviderRefs": []any{
+				map[string]any{
+					"ref":         map[string]any{"name": "anthropic-provider"},
+					"targetModel": "claude-sonnet-4-5-20241022",
+					"apiFormat":   "messages",
+					"path":        "/v1/messages",
+				},
+			},
+		},
+	}}
+	extModel.SetGroupVersionKind(schema.GroupVersionKind{Group: "inference.opendatahub.io", Version: "v1alpha1", Kind: "ExternalModel"})
+	return extModel
+}
+
+func TestMapIPPExternalModelToMaaSAuthPolicies_FallbackOnlyRefreshesDefaultGatewayPolicy(t *testing.T) {
+	// given: only a fallback namespace has a MaaSAuthPolicy, and the default tenant wrote
+	// the default gateway's policy before any messages-format ExternalModel existed
+	c, r, req := newDefaultGatewayFallbackFixture(t)
+	seedDefaultGatewayPolicyFromDefaultTenant(t, r)
+	if err := c.Create(t.Context(), newMessagesFormatExternalModel()); err != nil {
+		t.Fatalf("Create ExternalModel: %v", err)
+	}
+
+	// when: the ExternalModel event is mapped
+	reqs := r.mapIPPExternalModelToMaaSAuthPolicies(t.Context(), nil)
+
+	// then: the default gateway's policy gains x-api-key and keeps the default tenant's
+	// guardrail catalog, and the fallback policy is still enqueued
+	if len(reqs) != 1 || reqs[0] != req {
+		t.Errorf("reconcile requests = %v, want [%v]", reqs, req)
+	}
+	got, err := getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get gateway AuthPolicy: %v", err)
+	}
+	authenticationRules := nestedMapRequired(t, got, "spec", "defaults", "rules", "authentication")
+	if _, exists := authenticationRules["api-keys-x-api-key"]; !exists {
+		t.Error("gateway AuthPolicy has no api-keys-x-api-key identity after the ExternalModel event")
+	}
+	authorizationRules := nestedMapRequired(t, got, "spec", "defaults", "rules", "authorization")
+	if _, exists := authorizationRules["guardrail-checks-known"]; !exists {
+		t.Error("gateway AuthPolicy lost the default tenant's guardrail catalog rule")
+	}
+}
+
+func TestSyncDefaultGatewayAuthPolicyForXAPIKeyDiscovery_KeepsDefaultTenantGuardrailCatalog(t *testing.T) {
+	// given: the default tenant wrote the default gateway's policy with its guardrail catalog
+	c, r, _ := newDefaultGatewayFallbackFixture(t)
+	seedDefaultGatewayPolicyFromDefaultTenant(t, r)
+
+	// when: the startup or IPP x-api-key sync runs
+	if err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(t.Context(), logr.Discard()); err != nil {
+		t.Fatalf("sync default gateway AuthPolicy: %v", err)
+	}
+
+	// then: the policy still carries the default tenant's guardrail catalog rule
+	got, err := getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get gateway AuthPolicy: %v", err)
+	}
+	authorizationRules := nestedMapRequired(t, got, "spec", "defaults", "rules", "authorization")
+	if _, exists := authorizationRules["guardrail-checks-known"]; !exists {
+		t.Error("x-api-key sync dropped the default tenant's guardrail catalog rule")
+	}
+}
+
 // TestMaaSAuthPolicyReconciler_CachingConfiguration verifies that metadata rules
 // honor the configured TTL, TTL zero disables caching, and authorization rules
 // are never cached.
