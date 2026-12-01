@@ -1010,6 +1010,18 @@ components:
                                 type: string
                             description: Model capabilities (from opendatahub.io/model-capabilities annotation)
                             example: ["text-generation", "image-text-inferencing"]
+                        supportedRateLimitTypes:
+                            type: array
+                            items:
+                                type: string
+                                enum: ["token", "request"]
+                            description: |
+                                Supported rate-limit mechanisms for this model, derived from model capabilities.
+                                - chat-completions → ["token", "request"]
+                                - rerank → ["request"]
+                                - embeddings → ["token", "request"]
+                                - image-* / audio-* → ["request"]
+                            example: ["token", "request"]
                 kind:
                     type: string
                     description: The model reference kind (e.g., "LLMInferenceService")
@@ -1038,6 +1050,8 @@ components:
                     description: A large language model optimized for chat use cases
                     genaiUseCase: chat
                     contextWindow: "4096"
+                    modelCapabilities: ["chat-completions"]
+                    supportedRateLimitTypes: ["token", "request"]
                 kind: LLMInferenceService
                 subscriptions:
                     - name: premium-subscription
