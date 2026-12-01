@@ -1639,13 +1639,15 @@ func TestMapIPPExternalModelToMaaSAuthPolicies_FallbackOnlyRefreshesDefaultGatew
 	// given: only a fallback namespace has a MaaSAuthPolicy, and the default tenant wrote
 	// the default gateway's policy before any messages-format ExternalModel existed
 	c, r, req := newDefaultGatewayFallbackFixture(t)
+	r.ippGatewaySyncQueue = newIPPGatewaySyncTestQueue(t)
 	seedDefaultGatewayPolicyFromDefaultTenant(t, r)
 	if err := c.Create(t.Context(), newMessagesFormatExternalModel()); err != nil {
 		t.Fatalf("Create ExternalModel: %v", err)
 	}
 
-	// when: the ExternalModel event is mapped
+	// when: the ExternalModel event is mapped and the queued sync runs
 	reqs := r.mapIPPExternalModelToMaaSAuthPolicies(t.Context(), nil)
+	r.processNextIPPGatewaySync(t.Context(), logr.Discard())
 
 	// then: the default gateway's policy gains x-api-key and keeps the default tenant's
 	// guardrail catalog, and the fallback policy is still enqueued
@@ -3552,6 +3554,10 @@ func TestMapIPPExternalModelToMaaSAuthPolicies(t *testing.T) {
 		if len(reqs) != 0 {
 			t.Fatalf("expected no MaaSAuthPolicy reconcile requests, got %d", len(reqs))
 		}
+		if got := r.ippGatewaySyncQueue.Len(); got != 1 {
+			t.Fatalf("queued default gateway syncs = %d, want 1", got)
+		}
+		r.processNextIPPGatewaySync(t.Context(), logr.Discard())
 
 		updated := &unstructured.Unstructured{}
 		updated.SetGroupVersionKind(gwPolicy.GroupVersionKind())
@@ -3566,6 +3572,40 @@ func TestMapIPPExternalModelToMaaSAuthPolicies(t *testing.T) {
 			t.Fatal("expected api-keys-x-api-key identity after IPP ExternalModel sync")
 		}
 	})
+
+	t.Run("queues the default gateway sync when default tenant policies are listed", func(t *testing.T) {
+		// given: a policy in the default tenant namespace, which may write another Gateway
+		policy := newMaaSAuthPolicy("policy-a", "models-as-a-service", "team-a",
+			maasv1alpha1.ModelRef{Name: "llm", Namespace: "llm"})
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithRESTMapper(testRESTMapper()).
+			WithObjects(policy).
+			Build()
+		r := &MaaSAuthPolicyReconciler{Client: c, Scheme: scheme, TenantNamespace: "models-as-a-service"}
+		r.ippGatewaySyncQueue = newIPPGatewaySyncTestQueue(t)
+
+		// when: an ExternalModel event is mapped
+		reqs := r.mapIPPExternalModelToMaaSAuthPolicies(t.Context(), nil)
+
+		// then: the policy is enqueued and the default gateway sync is queued as well
+		if len(reqs) != 1 {
+			t.Errorf("reconcile requests = %d, want 1", len(reqs))
+		}
+		if got := r.ippGatewaySyncQueue.Len(); got != 1 {
+			t.Errorf("queued default gateway syncs = %d, want 1", got)
+		}
+	})
+}
+
+func newIPPGatewaySyncTestQueue(t *testing.T) workqueue.TypedRateLimitingInterface[struct{}] {
+	t.Helper()
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+		workqueue.DefaultTypedControllerRateLimiter[struct{}](),
+		workqueue.TypedRateLimitingQueueConfig[struct{}]{Name: "ipp-gateway-x-api-key-sync-test"},
+	)
+	t.Cleanup(queue.ShutDown)
+	return queue
 }
 
 func TestMapMaaSModelRefToMaaSAuthPolicies(t *testing.T) {

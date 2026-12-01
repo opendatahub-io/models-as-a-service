@@ -97,8 +97,8 @@ type MaaSAuthPolicyReconciler struct {
 	// Defaults to 1 if not set.
 	MaxConcurrentReconciles int
 
-	// ippGatewaySyncQueue retries default-gateway x-api-key sync when an IPP ExternalModel
-	// event cannot be applied inline (transient API errors or empty MaaSAuthPolicy list).
+	// ippGatewaySyncQueue runs the default-gateway x-api-key sync queued by IPP
+	// ExternalModel events, retrying it with backoff on failure.
 	ippGatewaySyncQueue workqueue.TypedRateLimitingInterface[struct{}]
 
 	// enqueueGuardrailPolicy is connected before controller workers start.
@@ -2775,9 +2775,12 @@ func isRetryableAPIError(err error) bool {
 		apierrors.IsConflict(err)
 }
 
-func (r *MaaSAuthPolicyReconciler) scheduleDefaultGatewayXAPIKeySync() {
+// queueDefaultGatewayXAPIKeySync asks the IPP gateway sync worker to resync the
+// default gateway's AuthPolicy. Requests made before the worker picks one up
+// collapse into one sync.
+func (r *MaaSAuthPolicyReconciler) queueDefaultGatewayXAPIKeySync() {
 	if r.ippGatewaySyncQueue != nil {
-		r.ippGatewaySyncQueue.AddRateLimited(struct{}{})
+		r.ippGatewaySyncQueue.Add(struct{}{})
 	}
 }
 
@@ -2787,21 +2790,26 @@ func (r *MaaSAuthPolicyReconciler) runIPPGatewaySyncWorker(ctx context.Context) 
 		<-ctx.Done()
 		r.ippGatewaySyncQueue.ShutDown()
 	}()
-	for {
-		item, shutdown := r.ippGatewaySyncQueue.Get()
-		if shutdown {
-			return nil
-		}
-		func() {
-			defer r.ippGatewaySyncQueue.Done(item)
-			if err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log); err != nil {
-				log.Error(err, "failed to sync default gateway AuthPolicy for IPP ExternalModel change")
-				r.ippGatewaySyncQueue.AddRateLimited(item)
-				return
-			}
-			r.ippGatewaySyncQueue.Forget(item)
-		}()
+	for r.processNextIPPGatewaySync(ctx, log) {
 	}
+	return nil
+}
+
+// processNextIPPGatewaySync runs one queued default gateway sync, retrying it with
+// backoff on failure. It returns false once the queue is shut down.
+func (r *MaaSAuthPolicyReconciler) processNextIPPGatewaySync(ctx context.Context, log logr.Logger) bool {
+	item, shutdown := r.ippGatewaySyncQueue.Get()
+	if shutdown {
+		return false
+	}
+	defer r.ippGatewaySyncQueue.Done(item)
+	if err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log); err != nil {
+		log.Error(err, "failed to sync default gateway AuthPolicy for IPP ExternalModel change")
+		r.ippGatewaySyncQueue.AddRateLimited(item)
+		return true
+	}
+	r.ippGatewaySyncQueue.Forget(item)
+	return true
 }
 
 func (r *MaaSAuthPolicyReconciler) enqueueMaaSAuthPoliciesInNamespace(ctx context.Context, namespace string) []reconcile.Request {
@@ -2843,9 +2851,12 @@ func (r *MaaSAuthPolicyReconciler) syncDefaultGatewayAuthPolicyForXAPIKeyDiscove
 // IPP ExternalModel (inference.opendatahub.io) is created, updated, or deleted.
 // discoverXAPIKeyNeeded scans cluster-wide, so any ExternalModel change may
 // affect whether the x-api-key identity source should be present.
-// Only policies in the default tenant namespace write the default gateway's
-// AuthPolicy, so when none is listed, sync that policy directly.
+// It also queues a sync of the default gateway's AuthPolicy, because none of the
+// listed policies may write it: fallback namespaces skip it, and a default tenant
+// on a custom Gateway writes that Gateway's policy instead. The sync renders what
+// the default tenant namespace renders, so a second write is a no-op.
 func (r *MaaSAuthPolicyReconciler) mapIPPExternalModelToMaaSAuthPolicies(ctx context.Context, _ client.Object) []reconcile.Request {
+	r.queueDefaultGatewayXAPIKeySync()
 	log := ctrl.LoggerFrom(ctx)
 	policyList := &maasv1alpha1.MaaSAuthPolicyList{}
 	listErr := retry.OnError(retry.DefaultBackoff, isRetryableAPIError, func() error {
@@ -2854,25 +2865,11 @@ func (r *MaaSAuthPolicyReconciler) mapIPPExternalModelToMaaSAuthPolicies(ctx con
 	})
 	if listErr != nil {
 		log.Error(listErr, "failed to list MaaSAuthPolicy resources for IPP ExternalModel change")
-		r.scheduleDefaultGatewayXAPIKeySync()
 		return r.enqueueMaaSAuthPoliciesInNamespace(ctx, r.TenantNamespace)
 	}
-	var requests []reconcile.Request
-	defaultGatewayWriterListed := false
-	for _, p := range policyList.Items {
-		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}})
-		if !r.defaultGatewayPolicyOwnedElsewhere(p.Namespace, r.GatewayNamespace, r.GatewayName) {
-			defaultGatewayWriterListed = true
-		}
-	}
-	if !defaultGatewayWriterListed {
-		syncErr := retry.OnError(retry.DefaultBackoff, func(err error) bool { return err != nil }, func() error {
-			return r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log)
-		})
-		if syncErr != nil {
-			log.Error(syncErr, "failed to sync default gateway AuthPolicy for IPP ExternalModel change")
-			r.scheduleDefaultGatewayXAPIKeySync()
-		}
+	requests := make([]reconcile.Request, len(policyList.Items))
+	for i, p := range policyList.Items {
+		requests[i] = reconcile.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}}
 	}
 	return requests
 }
