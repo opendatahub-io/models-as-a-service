@@ -1584,7 +1584,21 @@ def aitenant_cleanup_resource_refs(case: dict[str, str]) -> list[tuple[str, str,
 
 
 def wait_for_aitenant_cleanup_resources(case: dict[str, str], *, timeout: int = 180) -> None:
+    """Wait until the tenant's platform objects exist.
+
+    ``payload-processing-reader`` is the legacy IPP ClusterRoleBinding.
+    A praxis deployment at the same payload-processing name does not get one:
+    maas-controller omits it and deletes any leftover when SkipIPP is set.
+    The delete wait still requires the binding to be gone.
+    """
+    names = per_tenant_ipp_names(case["tenant_label_name"])
     for kind, name, namespace in aitenant_cleanup_resource_refs(case):
+        if (
+            kind == "clusterrolebinding"
+            and name == names["clusterrolebinding"]
+            and extproc_deployment_uses_praxis(names["processing_deployment"])
+        ):
+            continue
         wait_for_json(kind, name, namespace, timeout=timeout)
 
 
