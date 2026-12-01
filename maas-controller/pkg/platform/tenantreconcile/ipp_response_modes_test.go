@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -684,6 +685,85 @@ func TestInspectIPPEnvoyFilter(t *testing.T) {
 
 			got := inspectIPPEnvoyFilter(t.Context(), logr.Discard(), builder.Build(), tt.resources, params, true, reason, cfgUID)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// A blocked migration keeps the legacy IPP serving, so its EnvoyFilter is rendered. It must not be
+// rendered once cleanup has removed the legacy IPP, or over an EnvoyFilter ai-gateway-controller
+// wrote under the same name: ext_proc.ipp fails closed.
+func TestRunPlatformBlockedMigrationRendersEnvoyFilterOnlyOverLegacyIPP(t *testing.T) {
+	const (
+		tenantName = "translation-team"
+		appNS      = "ai-tenant-translation-team"
+		gatewayNS  = "openshift-ingress"
+		gateway    = "translation-gateway"
+	)
+	efKey := types.NamespacedName{Namespace: gatewayNS, Name: PayloadProcessingEnvoyFilterName(tenantName)}
+	praxisEnvoyFilter := func() *unstructured.Unstructured {
+		ef := unstructuredIPPObject(GVKEnvoyFilter, efKey.Namespace, efKey.Name, nil)
+		ef.SetManagedFields([]metav1.ManagedFieldsEntry{{
+			Manager:    aiGatewayControllerFieldOwner,
+			Operation:  metav1.ManagedFieldsOperationApply,
+			APIVersion: "networking.istio.io/v1alpha3",
+			FieldsType: "FieldsV1",
+			FieldsV1:   &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:priority":{}}}`)},
+		}})
+		require.NoError(t, unstructured.SetNestedField(ef.Object, int64(77), "spec", "priority"))
+		return ef
+	}
+
+	tests := []struct {
+		name  string
+		seed  func(config *maasv1alpha1.Config) []client.Object
+		check func(t *testing.T, live *unstructured.Unstructured, err error)
+	}{
+		{
+			name: "legacy IPP already cleaned up",
+			seed: func(*maasv1alpha1.Config) []client.Object { return nil },
+			check: func(t *testing.T, _ *unstructured.Unstructured, err error) {
+				t.Helper()
+				require.True(t, apierrors.IsNotFound(err), "EnvoyFilter created without a legacy IPP behind it: %v", err)
+			},
+		},
+		{
+			name: "EnvoyFilter written by ai-gateway-controller",
+			seed: func(config *maasv1alpha1.Config) []client.Object {
+				deployment := unstructuredIPPObject(GVKDeployment, gatewayNS, PayloadProcessingDeploymentName(tenantName), nil)
+				setConfigControllerOwnerRef(deployment, config.UID)
+				return []client.Object{deployment, praxisEnvoyFilter()}
+			},
+			check: func(t *testing.T, live *unstructured.Unstructured, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				priority, _, _ := unstructured.NestedInt64(live.Object, "spec", "priority")
+				assert.Equal(t, int64(77), priority, "the EnvoyFilter ai-gateway-controller wrote was overwritten")
+				assert.Empty(t, live.GetOwnerReferences())
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := praxisTestScheme(t)
+			tenant := praxisTenantConfig(appNS, tenantName)
+			config := &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("config-uid")}}
+			seed := append([]client.Object{
+				config, &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: gateway, Namespace: gatewayNS}},
+				tenant, readyMaaSAPIDeployment(appNS, tenantName),
+			}, tt.seed(config)...)
+			base := newSSAFakeClientBuilder(scheme).WithObjects(seed...).Build()
+			reader := failingExternalModelReader{Reader: base, err: errors.New("ExternalModel list unavailable")}
+
+			result, err := RunPlatformWithReader(t.Context(), logr.Discard(), base, reader, scheme, tenant,
+				PlatformContext{GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: gatewayNS, Name: gateway}, SkipIPP: true, Source: "aitenant"},
+				platformOverlayManifestPath(t), appNS, "controller-ns", "https://kubernetes.default.svc", "opendatahub", config)
+			require.NoError(t, err)
+			require.True(t, result.DeploymentPending)
+			require.Contains(t, result.Detail, "cannot assess legacy IPP translation compatibility", "migration should be blocked")
+
+			live := &unstructured.Unstructured{}
+			live.SetGroupVersionKind(GVKEnvoyFilter)
+			tt.check(t, live, base.Get(t.Context(), efKey, live))
 		})
 	}
 }

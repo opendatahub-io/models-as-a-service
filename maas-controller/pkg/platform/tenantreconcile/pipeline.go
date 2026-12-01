@@ -193,19 +193,15 @@ func RunPlatformWithReader(
 		}, nil
 	}
 	if switchOutcome.blockedReason != "" && legacyEnvoyFilter != nil {
-		// Nothing applies the rendered plugins ConfigMap while migration is blocked, so the live
-		// one decides the response modes.
-		ippResponseOff, ippResponseReason, err = resolveIPPResponseOff(ctx, apiReader, nil, params, configUID(mcfg), true)
-		if err != nil {
-			return nil, fmt.Errorf("resolve ipp response processing: %w", err)
-		}
-		log.V(1).Info("Resolved ipp response processing while migration is blocked", "off", ippResponseOff, "reason", ippResponseReason)
-		ef, err := renderEnvoyFilterWhileMigrationBlocked(ctx, log, c, legacyEnvoyFilter, &params,
-			platformContext.GatewayRef, ippResponseOff)
+		ef, decision, err := renderEnvoyFilterWhileMigrationBlocked(ctx, log, c, apiReader, legacyEnvoyFilter, &params,
+			platformContext.GatewayRef, configUID(mcfg))
 		if err != nil {
 			return nil, err
 		}
-		resources = append(resources, *ef)
+		if ef != nil {
+			ippResponseOff, ippResponseReason = decision.off, decision.reason
+			resources = append(resources, *ef)
+		}
 	}
 
 	ippEnvoyFilter := inspectIPPEnvoyFilter(ctx, log, apiReader, resources, params, ippResponseOff, ippResponseReason, configUID(mcfg))

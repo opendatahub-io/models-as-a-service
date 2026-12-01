@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -190,31 +191,84 @@ func renderedPayloadProcessingEnvoyFilter(rendered []unstructured.Unstructured) 
 	return nil
 }
 
+// legacyIPPServes reports whether the legacy IPP still serves a tenant whose migration is
+// blocked: maas-controller's IPP Deployment exists and is not being deleted, and the live
+// payload-processing EnvoyFilter, if there is one, is maas-controller's too. After a partial
+// cleanup, or over an EnvoyFilter ai-gateway-controller wrote under the same name, the legacy
+// EnvoyFilter would send requests to a missing IPP, and ext_proc.ipp fails closed.
+func legacyIPPServes(ctx context.Context, reader client.Reader, params PlatformParams, cfgUID types.UID) (bool, error) {
+	deployment, err := liveIPPObject(ctx, reader, GVKDeployment, params.GatewayNamespace, PayloadProcessingDeploymentName(params.TenantIdentifier))
+	if err != nil || deployment == nil || deployment.GetDeletionTimestamp() != nil || !isMaaSOwnedIPPResource(deployment, cfgUID) {
+		return false, err
+	}
+	ef, err := liveIPPObject(ctx, reader, GVKEnvoyFilter, params.GatewayNamespace, PayloadProcessingEnvoyFilterName(params.TenantIdentifier))
+	if err != nil {
+		return false, err
+	}
+	return ef == nil || isMaaSOwnedIPPResource(ef, cfgUID), nil
+}
+
+// liveIPPObject returns the live object, or nil when it does not exist.
+func liveIPPObject(ctx context.Context, reader client.Reader, gvk schema.GroupVersionKind, namespace, name string) (*unstructured.Unstructured, error) {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(gvk)
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get %s %s/%s: %w", gvk.Kind, namespace, name, err)
+	}
+	return obj, nil
+}
+
+// ippResponseDecision is whether ext_proc.ipp leaves the response path, and why.
+type ippResponseDecision struct {
+	off    bool
+	reason string
+}
+
 // renderEnvoyFilterWhileMigrationBlocked renders the payload-processing EnvoyFilter for a
 // praxis tenant whose IPP to praxis migration is blocked. ai-gateway-controller waits for the
 // IPP cleanup, so the legacy IPP keeps serving the tenant, and its EnvoyFilter gets the same
 // anchors and ipp response modes as an ipp tenant's. The other legacy IPP objects are left as
-// they are.
+// they are. Nothing applies the rendered plugins ConfigMap for this tenant, so the live one
+// decides the response modes. It returns nil when the legacy IPP no longer serves the tenant.
 func renderEnvoyFilterWhileMigrationBlocked(
 	ctx context.Context,
 	log logr.Logger,
 	c client.Client,
+	reader client.Reader,
 	ef *unstructured.Unstructured,
 	params *PlatformParams,
 	gatewayRef maasv1alpha1.TenantGatewayRef,
-	responseOff bool,
-) (*unstructured.Unstructured, error) {
+	cfgUID types.UID,
+) (*unstructured.Unstructured, ippResponseDecision, error) {
+	serves, err := legacyIPPServes(ctx, reader, *params, cfgUID)
+	if err != nil {
+		return nil, ippResponseDecision{}, err
+	}
+	if !serves {
+		log.Info("Migration is blocked, but the legacy IPP is gone or its EnvoyFilter is not maas-controller's; leaving the payload-processing EnvoyFilter alone")
+		return nil, ippResponseDecision{}, nil
+	}
 	ippParams := *params
 	ippParams.SkipIPP = false
 	if err := resolvePayloadProcessingAnchors(ctx, log, c, gatewayRef, &ippParams); err != nil {
-		return nil, err
+		return nil, ippResponseDecision{}, err
 	}
-	ippParams.IPPResponseOff = responseOff
+	var decision ippResponseDecision
+	decision.off, decision.reason, err = resolveIPPResponseOff(ctx, reader, nil, ippParams, cfgUID, true)
+	if err != nil {
+		return nil, ippResponseDecision{}, fmt.Errorf("resolve ipp response processing: %w", err)
+	}
+	log.V(1).Info("Rendering the legacy payload-processing EnvoyFilter while migration is blocked",
+		"ippResponseOff", decision.off, "reason", decision.reason)
+	ippParams.IPPResponseOff = decision.off
 	if err := patchResource(log, ef, ippParams); err != nil {
-		return nil, err
+		return nil, ippResponseDecision{}, err
 	}
 	params.KuadrantDetectionWarning = ippParams.KuadrantDetectionWarning
-	return ef, nil
+	return ef, decision, nil
 }
 
 // IPPEnvoyFilterState is the tenant's payload-processing EnvoyFilter as a reconcile left it,
