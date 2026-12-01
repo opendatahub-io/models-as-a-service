@@ -19,6 +19,7 @@ const (
 	ResourceAITenants    = "aitenants"
 	ResourceGateways     = "gateways"
 	ResourceRoutes       = "routes"
+	ResourceServices     = "services"
 	ResourceEntitlements = "entitlements"
 )
 

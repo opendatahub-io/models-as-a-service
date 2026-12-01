@@ -23,7 +23,7 @@ func TestCountPartialMetadata(t *testing.T) {
 		),
 	}
 
-	result := cache.BuildTenantInfos(tenants, gateways, nil, "gw-ns", testLog)
+	result := cache.BuildTenantInfos(tenants, gateways, nil, nil, "gw-ns", testLog)
 	require.Len(t, result, 2)
 
 	// One tenant resolves an external URL; the other's gateway is missing,
@@ -42,7 +42,7 @@ func TestCountPartialMetadata_AllHealthy(t *testing.T) {
 		),
 	}
 
-	result := cache.BuildTenantInfos(tenants, gateways, nil, "gw-ns", testLog)
+	result := cache.BuildTenantInfos(tenants, gateways, nil, nil, "gw-ns", testLog)
 	assert.Equal(t, 0, cache.CountPartialMetadata(result))
 }
 

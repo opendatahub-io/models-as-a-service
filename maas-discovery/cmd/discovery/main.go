@@ -57,7 +57,23 @@ func run() error {
 	tenantNamespace := flag.String("aitenant-namespace", "ai-tenants", "namespace where AITenant CRs are created")
 	gatewayNamespace := flag.String("gateway-namespace", "openshift-ingress", "namespace of Gateway resources")
 	logLevel := flag.String("log-level", "info", "log level: debug, info, warn, error")
+	authCacheTTL := flag.Duration("auth-cache-ttl", 30*time.Second, "TTL for cached successful token auth decisions; 0 disables caching")
+	authCacheNegativeTTL := flag.Duration("auth-cache-negative-ttl", 2*time.Second, "TTL for cached rejected token auth decisions")
+	authCacheMaxEntries := flag.Int("auth-cache-max-entries", 8192, "maximum cached token auth decisions (LRU eviction)")
 	flag.Parse()
+
+	// Validate the auth cache flags here rather than letting NewReviewCache
+	// panic after the informer sync: a bad value should fail fast, before
+	// anything starts.
+	if *authCacheTTL < 0 {
+		return fmt.Errorf("--auth-cache-ttl must not be negative: %s", *authCacheTTL)
+	}
+	if *authCacheTTL > 0 && *authCacheNegativeTTL <= 0 {
+		return fmt.Errorf("--auth-cache-negative-ttl must be positive when caching is enabled: %s", *authCacheNegativeTTL)
+	}
+	if *authCacheTTL > 0 && *authCacheMaxEntries <= 0 {
+		return fmt.Errorf("--auth-cache-max-entries must be positive when caching is enabled: %d", *authCacheMaxEntries)
+	}
 
 	level, err := parseLogLevel(*logLevel)
 	if err != nil {
@@ -117,7 +133,20 @@ func run() error {
 			return fmt.Errorf("creating kubernetes client for auth: %w", clientErr)
 		}
 		metricsKubeClient = kubeClient
-		authMiddleware = append(authMiddleware, auth.TokenReviewMiddleware(log, kubeClient, *tenantNamespace))
+		reviewer := auth.NewTokenReviewer(log, kubeClient, *tenantNamespace)
+		cachedReviewer := auth.NewReviewCache(reviewer, auth.ReviewCacheOptions{
+			TTL:         *authCacheTTL,
+			NegativeTTL: *authCacheNegativeTTL,
+			MaxEntries:  *authCacheMaxEntries,
+		})
+		// Connect the auth-cache effectiveness metrics (RHAI-90736) to the
+		// review cache shipped in #1921. Until this call the metrics are
+		// absent from the endpoint rather than reporting misleading zeros.
+		m.RegisterAuthCacheStats(func() metrics.AuthCacheStats {
+			s := cachedReviewer.Stats()
+			return metrics.AuthCacheStats{Hits: s.Hits, Misses: s.Misses, Evictions: s.Evictions}
+		})
+		authMiddleware = append(authMiddleware, auth.TokenReviewMiddleware(log, cachedReviewer))
 	}
 	h.RegisterRoutes(engine, authMiddleware...)
 
