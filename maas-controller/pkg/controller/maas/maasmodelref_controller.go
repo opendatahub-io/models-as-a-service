@@ -28,6 +28,8 @@ import (
 
 	"github.com/go-logr/logr"
 	kservev1alpha2 "github.com/kserve/kserve/pkg/apis/serving/v1alpha2"
+	routv1 "github.com/openshift/api/route/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -42,6 +44,7 @@ import (
 	"knative.dev/pkg/apis"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -60,6 +63,14 @@ import (
 type MaaSModelRefReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// APIReader bypasses the manager cache for direct reads.
+	APIReader client.Reader
+
+	// gatewayResourceCache is a label-scoped cache for Gateway Routes and Services.
+	// It is separate from the manager cache so its Service selector cannot hide
+	// unrelated Services from other reconcilers.
+	gatewayResourceCache client.Reader
 
 	// GatewayName and GatewayNamespace identify the Gateway used for model HTTPRoutes (configurable via flags).
 	GatewayName      string
@@ -705,6 +716,9 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("maas-modelref-controller")
 	}
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
 
 	if err := mgr.GetFieldIndexer().IndexField(ctx, &maasv1alpha1.MaaSModelRef{}, modelRefNameIndex, modelRefNameIndexer); err != nil {
 		return fmt.Errorf("failed to create field index %s: %w", modelRefNameIndex, err)
@@ -712,6 +726,14 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(ctx, &maasv1alpha1.MaaSModelRef{}, tenantAssociationIndex, tenantAssociationIndexer); err != nil {
 		return fmt.Errorf("failed to create field index %s: %w", tenantAssociationIndex, err)
 	}
+
+	gatewayResourceCache, gatewayResourceCacheErr := r.setupGatewayResourceCache(mgr)
+	if gatewayResourceCacheErr != nil {
+		ctrl.Log.Info("Gateway resource cache unavailable; using API fallback",
+			"error", gatewayResourceCacheErr)
+		gatewayResourceCache = nil
+	}
+	r.gatewayResourceCache = gatewayResourceCache
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&maasv1alpha1.MaaSModelRef{}, builder.WithPredicates(predicate.Or(
@@ -750,6 +772,22 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 			},
 		})
+
+	if gatewayResourceCache != nil {
+		// OpenShift Routes and Gateway Services are kept in a dedicated
+		// label-scoped cache. The shared manager cache must remain unrestricted
+		// for Services because other reconcilers read provider Services.
+		b = b.WatchesRawSource(source.Kind(gatewayResourceCache, &routv1.Route{},
+			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, route *routv1.Route) []reconcile.Request {
+				return r.mapGatewayResourceToMaaSModelRefs(ctx, route)
+			}),
+			openShiftRouteChangedForModelRef())).
+			WatchesRawSource(source.Kind(gatewayResourceCache, &corev1.Service{},
+				handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, service *corev1.Service) []reconcile.Request {
+					return r.mapGatewayResourceToMaaSModelRefs(ctx, service)
+				}),
+				gatewayResourceChangedForModelRef()))
+	}
 
 	const llmisvcCRD = "llminferenceservices.serving.kserve.io"
 	llmisvcExists := crdExists(ctx, mgr.GetAPIReader(), llmisvcCRD)
@@ -891,6 +929,111 @@ func (r *MaaSModelRefReconciler) ippExternalModelSource(mgr ctrl.Manager) source
 		handler.EnqueueRequestsFromMapFunc(r.mapIPPExternalModelToMaaSModelRefs),
 		ippExternalModelChangedForModelRef(),
 	)
+}
+
+func (r *MaaSModelRefReconciler) setupGatewayResourceCache(mgr ctrl.Manager) (cache.Cache, error) { //nolint:ireturn // controller-runtime cache is intentionally returned as its configured interface.
+	routeGVK := routv1.GroupVersion.WithKind("Route")
+	_, err := mgr.GetRESTMapper().RESTMapping(routeGVK.GroupKind(), routeGVK.Version)
+	if err != nil {
+		if apimeta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("map OpenShift Route API: %w", err)
+	}
+
+	gatewayResourceCache, err := cache.New(mgr.GetConfig(), cache.Options{
+		Scheme: mgr.GetScheme(),
+		Mapper: mgr.GetRESTMapper(),
+		ByObject: map[client.Object]cache.ByObject{
+			&routv1.Route{}: {
+				Label:     GatewayNameLabelSelector(),
+				Transform: stripOpenShiftRouteSecrets,
+			},
+			&corev1.Service{}: {Label: GatewayNameLabelSelector()},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create Gateway resource cache: %w", err)
+	}
+	if err := mgr.Add(gatewayResourceCache); err != nil {
+		return nil, fmt.Errorf("start Gateway resource cache: %w", err)
+	}
+	r.gatewayResourceCache = gatewayResourceCache
+	return gatewayResourceCache, nil
+}
+
+func stripOpenShiftRouteSecrets(object any) (any, error) {
+	route, ok := object.(*routv1.Route)
+	if !ok {
+		return object, nil
+	}
+	route.Annotations = nil
+	if route.Spec.TLS != nil {
+		route.Spec.TLS.Certificate = ""
+		route.Spec.TLS.Key = ""
+		route.Spec.TLS.CACertificate = ""
+		route.Spec.TLS.DestinationCACertificate = ""
+	}
+	return route, nil
+}
+
+func openShiftRouteChangedForModelRef() predicate.TypedPredicate[*routv1.Route] {
+	return predicate.Or(
+		predicate.TypedGenerationChangedPredicate[*routv1.Route]{},
+		predicate.TypedLabelChangedPredicate[*routv1.Route]{},
+		predicate.TypedFuncs[*routv1.Route]{UpdateFunc: openShiftRouteAdmissionChanged},
+	)
+}
+
+func openShiftRouteAdmissionChanged(e event.TypedUpdateEvent[*routv1.Route]) bool {
+	oldRoute, newRoute := e.ObjectOld, e.ObjectNew
+	return !equality.Semantic.DeepEqual(oldRoute.Status.Ingress, newRoute.Status.Ingress)
+}
+
+func gatewayResourceChangedForModelRef() predicate.TypedPredicate[*corev1.Service] {
+	return predicate.Or(
+		predicate.TypedGenerationChangedPredicate[*corev1.Service]{},
+		predicate.TypedLabelChangedPredicate[*corev1.Service]{},
+		predicate.TypedFuncs[*corev1.Service]{UpdateFunc: gatewayServiceSelectorChanged},
+	)
+}
+
+func gatewayServiceSelectorChanged(e event.TypedUpdateEvent[*corev1.Service]) bool {
+	return !equality.Semantic.DeepEqual(e.ObjectOld.Spec.Selector, e.ObjectNew.Spec.Selector)
+}
+
+func (r *MaaSModelRefReconciler) mapGatewayResourceToMaaSModelRefs(
+	ctx context.Context,
+	obj client.Object,
+) []reconcile.Request {
+	gatewayName := obj.GetLabels()[gatewayNameLabel]
+	if gatewayName == "" {
+		return nil
+	}
+
+	var models maasv1alpha1.MaaSModelRefList
+	if err := r.List(ctx, &models); err != nil {
+		oteljson.FromContext(ctx).Error(err, "failed to list MaaSModelRefs for Gateway resource",
+			"gatewayName", gatewayName, "gatewayNamespace", obj.GetNamespace())
+		return nil
+	}
+
+	requests := make([]reconcile.Request, 0)
+	for i := range models.Items {
+		model := &models.Items[i]
+		modelGatewayName := model.Status.HTTPRouteGatewayName
+		modelGatewayNamespace := model.Status.HTTPRouteGatewayNamespace
+		if modelGatewayName == "" {
+			modelGatewayName = r.gatewayName()
+			modelGatewayNamespace = r.gatewayNamespace()
+		}
+		if modelGatewayName == gatewayName && modelGatewayNamespace == obj.GetNamespace() {
+			requests = append(requests, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: model.Name, Namespace: model.Namespace},
+			})
+		}
+	}
+	return requests
 }
 
 // mapHTTPRouteToMaaSModelRefs returns reconcile requests for all MaaSModelRefs in the HTTPRoute's namespace.

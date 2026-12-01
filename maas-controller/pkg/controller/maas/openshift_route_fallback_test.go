@@ -18,14 +18,22 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	routv1 "github.com/openshift/api/route/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	duckv1 "knative.dev/pkg/apis/duck/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -154,16 +162,267 @@ func TestExternalModelGetModelEndpointKeepsClusterLocalHTTPRouteHostname(t *test
 func TestOpenShiftRouteFallbackRejectsAlternateBackends(t *testing.T) {
 	route := newAdmittedRoute(
 		"tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
-	spec := route.Object["spec"].(map[string]any)
-	spec["alternateBackends"] = []any{map[string]any{
-		"kind":   "Service",
-		"name":   "other-service",
-		"weight": int64(100),
+	alternateWeight := int32(100)
+	route.Spec.AlternateBackends = []routv1.RouteTargetReference{{
+		Kind:   "Service",
+		Name:   "other-service",
+		Weight: &alternateWeight,
 	}}
 
 	if endpoint, ok := admittedHostOnlyRouteEndpoint(
 		*route, map[string]struct{}{"tenant-gateway-service": {}}); ok {
 		t.Fatalf("admittedHostOnlyRouteEndpoint = %+v, want rejected", endpoint)
+	}
+}
+
+func TestOpenShiftRouteFallbackUsesLegacyRouteWhenLabeledRouteIsNotAdmitted(t *testing.T) {
+	labeledRoute := newAdmittedRoute(
+		"tenant-gateway-route-labeled", "tenant-ingress", "pending.apps.example.com", "tenant-gateway-service", true)
+	labeledRoute.Status.Ingress = nil
+	legacyRoute := newAdmittedRoute(
+		"tenant-gateway-route-legacy", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
+	legacyRoute.Labels = nil
+
+	r, _ := newTestReconcilerWithMapper(
+		newGatewayWithStatusAddress("tenant-gateway", "tenant-ingress", "tenant-gateway.tenant-ingress.svc.cluster.local"),
+		newGatewayService("tenant-gateway-service", "tenant-ingress", "tenant-gateway"),
+		labeledRoute,
+		legacyRoute,
+	)
+
+	endpoint, found, err := r.openShiftRouteEndpoint(
+		context.Background(), zap.New(zap.UseDevMode(true)), "tenant-gateway", "tenant-ingress")
+	if err != nil {
+		t.Fatalf("openShiftRouteEndpoint: unexpected error: %v", err)
+	}
+	if !found {
+		t.Fatal("openShiftRouteEndpoint found = false, want true")
+	}
+	if endpoint.Protocol != "https" || endpoint.Host != "maas.apps.example.com" {
+		t.Fatalf("openShiftRouteEndpoint = %+v, want https://maas.apps.example.com", endpoint)
+	}
+}
+
+func TestOpenShiftRouteCacheHitAvoidsDirectAPIReads(t *testing.T) {
+	service := newGatewayService("tenant-gateway-service", "tenant-ingress", "tenant-gateway")
+	route := newAdmittedRoute(
+		"tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
+	cacheReader := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(service, route).
+		Build()
+
+	r := &MaaSModelRefReconciler{
+		gatewayResourceCache: cacheReader,
+		APIReader:            errorReader{},
+	}
+	endpoint, found, err := r.openShiftRouteEndpoint(
+		context.Background(), zap.New(zap.UseDevMode(true)), "tenant-gateway", "tenant-ingress")
+	if err != nil {
+		t.Fatalf("openShiftRouteEndpoint: unexpected error: %v", err)
+	}
+	if !found || endpoint.Protocol != "https" || endpoint.Host != "maas.apps.example.com" {
+		t.Fatalf("openShiftRouteEndpoint = (%+v, %t), want https://maas.apps.example.com", endpoint, found)
+	}
+}
+
+func TestOpenShiftRouteCacheHTTPFallsBackToLegacyHTTPSRoute(t *testing.T) {
+	cacheService := newGatewayService("cache-gateway-service", "tenant-ingress", "tenant-gateway")
+	cacheRoute := newAdmittedRoute(
+		"tenant-gateway-route-http", "tenant-ingress", "http.apps.example.com", "cache-gateway-service", false)
+	cacheReader := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(cacheService, cacheRoute).
+		Build()
+
+	legacyService := newGatewayService("legacy-gateway-service", "tenant-ingress", "tenant-gateway")
+	legacyService.Labels = nil
+	legacyRoute := newAdmittedRoute(
+		"tenant-gateway-route-https", "tenant-ingress", "https.apps.example.com", "legacy-gateway-service", true)
+	legacyRoute.Labels = nil
+	apiReader := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(legacyService, legacyRoute).
+		Build()
+
+	r := &MaaSModelRefReconciler{
+		gatewayResourceCache: cacheReader,
+		APIReader:            apiReader,
+	}
+	endpoint, found, err := r.openShiftRouteEndpoint(
+		context.Background(), zap.New(zap.UseDevMode(true)), "tenant-gateway", "tenant-ingress")
+	if err != nil {
+		t.Fatalf("openShiftRouteEndpoint: unexpected error: %v", err)
+	}
+	if !found || endpoint.Protocol != "https" || endpoint.Host != "https.apps.example.com" {
+		t.Fatalf("openShiftRouteEndpoint = (%+v, %t), want https://https.apps.example.com", endpoint, found)
+	}
+}
+
+func TestGatewayResourceEventMapsOnlyModelsUsingGateway(t *testing.T) {
+	matchingModel := newMaaSModelRefForLLMISvc("matching-model", "default", "matching-provider")
+	matchingModel.Status.HTTPRouteGatewayName = "tenant-gateway"
+	matchingModel.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	defaultModel := newMaaSModelRefForLLMISvc("default-model", "default", "default-provider")
+	otherModel := newMaaSModelRefForLLMISvc("other-model", "default", "other-provider")
+	otherModel.Status.HTTPRouteGatewayName = "other-gateway"
+	otherModel.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	otherNamespaceModel := newMaaSModelRefForLLMISvc("other-namespace-model", "default", "other-provider")
+	otherNamespaceModel.Status.HTTPRouteGatewayName = "tenant-gateway"
+	otherNamespaceModel.Status.HTTPRouteGatewayNamespace = "other-ingress"
+
+	r, _ := newTestReconcilerWithMapper(matchingModel, defaultModel, otherModel, otherNamespaceModel)
+	r.GatewayName = "tenant-gateway"
+	r.GatewayNamespace = "tenant-ingress"
+	route := newAdmittedRoute(
+		"tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
+	service := newGatewayService("tenant-gateway-service", "tenant-ingress", "tenant-gateway")
+
+	routeRequests := r.mapGatewayResourceToMaaSModelRefs(context.Background(), route)
+	serviceRequests := r.mapGatewayResourceToMaaSModelRefs(context.Background(), service)
+	want := map[reconcile.Request]struct{}{
+		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "matching-model"}}: {},
+		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "default-model"}}:  {},
+	}
+	assertRequestSet(t, routeRequests, want)
+	assertRequestSet(t, serviceRequests, want)
+
+	unlabeledRoute := route.DeepCopy()
+	unlabeledRoute.Labels = nil
+	if requests := r.mapGatewayResourceToMaaSModelRefs(context.Background(), unlabeledRoute); len(requests) != 0 {
+		t.Fatalf("mapGatewayResourceToMaaSModelRefs() for unlabeled Route = %v, want empty", requests)
+	}
+}
+
+func assertRequestSet(
+	t *testing.T,
+	requests []reconcile.Request,
+	want map[reconcile.Request]struct{},
+) {
+	t.Helper()
+	got := make(map[reconcile.Request]struct{}, len(requests))
+	for _, request := range requests {
+		got[request] = struct{}{}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("requests = %v, want %v", requests, want)
+	}
+	for request := range want {
+		if _, ok := got[request]; !ok {
+			t.Fatalf("requests = %v, missing %v", requests, request)
+		}
+	}
+}
+
+func TestOpenShiftRouteAdmissionChangeTriggersWatch(t *testing.T) {
+	oldRoute := newAdmittedRoute(
+		"tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
+	oldRoute.Status.Ingress = nil
+	newRoute := newAdmittedRoute(
+		"tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
+
+	changed := openShiftRouteChangedForModelRef().Update(event.TypedUpdateEvent[*routv1.Route]{
+		ObjectOld: oldRoute,
+		ObjectNew: newRoute,
+	})
+	if !changed {
+		t.Fatal("openShiftRouteChangedForModelRef().Update() = false, want true for admission change")
+	}
+}
+
+func TestGatewayServiceSelectorChangeTriggersWatch(t *testing.T) {
+	oldService := newGatewayService("tenant-gateway-service", "tenant-ingress", "tenant-gateway")
+	newService := newGatewayService("tenant-gateway-service", "tenant-ingress", "tenant-gateway")
+	newService.Spec.Selector = map[string]string{gatewayNameLabel: "new-gateway"}
+
+	changed := gatewayResourceChangedForModelRef().Update(event.TypedUpdateEvent[*corev1.Service]{
+		ObjectOld: oldService,
+		ObjectNew: newService,
+	})
+	if !changed {
+		t.Fatal("gatewayResourceChangedForModelRef().Update() = false, want true for selector change")
+	}
+}
+
+func TestStripOpenShiftRouteSecretsKeepsTLSProtocol(t *testing.T) {
+	route := newAdmittedRoute(
+		"tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
+	route.Annotations = map[string]string{
+		"kubectl.kubernetes.io/last-applied-configuration": `{"spec":{"tls":{"key":"private-key"}}}`,
+	}
+	route.Spec.TLS.Certificate = "client-certificate"
+	route.Spec.TLS.Key = "private-key"
+	route.Spec.TLS.CACertificate = "ca-certificate"
+	route.Spec.TLS.DestinationCACertificate = "destination-ca-certificate"
+
+	transformed, err := stripOpenShiftRouteSecrets(route)
+	if err != nil {
+		t.Fatalf("stripOpenShiftRouteSecrets: unexpected error: %v", err)
+	}
+	strippedRoute, ok := transformed.(*routv1.Route)
+	if !ok {
+		t.Fatalf("stripOpenShiftRouteSecrets returned %T, want *routv1.Route", transformed)
+	}
+	if strippedRoute.Spec.TLS == nil || strippedRoute.Spec.TLS.Termination != routv1.TLSTerminationReencrypt {
+		t.Fatalf("stripOpenShiftRouteSecrets removed TLS termination: %+v", strippedRoute.Spec.TLS)
+	}
+	if strippedRoute.Spec.TLS.Certificate != "" ||
+		strippedRoute.Spec.TLS.Key != "" ||
+		strippedRoute.Spec.TLS.CACertificate != "" ||
+		strippedRoute.Spec.TLS.DestinationCACertificate != "" {
+		t.Fatalf("stripOpenShiftRouteSecrets retained TLS material: %+v", strippedRoute.Spec.TLS)
+	}
+	if len(strippedRoute.Annotations) != 0 {
+		t.Fatalf("stripOpenShiftRouteSecrets retained annotations: %v", strippedRoute.Annotations)
+	}
+}
+
+func TestGatewayResourceReadsFallBackToAPIWhenCacheReturnsNotFound(t *testing.T) {
+	unlabeledService := newGatewayService("tenant-gateway-service", "tenant-ingress", "tenant-gateway")
+	unlabeledService.Labels = nil
+	unlabeledRoute := newAdmittedRoute(
+		"tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true)
+	unlabeledRoute.Labels = nil
+
+	apiReader := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(unlabeledService, unlabeledRoute).
+		Build()
+	r := &MaaSModelRefReconciler{
+		gatewayResourceCache: notFoundReader{},
+		APIReader:            apiReader,
+	}
+
+	cachedServices, err := r.listGatewayServices(context.Background(), "tenant-ingress", "tenant-gateway", true)
+	if err != nil {
+		t.Fatalf("cached listGatewayServices: unexpected error: %v", err)
+	}
+	if len(cachedServices.Items) != 0 {
+		t.Fatalf("cached listGatewayServices() returned %d Services, want 0", len(cachedServices.Items))
+	}
+
+	services, err := r.listGatewayServices(context.Background(), "tenant-ingress", "tenant-gateway", false)
+	if err != nil {
+		t.Fatalf("listGatewayServices: unexpected error: %v", err)
+	}
+	if len(services.Items) != 1 {
+		t.Fatalf("listGatewayServices() returned %d Services, want 1", len(services.Items))
+	}
+
+	cachedRoutes, err := r.listGatewayRoutes(context.Background(), "tenant-ingress", "tenant-gateway", true)
+	if err != nil {
+		t.Fatalf("cached listGatewayRoutes: unexpected error: %v", err)
+	}
+	if len(cachedRoutes.Items) != 0 {
+		t.Fatalf("cached listGatewayRoutes() returned %d Routes, want 0", len(cachedRoutes.Items))
+	}
+
+	routes, err := r.listGatewayRoutes(context.Background(), "tenant-ingress", "tenant-gateway", false)
+	if err != nil {
+		t.Fatalf("listGatewayRoutes: unexpected error: %v", err)
+	}
+	if len(routes.Items) != 1 {
+		t.Fatalf("listGatewayRoutes() returned %d Routes, want 1", len(routes.Items))
 	}
 }
 
@@ -181,46 +440,65 @@ func newGatewayWithStatusAddress(name, namespace, address string) *gatewayapiv1.
 
 func newGatewayService(name, namespace, gatewayName string) *corev1.Service {
 	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    map[string]string{gatewayNameLabel: gatewayName},
+		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{gatewayNameLabel: gatewayName},
 		},
 	}
 }
 
-func newAdmittedRoute(name, namespace, host, serviceName string, tlsEnabled bool) *unstructured.Unstructured {
-	spec := map[string]any{
-		"to": map[string]any{
-			"kind": "Service",
-			"name": serviceName,
+func newAdmittedRoute(name, namespace, host, serviceName string, tlsEnabled bool) *routv1.Route {
+	weight := int32(100)
+	route := &routv1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    map[string]string{gatewayNameLabel: "tenant-gateway"},
+		},
+		Spec: routv1.RouteSpec{
+			To: routv1.RouteTargetReference{
+				Kind:   "Service",
+				Name:   serviceName,
+				Weight: &weight,
+			},
+			Port: &routv1.RoutePort{TargetPort: intstr.FromInt32(443)},
+		},
+		Status: routv1.RouteStatus{
+			Ingress: []routv1.RouteIngress{{
+				Host: host,
+				Conditions: []routv1.RouteIngressCondition{{
+					Type:   routv1.RouteAdmitted,
+					Status: corev1.ConditionTrue,
+				}},
+			}},
 		},
 	}
 	if tlsEnabled {
-		spec["tls"] = map[string]any{"termination": "reencrypt"}
+		route.Spec.TLS = &routv1.TLSConfig{Termination: routv1.TLSTerminationReencrypt}
 	}
-	route := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "route.openshift.io/v1",
-		"kind":       "Route",
-		"metadata": map[string]any{
-			"name":      name,
-			"namespace": namespace,
-		},
-		"spec": spec,
-		"status": map[string]any{
-			"ingress": []any{
-				map[string]any{
-					"host": host,
-					"conditions": []any{
-						map[string]any{"type": "Admitted", "status": "True"},
-					},
-				},
-			},
-		},
-	}}
-	route.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "route.openshift.io",
-		Version: "v1",
-		Kind:    "Route",
-	})
 	return route
+}
+
+type notFoundReader struct{}
+
+func (notFoundReader) Get(_ context.Context, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	return apierrors.NewNotFound(schema.GroupResource{Group: "cache", Resource: "gateway-resources"}, "gateway-resources")
+}
+
+func (notFoundReader) List(_ context.Context, _ client.ObjectList, _ ...client.ListOption) error {
+	return apierrors.NewNotFound(schema.GroupResource{Group: "cache", Resource: "gateway-resources"}, "gateway-resources")
+}
+
+type errorReader struct{}
+
+func (errorReader) Get(_ context.Context, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	return errors.New("direct API reader should not be used")
+}
+
+func (errorReader) List(_ context.Context, _ client.ObjectList, _ ...client.ListOption) error {
+	return errors.New("direct API reader should not be used")
 }

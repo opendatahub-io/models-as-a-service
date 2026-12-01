@@ -23,15 +23,25 @@ import (
 	"sort"
 
 	"github.com/go-logr/logr"
+	routv1 "github.com/openshift/api/route/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const gatewayNameLabel = "gateway.networking.k8s.io/gateway-name"
+
+// GatewayNameLabelSelector is the label selector for the dedicated Gateway Route and Service cache.
+func GatewayNameLabelSelector() labels.Selector { //nolint:ireturn // controller-runtime cache configuration requires the interface.
+	requirement, err := labels.NewRequirement(gatewayNameLabel, selection.Exists, nil)
+	if err != nil {
+		panic(fmt.Sprintf("build Gateway resource label selector: %v", err))
+	}
+	return labels.NewSelector().Add(*requirement)
+}
 
 type openShiftRouteEndpoint struct {
 	Protocol string
@@ -72,48 +82,146 @@ func (r *MaaSModelRefReconciler) openShiftRouteEndpoint(
 	gatewayName string,
 	gatewayNamespace string,
 ) (openShiftRouteEndpoint, bool, error) {
-	services := &corev1.ServiceList{}
-	if err := r.List(ctx, services, client.InNamespace(gatewayNamespace)); err != nil {
-		return openShiftRouteEndpoint{}, false, fmt.Errorf(
-			"list Services in namespace %s: %w", gatewayNamespace, err)
+	services, err := r.listGatewayServices(ctx, gatewayNamespace, gatewayName, true)
+	if err != nil {
+		return openShiftRouteEndpoint{}, false, err
 	}
 	serviceNames := gatewayServiceNames(services, gatewayName)
 	if len(serviceNames) == 0 {
-		return openShiftRouteEndpoint{}, false, nil
-	}
-
-	routes := &unstructured.UnstructuredList{}
-	routes.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "route.openshift.io",
-		Version: "v1",
-		Kind:    "RouteList",
-	})
-	if err := r.List(ctx, routes, client.InNamespace(gatewayNamespace)); err != nil {
-		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
-			log.Info("OpenShift Route API unavailable; skipping Route fallback")
+		services, err = r.listGatewayServices(ctx, gatewayNamespace, gatewayName, false)
+		if err != nil {
+			return openShiftRouteEndpoint{}, false, err
+		}
+		serviceNames = gatewayServiceNames(services, gatewayName)
+		if len(serviceNames) == 0 {
 			return openShiftRouteEndpoint{}, false, nil
 		}
-		return openShiftRouteEndpoint{}, false, fmt.Errorf(
-			"list Routes in namespace %s: %w", gatewayNamespace, err)
 	}
 
-	endpoints := make([]openShiftRouteEndpoint, 0)
-	for _, route := range routes.Items {
-		if endpoint, ok := admittedHostOnlyRouteEndpoint(route, serviceNames); ok {
-			endpoints = append(endpoints, endpoint)
+	routes, err := r.listGatewayRoutes(ctx, gatewayNamespace, gatewayName, true)
+	if err != nil {
+		return openShiftRouteEndpoint{}, false, err
+	}
+	endpoints := admittedHostOnlyRouteEndpoints(routes, serviceNames)
+	if len(endpoints) == 0 || endpoints[0].Protocol == "http" {
+		services, err = r.listGatewayServices(ctx, gatewayNamespace, gatewayName, false)
+		if err != nil {
+			return openShiftRouteEndpoint{}, false, err
+		}
+		apiServiceNames := gatewayServiceNames(services, gatewayName)
+		for serviceName := range serviceNames {
+			apiServiceNames[serviceName] = struct{}{}
+		}
+		serviceNames = apiServiceNames
+
+		routes, err = r.listGatewayRoutes(ctx, gatewayNamespace, gatewayName, false)
+		if err != nil {
+			return openShiftRouteEndpoint{}, false, err
+		}
+		apiEndpoints := admittedHostOnlyRouteEndpoints(routes, serviceNames)
+		if len(apiEndpoints) > 0 {
+			endpoints = apiEndpoints
 		}
 	}
+
 	if len(endpoints) == 0 {
 		return openShiftRouteEndpoint{}, false, nil
 	}
 
+	return endpoints[0], true, nil
+}
+
+func admittedHostOnlyRouteEndpoints(
+	routes *routv1.RouteList,
+	serviceNames map[string]struct{},
+) []openShiftRouteEndpoint {
+	endpoints := make([]openShiftRouteEndpoint, 0)
+	for i := range routes.Items {
+		route := routes.Items[i]
+		if endpoint, ok := admittedHostOnlyRouteEndpoint(route, serviceNames); ok {
+			endpoints = append(endpoints, endpoint)
+		}
+	}
 	sort.SliceStable(endpoints, func(left, right int) bool {
 		if endpoints[left].Protocol != endpoints[right].Protocol {
 			return endpoints[left].Protocol == "https"
 		}
 		return endpoints[left].Host < endpoints[right].Host
 	})
-	return endpoints[0], true, nil
+	return endpoints
+}
+
+func (r *MaaSModelRefReconciler) listGatewayServices(
+	ctx context.Context,
+	gatewayNamespace string,
+	gatewayName string,
+	useCache bool,
+) (*corev1.ServiceList, error) {
+	services, err := listGatewayResources(
+		r, ctx, &corev1.ServiceList{}, gatewayNamespace, gatewayName, useCache)
+	if err != nil {
+		return nil, fmt.Errorf("list Gateway Services in namespace %s: %w", gatewayNamespace, err)
+	}
+	return services, nil
+}
+
+func (r *MaaSModelRefReconciler) listGatewayRoutes(
+	ctx context.Context,
+	gatewayNamespace string,
+	gatewayName string,
+	useCache bool,
+) (*routv1.RouteList, error) {
+	routes, err := listGatewayResources(
+		r, ctx, &routv1.RouteList{}, gatewayNamespace, gatewayName, useCache)
+	if err != nil {
+		return nil, fmt.Errorf("list Gateway Routes in namespace %s: %w", gatewayNamespace, err)
+	}
+	return routes, nil
+}
+
+func listGatewayResources[T client.ObjectList](
+	r *MaaSModelRefReconciler,
+	ctx context.Context,
+	list T,
+	gatewayNamespace string,
+	gatewayName string,
+	useCache bool,
+) (T, error) {
+	if useCache {
+		if r.gatewayResourceCache == nil {
+			return list, nil
+		}
+		options := []client.ListOption{
+			client.InNamespace(gatewayNamespace),
+			client.MatchingLabels{gatewayNameLabel: gatewayName},
+		}
+		if err := r.gatewayResourceCache.List(ctx, list, options...); err != nil {
+			if optionalAPIUnavailable(err) {
+				return list, nil
+			}
+			return list, err
+		}
+		return list, nil
+	}
+
+	if err := r.apiReader().List(ctx, list, client.InNamespace(gatewayNamespace)); err != nil {
+		if optionalAPIUnavailable(err) {
+			return list, nil
+		}
+		return list, err
+	}
+	return list, nil
+}
+
+func (r *MaaSModelRefReconciler) apiReader() client.Reader { //nolint:ireturn // controller-runtime provides the reader as an interface.
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func optionalAPIUnavailable(err error) bool {
+	return apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err)
 }
 
 func gatewayServiceNames(services *corev1.ServiceList, gatewayName string) map[string]struct{} {
@@ -127,28 +235,22 @@ func gatewayServiceNames(services *corev1.ServiceList, gatewayName string) map[s
 }
 
 func admittedHostOnlyRouteEndpoint(
-	route unstructured.Unstructured,
+	route routv1.Route,
 	serviceNames map[string]struct{},
 ) (openShiftRouteEndpoint, bool) {
-	targetKind, _, _ := unstructured.NestedString(route.Object, "spec", "to", "kind")
-	if targetKind != "" && targetKind != "Service" {
+	if route.Spec.To.Kind != "" && route.Spec.To.Kind != "Service" {
 		return openShiftRouteEndpoint{}, false
 	}
-	targetName, _, _ := unstructured.NestedString(route.Object, "spec", "to", "name")
-	if _, targetsGateway := serviceNames[targetName]; !targetsGateway {
+	if _, targetsGateway := serviceNames[route.Spec.To.Name]; !targetsGateway {
 		return openShiftRouteEndpoint{}, false
 	}
-	targetWeight, weightFound, _ := unstructured.NestedInt64(route.Object, "spec", "to", "weight")
-	if weightFound && targetWeight == 0 {
+	if route.Spec.To.Weight != nil && *route.Spec.To.Weight == 0 {
 		return openShiftRouteEndpoint{}, false
 	}
-	alternateBackends, alternateBackendsFound, _ := unstructured.NestedSlice(
-		route.Object, "spec", "alternateBackends")
-	if alternateBackendsFound && len(alternateBackends) > 0 {
+	if len(route.Spec.AlternateBackends) > 0 {
 		return openShiftRouteEndpoint{}, false
 	}
-	routePath, pathFound, _ := unstructured.NestedString(route.Object, "spec", "path")
-	if pathFound && routePath != "" {
+	if route.Spec.Path != "" {
 		return openShiftRouteEndpoint{}, false
 	}
 
@@ -157,39 +259,20 @@ func admittedHostOnlyRouteEndpoint(
 		return openShiftRouteEndpoint{}, false
 	}
 	protocol := "http"
-	if _, hasTLS, _ := unstructured.NestedMap(route.Object, "spec", "tls"); hasTLS {
+	if route.Spec.TLS != nil {
 		protocol = "https"
 	}
 	return openShiftRouteEndpoint{Protocol: protocol, Host: host}, true
 }
 
-func admittedRouteHost(route unstructured.Unstructured) string {
-	ingresses, found, err := unstructured.NestedSlice(route.Object, "status", "ingress")
-	if err != nil || !found {
-		return ""
-	}
-	for _, rawIngress := range ingresses {
-		ingress, ok := rawIngress.(map[string]any)
-		if !ok {
+func admittedRouteHost(route routv1.Route) string {
+	for _, ingress := range route.Status.Ingress {
+		if ingress.Host == "" {
 			continue
 		}
-		host, ok := ingress["host"].(string)
-		if !ok || host == "" {
-			continue
-		}
-		conditions, found, _ := unstructured.NestedSlice(ingress, "conditions")
-		if !found {
-			continue
-		}
-		for _, rawCondition := range conditions {
-			condition, ok := rawCondition.(map[string]any)
-			if !ok {
-				continue
-			}
-			conditionType, _, _ := unstructured.NestedString(condition, "type")
-			conditionStatus, _, _ := unstructured.NestedString(condition, "status")
-			if conditionType == "Admitted" && conditionStatus == "True" {
-				return host
+		for _, condition := range ingress.Conditions {
+			if condition.Type == routv1.RouteAdmitted && condition.Status == corev1.ConditionTrue {
+				return ingress.Host
 			}
 		}
 	}

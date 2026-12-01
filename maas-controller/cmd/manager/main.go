@@ -34,6 +34,7 @@ import (
 	llmdv1alpha2 "github.com/llm-d/llm-d-router/apix/v1alpha2"
 	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/aigateway/v1alpha1"
 	confv1 "github.com/openshift/api/config/v1"
+	routv1 "github.com/openshift/api/route/v1"
 	utiltls "github.com/openshift/controller-runtime-common/pkg/tls"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -99,6 +100,7 @@ func init() {
 	utilruntime.Must(maasv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(llmdv1alpha2.Install(scheme))
 	utilruntime.Must(confv1.Install(scheme))
+	utilruntime.Must(routv1.Install(scheme))
 }
 
 //+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;create;patch

@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-logr/logr"
 	llmdv1alpha2 "github.com/llm-d/llm-d-router/apix/v1alpha2"
+	routv1 "github.com/openshift/api/route/v1"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,6 +45,7 @@ func init() {
 	utilruntime.Must(gatewayapiv1.Install(scheme))
 	utilruntime.Must(maasv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(llmdv1alpha2.Install(scheme))
+	utilruntime.Must(routv1.Install(scheme))
 }
 
 var scheme = runtime.NewScheme()
