@@ -373,18 +373,7 @@ maas-controller also sets the `ext_proc.ipp` response modes in the tenant's `pay
 - With no response plugin in any profile, the product default, the IPP is off the response path (`SKIP`/`NONE`/`SKIP`). The IPP then records no time-to-first-token metric and emits no response event to its data layer.
 - With a response plugin in any profile, or with fields the controller doesn't check such as `postProcessing` or `profilePicker`, the IPP gets response headers, bodies and trailers (`SEND`/`FULL_DUPLEX_STREAMED`/`SEND`). On Envoy 1.36 (OpenShift 4.22), a profile with a streaming response plugin such as `external-metering-streaming` can still get empty or stalled responses from models served through an InferencePool.
 - Changing the modes rebuilds the gateway listeners, which cuts requests still open after the listener drain (about 45 s). Edit the ConfigMap when traffic is quiet. The IPP still needs the restart above to load the new profile.
-- If you set `opendatahub.io/managed=false` on the `payload-processing` EnvoyFilter to work around empty responses, remove it after upgrading so the controller sets the modes again:
-
-    ```bash
-    kubectl annotate envoyfilter payload-processing -n "${GATEWAY_NAMESPACE}" opendatahub.io/managed-
-    ```
-
-- If you created a route-level EnvoyFilter that turns `ipp` response processing off instead (the published workaround names it `ipp-response-off`), delete it after upgrading, and before moving to 3.6: its request modes are those of the 3.5 IPP.
-
-    ```bash
-    kubectl delete envoyfilter ipp-response-off -n "${GATEWAY_NAMESPACE}"
-    ```
-
+- If you worked around empty responses on 3.5, with `opendatahub.io/managed=false` on this EnvoyFilter or a route-level `ipp-response-off` EnvoyFilter, remove the workaround as described in [Upgrade to 3.6](../migration/upgrade-to-3.6.md#ipp-response-modes).
 - maas-controller reports the response modes in the [`IPPResponseModesApplied`](../reference/crds/tenant.md#ippresponsemodesapplied) condition on the `MaasTenantConfig`. It is `False` with reason `EnvoyFilterUnmanaged` while the EnvoyFilter has `opendatahub.io/managed=false`. After you remove the annotation, the next reconcile, within 5 minutes, sets the modes and the condition turns `True`. For the default tenant:
 
     ```bash
