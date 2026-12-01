@@ -82,6 +82,11 @@ from test_helper import (
 pytestmark = pytest.mark.xdist_group("mt_lc_ns_discovery")
 
 
+def _has_guardrail_checks_known(authpolicy: dict) -> bool:
+    rules = ((authpolicy.get("spec") or {}).get("defaults") or {}).get("rules") or {}
+    return "guardrail-checks-known" in (rules.get("authorization") or {})
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _require_multitenancy_prerequisites():
     require_tenant_namespace_discovery()
@@ -205,10 +210,16 @@ class TestTenantNamespaceDiscovery:
         """A discovered namespace whose MaasTenantConfig no AITenant manages falls back to the
         default gateway, but leaves its AuthPolicy to the default tenant namespace."""
         _wait_for_maas_auth_policy_phase(SIMULATOR_ACCESS_POLICY, require_enforced=False)
-        initial_gen = _get_authpolicy_generation()
-        assert initial_gen is not None, (
-            f"AuthPolicy {GATEWAY_AUTH_POLICY_NAME} not found in {GATEWAY_NAMESPACE}"
+        # The AITenant-managed default tenant renders guardrail-checks-known and a fallback
+        # write drops it. Without the rule both writers render the same spec, so the
+        # generation would stay flat on a controller that still lets the fallback write.
+        baseline = wait_for_json(
+            "authpolicy",
+            GATEWAY_AUTH_POLICY_NAME,
+            GATEWAY_NAMESPACE,
+            predicate=_has_guardrail_checks_known,
         )
+        initial_gen = baseline["metadata"]["generation"]
         case = new_discovery_case(use_default_gateway=True)
         try:
             apply_discovery_labels(case["tenant_ns"], case["tenant_label_name"])
