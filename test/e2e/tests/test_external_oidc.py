@@ -55,6 +55,7 @@ from test_helper import (
     MODEL_CANONICAL_ID,
     MODEL_NAME as SERVED_MODEL_NAME,
     MODEL_NAMESPACE,
+    MODEL_PATH,
     MODEL_REF,
     assert_inference_response,
 )
@@ -514,7 +515,9 @@ class TestOIDCModelAccess:
 
         # Deterministic X-MaaS-Identity leak check: always hit the known instrumented model
         # directly, independent of the catalog-driven inference above.
-        identity_check_url = f"{scheme}://{gateway_host}/{MODEL_NAMESPACE}/{SERVED_MODEL_NAME}/v1/chat/completions"
+        # The gateway route is MODEL_PATH (/llm/<model-ref>). SERVED_MODEL_NAME is the
+        # body "model" field and contains a slash, so it is not a path segment.
+        identity_check_url = f"{scheme}://{gateway_host}{MODEL_PATH}/v1/chat/completions"
         identity_check_response = _oidc_request_with_retry(
             requests.post,
             identity_check_url,
@@ -528,7 +531,7 @@ class TestOIDCModelAccess:
             timeout=45,
         )
         assert identity_check_response.status_code == 200, (
-            f"OIDC inference against {SERVED_MODEL_NAME} failed (needed to verify the "
+            f"OIDC inference against {MODEL_PATH} failed (needed to verify the "
             f"X-MaaS-Identity header isn't leaked): {identity_check_response.status_code} "
             f"{identity_check_response.text}"
         )
