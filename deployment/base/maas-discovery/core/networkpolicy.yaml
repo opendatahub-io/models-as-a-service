@@ -4,10 +4,9 @@
 # - podSelector: Restricted to maas-discovery pods only (not all namespace pods)
 # - 9090: Metrics scrapes from the platform monitoring namespace only,
 #   mirroring maas-api-allow-monitoring (deployment/base/maas-api/monitoring).
-# - 8443: The tenant API will be served publicly via the data-science-gateway.
-#   Only Istio-managed gateway pods in openshift-ingress are allowed — the
-#   same selector the payload-processing policy uses, covering both
-#   data-science-gateway and maas-default-gateway.
+# - 8443: nothing may reach the tenant API yet. Public exposure via the
+#   data-science-gateway lands with RHAI-136567, which must add the
+#   Istio-managed gateway pods in openshift-ingress to this policy.
 # - Kubelet liveness/readiness probes hit :8443 from the node (host network).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -32,17 +31,6 @@ spec:
       ports:
         - protocol: TCP
           port: 9090
-    # Tenant API via the data-science-gateway (Istio-managed gateway pods).
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: openshift-ingress
-          podSelector:
-            matchLabels:
-              gateway.istio.io/managed: istio.io-gateway-controller
-      ports:
-        - protocol: TCP
-          port: 8443
     # Kubelet liveness/readiness HTTP probes hit :8443 from the node (host network).
     - from:
         - namespaceSelector:
