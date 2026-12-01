@@ -24,7 +24,7 @@ Test Realms:
     - alice_lead  (groups: Engineering, Project-Alpha)
     - bob_sre     (groups: Site-Reliability)
     - evil_user   (groups: unsafe;group — semicolon triggers oidc-groups-safe rejection)
-    - dave_noaccess (groups: none — valid token, no group memberships → empty model list)
+    - dave_noaccess (groups: none — still sees models granted to system:authenticated)
     - client: test-client (public, direct access grants, groups mapper)
     - client: wrong-client (public, direct access grants, no groups mapper —
       used only to obtain tokens with azp=wrong-client for client-binding tests)
@@ -51,7 +51,13 @@ import requests
 
 from conftest import TLS_VERIFY
 from multitenancy_helpers import deployment_log_snapshot
-from test_helper import MODEL_NAME as SERVED_MODEL_NAME, MODEL_NAMESPACE, MODEL_REF, assert_inference_response
+from test_helper import (
+    MODEL_CANONICAL_ID,
+    MODEL_NAME as SERVED_MODEL_NAME,
+    MODEL_NAMESPACE,
+    MODEL_REF,
+    assert_inference_response,
+)
 
 log = logging.getLogger(__name__)
 
@@ -580,8 +586,12 @@ class TestOIDCModelAccess:
         )
         log.info(f"Revoked API key correctly rejected with {response.status_code}")
 
-    def test_oidc_user_without_group_access_gets_empty_list(self, maas_api_base_url: str):
-        """OIDC user with no subscription group access gets 200 OK with an empty model list."""
+    def test_oidc_user_without_idp_groups_sees_only_public_models(self, maas_api_base_url: str):
+        """A user with no IdP groups sees only models granted to system:authenticated.
+
+        maas-api adds system:authenticated to every verified caller, and the free
+        simulator subscription is owned by that group. Group-scoped models stay hidden.
+        """
         username_no_access = os.environ.get("OIDC_USERNAME_NO_ACCESS", "")
         password_no_access = os.environ.get("OIDC_PASSWORD_NO_ACCESS", "")
 
@@ -626,11 +636,14 @@ class TestOIDCModelAccess:
 
         items = response_json.get("data", [])
         assert isinstance(items, list), f"Expected data to be a list, got {type(items)}"
-        assert len(items) == 0, (
-            f"Expected empty list for user without group access, got {len(items)} model(s)"
+        ids = [item.get("id") for item in items]
+        assert ids == [MODEL_CANONICAL_ID], (
+            "A caller with no IdP groups still matches subscriptions owned by "
+            "system:authenticated. The free simulator is that subscription, and "
+            f"group-scoped models must stay hidden. Got {ids}"
         )
 
-        log.info("User without group access correctly received empty list (200 OK)")
+        log.info("User without IdP groups saw only the system:authenticated model")
 
 
 # ---------------------------------------------------------------------------
