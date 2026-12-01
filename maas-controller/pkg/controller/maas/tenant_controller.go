@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	netwv1 "k8s.io/api/networking/v1"
@@ -156,11 +157,12 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if apierrors.IsConflict(err) && isMaasTenantConfigConflict(err, req) {
 		// Stale-cache conflict on the MaasTenantConfig itself: the in-memory object's
 		// UID/ResourceVersion diverged from etcd (e.g. deleted and recreated between
-		// Get and Status.Update). Requeue without surfacing an error so controller-runtime
-		// doesn't log "Reconciler error" or apply exponential back-off; the next reconcile
-		// will re-read a fresh copy. Conflicts on child resources are propagated unchanged.
+		// Get and Status.Update). Retry after a short fixed delay without surfacing an
+		// error, so controller-runtime doesn't log "Reconciler error" or apply its
+		// exponential back-off; by then the informer has caught up and the next
+		// reconcile reads a fresh copy. Conflicts on child resources are propagated unchanged.
 		oteljson.FromContext(ctx).V(1).Info("requeuing after stale-cache conflict on MaasTenantConfig", "error", err)
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return result, err
 }
