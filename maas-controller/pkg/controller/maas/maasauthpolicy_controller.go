@@ -830,18 +830,28 @@ func (r *MaaSAuthPolicyReconciler) reconcileAccess(ctx context.Context, log logr
 		}
 	}
 
-	writeRefused, reconcileErr := r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName)
-	if apierrors.IsAlreadyExists(reconcileErr) || apierrors.IsConflict(reconcileErr) {
-		// An event of the gateway policy starts a pass for every policy of the tenant, and only
-		// one of them can write it.
-		message := fmt.Sprintf("Waiting for gateway AuthPolicy %s/%s: it was changed in the meantime",
-			gatewayNs, r.gatewayAuthPolicyName(gatewayNs, gatewayName))
-		log.Info(message)
-		return r.reconcilePending(ctx, policy, message, statusSnapshot)
-	}
-	if reconcileErr != nil {
-		log.Error(reconcileErr, "failed to reconcile gateway AuthPolicy")
-		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile gateway AuthPolicy: %v", reconcileErr), statusSnapshot, reconcileErr)
+	writeRefused := false
+	if r.defaultGatewayPolicyOwnedElsewhere(policy.Namespace, gatewayNs, gatewayName) {
+		log.Info("skipping gateway AuthPolicy write: the default gateway's policy is written from the default tenant namespace",
+			"tenantNamespace", policy.Namespace,
+			"defaultTenantNamespace", r.TenantNamespace,
+			"gatewayNamespace", gatewayNs,
+			"gatewayName", gatewayName)
+	} else {
+		var reconcileErr error
+		writeRefused, reconcileErr = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName)
+		if apierrors.IsAlreadyExists(reconcileErr) || apierrors.IsConflict(reconcileErr) {
+			// An event of the gateway policy starts a pass for every policy of the tenant, and only
+			// one of them can write it.
+			message := fmt.Sprintf("Waiting for gateway AuthPolicy %s/%s: it was changed in the meantime",
+				gatewayNs, r.gatewayAuthPolicyName(gatewayNs, gatewayName))
+			log.Info(message)
+			return r.reconcilePending(ctx, policy, message, statusSnapshot)
+		}
+		if reconcileErr != nil {
+			log.Error(reconcileErr, "failed to reconcile gateway AuthPolicy")
+			return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile gateway AuthPolicy: %v", reconcileErr), statusSnapshot, reconcileErr)
+		}
 	}
 
 	conflictsChecked := r.checkConflicts(ctx, log, policy)
@@ -2094,6 +2104,17 @@ func isEmptyCollection(v any) bool {
 var errGatewayClaimedByOther = errors.New("another tenant has claimed the Gateway")
 
 var errGatewayContested = errors.New("another tenant requests it too")
+
+// defaultGatewayPolicyOwnedElsewhere reports whether a MaaSAuthPolicy in namespace leaves the
+// default gateway's AuthPolicy to the default tenant namespace. A namespace whose
+// MaasTenantConfig is not managed by an AITenant resolves to the default tenant identity and
+// falls back to the default gateway. The policy holds one tenant's OIDC, guardrail catalog and
+// subscription headers, so a second writer rewrites it in turn. An empty TenantNamespace (unit
+// tests only) keeps every namespace a writer, as in the deletion path.
+func (r *MaaSAuthPolicyReconciler) defaultGatewayPolicyOwnedElsewhere(namespace, gatewayNamespace, gatewayName string) bool {
+	return r.TenantNamespace != "" && namespace != r.TenantNamespace &&
+		gatewayNamespace == r.GatewayNamespace && gatewayName == r.GatewayName
+}
 
 // reconcileGatewayAuthPolicy creates or updates the singleton Gateway-level AuthPolicy in
 // the gateway namespace. All MaaSAuthPolicy reconciliations converge on this one resource.
