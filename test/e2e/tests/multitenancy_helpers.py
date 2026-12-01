@@ -1484,11 +1484,11 @@ def deployment_log_snapshot(
     return ""
 
 
-def extproc_deployment_uses_praxis(
+def _extproc_deployment_praxis_decision(
     deployment_name: str,
     namespace: str = GATEWAY_NAMESPACE,
-) -> bool:
-    """True when the deployment runs odh-praxis-extproc (not legacy Go IPP)."""
+) -> bool | None:
+    """True when the deployment is praxis, False when legacy IPP, None when lookup failed."""
     image_result = _oc_run(
         [
             "get",
@@ -1513,15 +1513,24 @@ def extproc_deployment_uses_praxis(
         ],
         timeout=60,
     )
-    if image_result.returncode != 0:
-        return False
-    image = (image_result.stdout or "").strip()
+    if image_result.returncode != 0 and args_result.returncode != 0:
+        return None
+    image = (image_result.stdout or "").strip() if image_result.returncode == 0 else ""
     args = (args_result.stdout or "").strip() if args_result.returncode == 0 else ""
     return (
         "odh-praxis-extproc" in image
         or "praxis-extproc" in image
         or "/etc/praxis/extproc.yaml" in args
     )
+
+
+def extproc_deployment_uses_praxis(
+    deployment_name: str,
+    namespace: str = GATEWAY_NAMESPACE,
+) -> bool:
+    """True when the deployment runs odh-praxis-extproc (not legacy Go IPP)."""
+    decision = _extproc_deployment_praxis_decision(deployment_name, namespace)
+    return bool(decision)
 
 
 def ipp_logs_show_recent_activity(log_text: str) -> bool:
@@ -1584,7 +1593,29 @@ def aitenant_cleanup_resource_refs(case: dict[str, str]) -> list[tuple[str, str,
 
 
 def wait_for_aitenant_cleanup_resources(case: dict[str, str], *, timeout: int = 180) -> None:
+    """Wait until the tenant's platform objects exist.
+
+    ``payload-processing-reader`` is the legacy IPP ClusterRoleBinding.
+    A praxis deployment at the same payload-processing name does not get one:
+    maas-controller omits it and deletes any leftover when SkipIPP is set.
+    The delete wait still requires the binding to be gone.
+    """
+    names = per_tenant_ipp_names(case["tenant_label_name"])
     for kind, name, namespace in aitenant_cleanup_resource_refs(case):
+        if kind == "clusterrolebinding" and name == names["clusterrolebinding"]:
+            def _praxis_decision_resolved():
+                decision = _extproc_deployment_praxis_decision(names["processing_deployment"])
+                if decision is None:
+                    return False
+                return (decision,)
+
+            is_praxis = wait_until(
+                _praxis_decision_resolved,
+                timeout,
+                f"praxis detection for {names['processing_deployment']}",
+            )[0]
+            if is_praxis:
+                continue
         wait_for_json(kind, name, namespace, timeout=timeout)
 
 
