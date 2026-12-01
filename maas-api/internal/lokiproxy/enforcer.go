@@ -38,8 +38,6 @@ func enforceQueryMatchers(v url.Values, required []*labels.Matcher, queryEndpoin
 	}
 
 	selectorRequired, pipelineRequired := partitionRequiredMatchers(required, queryEndpoint)
-	rawPipelineRequired := pipelineRequired
-	pipelineRequired = escapePipelineMatcherValues(pipelineRequired)
 	if paramValue == "" {
 		if queryEndpoint {
 			return fmt.Errorf("%w: empty query", ErrInvalidQuery)
@@ -62,37 +60,26 @@ func enforceQueryMatchers(v url.Values, required []*labels.Matcher, queryEndpoin
 			return fmt.Errorf("%w: %w", ErrInvalidQuery, err)
 		}
 		selectorsBefore := countSelectorNodes(expr)
-		expr.Walk(func(e any) {
-			switch le := e.(type) {
-			case *logqlv2.LogQueryExpr:
-				le.SetMatchers(combineLabelMatchers(le.Matchers(), selectorRequired))
-				le.AppendPipelineMatchers(pipelineRequired, "and")
-			case *logqlv2.StreamMatcherExpr:
-				le.SetMatchers(combineLabelMatchers(le.Matchers(), selectorRequired))
-			}
-		})
+		sourceSelectors, err := streamSelectors(paramValue)
+		if err != nil || len(sourceSelectors) != len(logQueryStrings(expr)) {
+			return fmt.Errorf("%w: query stream selectors could not be located", ErrInvalidQuery)
+		}
 
-		// The renderer writes label-filter values without escaping, so the
-		// reparsed tree carries the raw required values. Build the expected
-		// log queries from a second copy injected with those raw values.
-		wantExpr, _ := logqlv2.ParseExpr(paddedLogQL(paramValue))
-		wantExpr.Walk(func(e any) {
-			if le, ok := e.(*logqlv2.LogQueryExpr); ok {
-				le.SetMatchers(combineLabelMatchers(le.Matchers(), selectorRequired))
-				le.AppendPipelineMatchers(rawPipelineRequired, "and")
-			}
-		})
-		rewritten := expr.String()
-		// Reparse the AST-rendered query. This also rejects raw-log binary
-		// expressions whose operands would need parentheses; the retired
-		// Python proxy rejected the same shape after injecting its user filter.
+		// The upstream AST renderer does not escape label-filter values, which
+		// can corrupt valid client filters containing quotes or backslashes.
+		// Inject the authorization stages textually, then reparse and validate
+		// the result so syntax and structure cannot be weakened by the rewrite.
+		rewritten, err := injectQueryMatchers(paramValue, selectorRequired, pipelineRequired)
+		if err != nil {
+			return err
+		}
 		reparsed, err := logqlv2.ParseExpr(paddedLogQL(rewritten))
 		if err != nil {
 			return fmt.Errorf("%w: rewritten query does not parse: %w", ErrInvalidQuery, err)
 		}
 		if countSelectorNodes(reparsed) != selectorsBefore ||
 			!allSelectorsCarry(reparsed, selectorRequired) ||
-			!slices.Equal(logQueryStrings(reparsed), logQueryStrings(wantExpr)) {
+			!querySelectorsCarryLeadingPipeline(rewritten, pipelineRequired) {
 			return fmt.Errorf("%w: rewritten query failed selector enforcement", ErrInvalidQuery)
 		}
 		v.Set(queryParam, rewritten)
@@ -184,20 +171,6 @@ func partitionRequiredMatchers(required []*labels.Matcher, queryEndpoint bool) (
 	return selector, pipeline
 }
 
-func escapePipelineMatcherValues(matchers []*labels.Matcher) []*labels.Matcher {
-	escaped := make([]*labels.Matcher, 0, len(matchers))
-	for _, matcher := range matchers {
-		value := strings.ReplaceAll(matcher.Value, `\`, `\\`)
-		value = strings.ReplaceAll(value, `"`, `\"`)
-		escaped = append(escaped, &labels.Matcher{
-			Type:  matcher.Type,
-			Name:  matcher.Name,
-			Value: value,
-		})
-	}
-	return escaped
-}
-
 // combineLabelMatchers combines the query label matchers with matchers that
 // must be enforced as stream selectors. A required matcher replaces any client
 // matcher for the same label, so the injected tenant filter cannot be weakened
@@ -210,6 +183,114 @@ func combineLabelMatchers(queryMatchers, requiredMatchers []*labels.Matcher) []*
 		}
 	}
 	return append(matchers, requiredMatchers...)
+}
+
+func injectQueryMatchers(
+	query string,
+	selectorRequired,
+	pipelineRequired []*labels.Matcher,
+) (string, error) {
+	if len(selectorRequired) == 0 && len(pipelineRequired) == 0 {
+		return query, nil
+	}
+
+	selectors, err := streamSelectors(query)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidQuery, err)
+	}
+	for index := len(selectors) - 1; index >= 0; index-- {
+		selector := selectors[index]
+		insertionIndex := authorizationInsertionIndex(query, selector.end)
+		selectorText := query[selector.start : selector.end+1]
+		if len(selectorRequired) > 0 {
+			selectorText, err = rewriteStreamSelector(selectorText, selectorRequired)
+			if err != nil {
+				return "", err
+			}
+		}
+		rewritten := query[:selector.start] + selectorText + query[selector.end+1:insertionIndex]
+		if len(pipelineRequired) > 0 {
+			rewritten += " | " + pipelineFilter(pipelineRequired)
+		}
+		query = rewritten + query[insertionIndex:]
+	}
+	return query, nil
+}
+
+func authorizationInsertionIndex(query string, selectorEnd int) int {
+	index := selectorEnd + 1
+	for index < len(query) {
+		switch query[index] {
+		case ' ', '\t', '\r', '\n':
+			index++
+		case '#':
+			next, err := skipLineComment(query, index)
+			if err != nil {
+				return selectorEnd + 1
+			}
+			index = next
+		case '/':
+			if index+1 >= len(query) || (query[index+1] != '/' && query[index+1] != '*') {
+				return selectorEnd + 1
+			}
+			next, err := skipComment(query, index)
+			if err != nil {
+				return selectorEnd + 1
+			}
+			index = next
+		case '[':
+			rangeEnd := strings.IndexByte(query[index:], ']')
+			if rangeEnd < 0 {
+				return selectorEnd + 1
+			}
+			return index + rangeEnd + 1
+		default:
+			return selectorEnd + 1
+		}
+	}
+	return selectorEnd + 1
+}
+
+func rewriteStreamSelector(selector string, required []*labels.Matcher) (string, error) {
+	expr, err := logqlv2.ParseExpr(paddedLogQL(selector))
+	if err != nil {
+		return "", fmt.Errorf("%w: stream selector does not parse: %w", ErrInvalidQuery, err)
+	}
+
+	var matchers []*labels.Matcher
+	expr.Walk(func(e any) {
+		if logQuery, ok := e.(*logqlv2.LogQueryExpr); ok {
+			matchers = logQuery.Matchers()
+		}
+	})
+	return requiredSelector(combineLabelMatchers(matchers, required)), nil
+}
+
+func pipelineFilter(matchers []*labels.Matcher) string {
+	filters := make([]string, 0, len(matchers))
+	for _, matcher := range matchers {
+		filters = append(filters, fmt.Sprintf("%s %s %q", matcher.Name, matcher.Type.String(), matcher.Value))
+	}
+	return strings.Join(filters, " and ")
+}
+
+func querySelectorsCarryLeadingPipeline(query string, required []*labels.Matcher) bool {
+	if len(required) == 0 {
+		return true
+	}
+
+	selectors, err := streamSelectors(query)
+	if err != nil {
+		return false
+	}
+	expectedPrefix := " | " + pipelineFilter(required)
+	for _, selector := range selectors {
+		insertionIndex := authorizationInsertionIndex(query, selector.end)
+		if !strings.HasPrefix(query[insertionIndex:], expectedPrefix) {
+			return false
+		}
+	}
+	return true
 }
 
 func appendSelectorMatchers(query string, required []*labels.Matcher) (string, error) {

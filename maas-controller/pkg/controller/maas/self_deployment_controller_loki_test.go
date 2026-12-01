@@ -71,9 +71,8 @@ func persesDatasourceFixture(name string) *unstructured.Unstructured {
 }
 
 func TestPatchPersesDatasourceMaaSAPILoki(t *testing.T) {
-	g := NewWithT(t)
-
 	t.Run("usage-logs-all gets the infrastructure-qualified maas-api URL", func(t *testing.T) {
+		g := NewWithT(t)
 		ds := persesDatasourceFixture("usage-logs-all")
 		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, "redhat-ai-gateway-infra")).To(Succeed())
 
@@ -84,6 +83,7 @@ func TestPatchPersesDatasourceMaaSAPILoki(t *testing.T) {
 	})
 
 	t.Run("usage-logs-multi-tenancy gets maas-api URL with only_user=true", func(t *testing.T) {
+		g := NewWithT(t)
 		ds := persesDatasourceFixture("usage-logs-multi-tenancy")
 		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, "odh-ai-gateway-infra")).To(Succeed())
 
@@ -94,6 +94,7 @@ func TestPatchPersesDatasourceMaaSAPILoki(t *testing.T) {
 	})
 
 	t.Run("caCert switches to the pod service-ca file", func(t *testing.T) {
+		g := NewWithT(t)
 		ds := persesDatasourceFixture("usage-logs-all")
 		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, "redhat-ai-gateway-infra")).To(Succeed())
 
@@ -107,6 +108,7 @@ func TestPatchPersesDatasourceMaaSAPILoki(t *testing.T) {
 	})
 
 	t.Run("other datasources and kinds are untouched", func(t *testing.T) {
+		g := NewWithT(t)
 		ds := persesDatasourceFixture("some-other-datasource")
 		g.Expect(patchPersesDatasourceMaaSAPILoki(ds, "redhat-ai-gateway-infra")).To(Succeed())
 		url, _, _ := unstructured.NestedString(ds.Object, "spec", "config", "plugin", "spec", "proxy", "spec", "url")
@@ -117,6 +119,7 @@ func TestPatchPersesDatasourceMaaSAPILoki(t *testing.T) {
 	})
 
 	t.Run("missing infrastructure namespace fails closed", func(t *testing.T) {
+		g := NewWithT(t)
 		ds := persesDatasourceFixture("usage-logs-all")
 		err := patchPersesDatasourceMaaSAPILoki(ds, "")
 		g.Expect(err).To(HaveOccurred())
@@ -220,7 +223,7 @@ func hasApplicationLogsReadRule(rules []any) bool {
 
 func TestLifecycleReconciler_MaasAPILokiDatasource(t *testing.T) {
 	const (
-		infraNS = "redhat-ai-gateway-infra"
+		infraNS = "custom-ai-gateway-infra"
 		monNS   = "opendatahub"
 	)
 
@@ -293,10 +296,11 @@ func TestLifecycleReconciler_MaasAPILokiDatasource(t *testing.T) {
 	ingress, found, err := unstructured.NestedSlice(np.Object, "spec", "ingress")
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(found).To(BeTrue())
-	g.Expect(ingress).To(HaveLen(1))
-	rule, ok := ingress[0].(map[string]any)
+	g.Expect(ingress).To(HaveLen(2))
+
+	maasAPIRule, ok := ingress[0].(map[string]any)
 	g.Expect(ok).To(BeTrue())
-	from, ok := rule["from"].([]any)
+	from, ok := maasAPIRule["from"].([]any)
 	g.Expect(ok).To(BeTrue())
 	g.Expect(from).To(HaveLen(1))
 	peer, ok := from[0].(map[string]any)
@@ -306,6 +310,23 @@ func TestLifecycleReconciler_MaasAPILokiDatasource(t *testing.T) {
 	matchLabels, ok := namespaceSelector["matchLabels"].(map[string]any)
 	g.Expect(ok).To(BeTrue())
 	g.Expect(matchLabels).To(HaveKeyWithValue("kubernetes.io/metadata.name", infraNS))
+
+	collectorRule, ok := ingress[1].(map[string]any)
+	g.Expect(ok).To(BeTrue())
+	g.Expect(collectorRule).To(Equal(map[string]any{
+		"from": []any{
+			map[string]any{
+				"podSelector": map[string]any{
+					"matchLabels": map[string]any{
+						"app.kubernetes.io/name": "usage-logs-collector",
+					},
+				},
+			},
+		},
+		"ports": []any{
+			map[string]any{"protocol": "TCP", "port": int64(8080)},
+		},
+	}))
 }
 
 func TestLifecycleReconciler_RemovesLegacyTenancyProxy(t *testing.T) {
@@ -342,10 +363,37 @@ func TestLifecycleReconciler_RemovesLegacyTenancyProxy(t *testing.T) {
 		},
 		Type: corev1.SecretTypeTLS,
 	}
+	portalCopies := []*unstructured.Unstructured{
+		lifecycleTestUnstructured(
+			schema.GroupVersionKind{Group: "perses.dev", Version: "v1alpha1", Kind: "PersesDashboard"},
+			monitoringNS,
+			"maas-portal-usage-logs",
+		),
+		lifecycleTestUnstructured(
+			schema.GroupVersionKind{Group: "perses.dev", Version: "v1alpha1", Kind: "PersesDashboard"},
+			monitoringNS,
+			"maas-portal-usage-logs-admin",
+		),
+		lifecycleTestUnstructured(
+			schema.GroupVersionKind{Group: "perses.dev", Version: "v1alpha1", Kind: "PersesDatasource"},
+			monitoringNS,
+			"maas-portal-usage-logs-multi-tenancy",
+		),
+		lifecycleTestUnstructured(
+			schema.GroupVersionKind{Group: "perses.dev", Version: "v1alpha1", Kind: "PersesDatasource"},
+			monitoringNS,
+			"maas-portal-usage-logs-all",
+		),
+	}
+	objects := []client.Object{cfg, &legacy, legacyService, legacySecret}
+	for _, portalCopy := range portalCopies {
+		portalCopy.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "maas-controller"})
+		objects = append(objects, portalCopy)
+	}
 
 	cl := newSSAFakeClientBuilder(s).
 		WithStatusSubresource(&maasv1alpha1.Config{}).
-		WithObjects(cfg, &legacy, legacyService, legacySecret).
+		WithObjects(objects...).
 		Build()
 	r := &LifecycleReconciler{
 		Client:                cl,
@@ -366,6 +414,13 @@ func TestLifecycleReconciler_RemovesLegacyTenancyProxy(t *testing.T) {
 	err = cl.Get(context.Background(), client.ObjectKeyFromObject(legacySecret), &corev1.Secret{})
 	g.Expect(err).To(HaveOccurred())
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+	for _, portalCopy := range portalCopies {
+		got := portalCopy.DeepCopy()
+		err = cl.Get(context.Background(), client.ObjectKeyFromObject(portalCopy), got)
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	}
 }
 
 func TestLifecycleReconciler_ReadsLegacyTenancyProxySecretThroughAPIReader(t *testing.T) {

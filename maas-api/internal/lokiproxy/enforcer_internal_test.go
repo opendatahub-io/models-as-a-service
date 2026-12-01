@@ -61,6 +61,14 @@ func TestEnforceQueryMatchersQueryEndpoint(t *testing.T) {
 			query: `sum(count_over_time({app="api"}[5m]))`,
 		},
 		{
+			name:  "range-first pipeline",
+			query: `count_over_time({app="api"}[5m] |= "error")`,
+		},
+		{
+			name:  "range-first pipeline after comment",
+			query: "count_over_time({app=\"api\"} # selector\n[5m] |= \"error\")",
+		},
+		{
 			name:  "binary expression",
 			query: `sum(rate({app="a"}[1m])) or sum(rate({app="b"}[1m]))`,
 		},
@@ -112,10 +120,10 @@ func TestEnforceQueryMatchersRejectsRawLogBinaryExpression(t *testing.T) {
 	require.ErrorContains(t, err, "rewritten query does not parse")
 }
 
-// The raw-string value closes its quote when the query is re-rendered and
-// hides the rest of the original query behind a comment, so the selector count
-// stays the same while an unscoped selector reaches Loki.
-func TestEnforceQueryMatchersRejectsCountBalancedBreakout(t *testing.T) {
+// Textual injection must preserve the original comment boundary. A renderer
+// could reopen the comment and activate a hidden selector; the rewritten query
+// must instead keep every active selector carrying the authorization stage.
+func TestEnforceQueryMatchersPreservesCommentBoundaryBreakout(t *testing.T) {
 	t.Parallel()
 
 	required := []*labels.Matcher{
@@ -132,35 +140,35 @@ func TestEnforceQueryMatchersRejectsCountBalancedBreakout(t *testing.T) {
 	values := url.Values{queryParam: []string{query}}
 
 	err := enforceQueryMatchers(values, required, true)
+	require.NoError(t, err, "forwarded: %s", values.Get(queryParam))
 
-	require.ErrorIs(t, err, ErrInvalidQuery, "forwarded: %s", values.Get(queryParam))
+	rewritten := values.Get(queryParam)
+	_, parseErr := logqlv2.ParseExpr(rewritten)
+	require.NoError(t, parseErr, "query: %s", rewritten)
+	require.True(t, querySelectorsCarryLeadingPipeline(rewritten, required), "query: %s", rewritten)
 }
 
-func TestEnforceQueryMatchersRejectsRendererInjection(t *testing.T) {
+func TestEnforceQueryMatchersPreservesRendererInjectionBoundaries(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name  string
 		query string
-		valid bool
 	}{
 		{
-			name:  "raw string breakout",
-			valid: false,
+			name: "raw string breakout",
 			query: `sum(count_over_time({service_name="models-as-a-service"} | x = ` + "`" +
 				`a") [1h])) or count by (tenant_name, line) (count_over_time({service_name=~".+"} ` +
 				`| label_format line="{{__line__}}" [1h])) #@` + "`" + ` [1h]))`,
 		},
 		{
-			name:  "label_replace parameter breakout",
-			valid: false,
+			name: "label_replace parameter breakout",
 			query: `label_replace(sum(count_over_time({service_name="models-as-a-service"}[1h])), ` +
 				`"destination", "$1", "source", ".*\") or count by (tenant_name) ` +
 				`(count_over_time({service_name=~\".+\"}[1h])) #")`,
 		},
 		{
 			name:  "benign raw string containing a double quote",
-			valid: true,
 			query: `{app="api"} | line_format ` + "`" + `{{ if eq .level \"info\" }}{{ .message }}{{ end }}` + "`",
 		},
 	}
@@ -175,21 +183,25 @@ func TestEnforceQueryMatchersRejectsRendererInjection(t *testing.T) {
 				requiredOrganizationMatcher(),
 				requiredUserMatcher(),
 			}, true)
-			if test.valid {
-				require.NoError(t, err)
-				rewritten := values.Get(queryParam)
-				require.Contains(
-					t,
-					rewritten,
-					`| tenant_name = "tenant-a" and organization_id = "1234" and user_id = "user-abc"`,
-				)
-				_, parseErr := logqlv2.ParseExpr(rewritten)
-				require.NoError(t, parseErr, "query: %s", rewritten)
-				return
-			}
-
-			require.ErrorIs(t, err, ErrInvalidQuery)
-			require.ErrorContains(t, err, "rewritten query failed selector enforcement")
+			require.NoError(t, err)
+			rewritten := values.Get(queryParam)
+			require.Contains(
+				t,
+				rewritten,
+				`| tenant_name = "tenant-a" and organization_id = "1234" and user_id = "user-abc"`,
+			)
+			_, parseErr := logqlv2.ParseExpr(rewritten)
+			require.NoError(t, parseErr, "query: %s", rewritten)
+			require.True(
+				t,
+				querySelectorsCarryLeadingPipeline(rewritten, []*labels.Matcher{
+					requiredTenantMatcher(),
+					requiredOrganizationMatcher(),
+					requiredUserMatcher(),
+				}),
+				"query: %s",
+				rewritten,
+			)
 		})
 	}
 }
@@ -212,6 +224,40 @@ func TestEnforceQueryMatchersEscapesPipelineMatcherValues(t *testing.T) {
 	_, err := logqlv2.ParseExpr(query)
 	require.NoError(t, err, "query: %s", query)
 	require.Contains(t, query, `user_id = "user-\" or organization_id!=\"1234"`)
+}
+
+func TestEnforceQueryMatchersPreservesExistingPipelineFilterEscaping(t *testing.T) {
+	t.Parallel()
+
+	required := []*labels.Matcher{
+		requiredTenantMatcher(),
+		requiredOrganizationMatcher(),
+		requiredUserMatcher(),
+	}
+	tests := []struct {
+		name   string
+		filter string
+	}{
+		{
+			name:   "escaped backslash",
+			filter: `user_id=~"alice\\.example"`,
+		},
+		{
+			name:   "escaped quote",
+			filter: `user_id="alice\"example"`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			query := enforcedQuery(t, `{app="api"} | `+test.filter, required, true)
+			require.Contains(t, query, test.filter, "query: %s", query)
+			_, err := logqlv2.ParseExpr(query)
+			require.NoError(t, err, "query: %s", query)
+		})
+	}
 }
 
 func TestEnforceQueryMatchersQueryEndpointEmptyAndOversized(t *testing.T) {

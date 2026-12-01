@@ -10,6 +10,9 @@
 # The controller rewrites REPLACE_CONTROLLER_NAMESPACE to the runtime deployment
 # namespace. RHOAI renames the main dashboard pod to deployment=rhods-dashboard;
 # maas-ui performs /v1/tenants discovery (odh-dashboard manifests/modules/maas).
+# For /v1/logs, this label-based admission is the accepted origin boundary; it is
+# not cryptographic proof. Do not grant pod creation in this namespace to untrusted
+# principals because they could label a pod and send X-MaaS-Identity directly.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

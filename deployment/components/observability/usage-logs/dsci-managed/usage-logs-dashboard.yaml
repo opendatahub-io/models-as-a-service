@@ -43,7 +43,7 @@ spec:
             datasource:
               kind: LokiDatasource
               name: usage-logs-multi-tenancy
-            expr: 'count by (subscription) (count_over_time({service_name="models-as-a-service", subscription!="-"} [$__range]))'
+            expr: 'count by (subscription) (count_over_time({service_name="models-as-a-service"} | subscription!="-" | keep subscription [$__range]))'
             labelName: subscription
     - kind: ListVariable
       spec:
@@ -60,7 +60,7 @@ spec:
             datasource:
               kind: LokiDatasource
               name: usage-logs-multi-tenancy
-            expr: 'count by (model) (count_over_time({service_name="models-as-a-service", model!="-", response_type!="error"} [$__range]))'
+            expr: 'count by (model) (count_over_time({service_name="models-as-a-service"} | model!="-" | response_type!="error" | keep model [$__range]))'
             labelName: model
     - kind: ListVariable
       spec:

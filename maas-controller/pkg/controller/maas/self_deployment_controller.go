@@ -978,6 +978,10 @@ func legacyUsageLogsTenancyProxyResources(namespace string) []unstructured.Unstr
 		{"rbac.authorization.k8s.io/v1", "RoleBinding", "usage-tenancy-proxy-scc-nonroot-v2", namespace},
 		{"networking.k8s.io/v1", "NetworkPolicy", "usage-tenancy-proxy-allow-perses", namespace},
 		{"networking.k8s.io/v1", "NetworkPolicy", "usage-tenancy-proxy-egress-restrict", namespace},
+		{"perses.dev/v1alpha1", "PersesDashboard", "maas-portal-usage-logs", namespace},
+		{"perses.dev/v1alpha1", "PersesDashboard", "maas-portal-usage-logs-admin", namespace},
+		{"perses.dev/v1alpha1", "PersesDatasource", "maas-portal-usage-logs-multi-tenancy", namespace},
+		{"perses.dev/v1alpha1", "PersesDatasource", "maas-portal-usage-logs-all", namespace},
 	}
 
 	resources := make([]unstructured.Unstructured, 0, len(objects))

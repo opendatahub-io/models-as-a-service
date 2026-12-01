@@ -111,7 +111,9 @@ When tenant telemetry is enabled and `usageLogging` is `false` or omitted, `Maas
 - **Perses Dashboard** (`dashboard-4-maas-usage-logs-admin`) - usage dashboard for administrators (shows information on all users)
 - **Perses Dashboard** (`dashboard-5-maas-usage-logs`) - user-scoped usage dashboard
 
-To override the proxy's upstream, create a `usage-logs-loki` Secret in the maas-api namespace with `LOKI_READ_ENDPOINT`, and optionally `LOKI_READ_TOKEN` or `LOKI_READ_CA`. Use HTTPS in production. An HTTP endpoint is accepted only without a bearer token and is intended solely for trusted development or test networks.
+The shared usage-log dashboards and datasources target the unsuffixed maas-api Service, which serves the default AITenant (`models-as-a-service`). Usage records from additional AITenants require separately routed datasources; the shared dashboards do not discover them.
+
+To override the proxy's upstream, create a `usage-logs-loki` Secret in the maas-api namespace with `LOKI_READ_ENDPOINT`, and optionally `LOKI_READ_TOKEN` or `LOKI_READ_CA`. Use HTTPS in production. An HTTP endpoint is accepted only without a bearer token and is intended solely for trusted development or test networks. When maas-api egress is restricted, also allow the custom destination and port as described in [maas-api egress](../install/maas-setup.md#restricting-egress-recommended-for-production).
 
 !!! warning "Privacy"
     Structured access logs record request attributes.

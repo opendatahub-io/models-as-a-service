@@ -29,6 +29,12 @@ func FuzzEnforceQueryMatchers(f *testing.F) {
 		"user-abc",
 	)
 	f.Add(`{app="api"}`, `tenant-" or user_id!="user-abc`, `org-" or user_id!="user-abc`, `user-" or tenant_name!="tenant-a`)
+	f.Add(
+		`{app="api"} | tenant_name = "tenant-a" and organization_id = "1234" and user_id = "user-abc"`,
+		"tenant-a",
+		"1234",
+		"user-abc",
+	)
 
 	f.Fuzz(func(t *testing.T, query, tenant, organization, user string) {
 		required := []*labels.Matcher{
@@ -44,12 +50,12 @@ func FuzzEnforceQueryMatchers(f *testing.F) {
 		}
 
 		rewritten := values.Get(queryParam)
-		reparsed, parseErr := logqlv2.ParseExpr(rewritten)
+		reparsed, parseErr := logqlv2.ParseExpr(paddedLogQL(rewritten))
 		require.NoError(t, parseErr, "rewritten query: %s", rewritten)
 		require.Equal(
 			t,
 			len(logQueryStrings(reparsed)),
-			countInjectedPipelineMatchers(rewritten, required),
+			countLeadingInjectedPipelineMatchers(rewritten, required),
 			"rewritten query does not carry one authorization chain per log query: %s",
 			rewritten,
 		)
@@ -58,7 +64,7 @@ func FuzzEnforceQueryMatchers(f *testing.F) {
 		labelValues := url.Values{queryParam: []string{query}}
 		if enforceQueryMatchers(labelValues, labelRequired, false) == nil {
 			labelRewritten := labelValues.Get(queryParam)
-			labelReparsed, parseErr := logqlv2.ParseExpr(labelRewritten)
+			labelReparsed, parseErr := logqlv2.ParseExpr(paddedLogQL(labelRewritten))
 			require.NoError(t, parseErr, "rewritten label query: %s", labelRewritten)
 			require.True(
 				t,
@@ -70,106 +76,19 @@ func FuzzEnforceQueryMatchers(f *testing.F) {
 	})
 }
 
-type logQLToken struct {
-	text     string
-	isString bool
-}
+func countLeadingInjectedPipelineMatchers(query string, required []*labels.Matcher) int {
+	selectors, err := streamSelectors(query)
+	if err != nil {
+		return 0
+	}
 
-func countInjectedPipelineMatchers(query string, required []*labels.Matcher) int {
-	tokens := logQLTokens(query)
+	expectedPrefix := " | " + pipelineFilter(required)
 	count := 0
-	for index, token := range tokens {
-		if token.isString || token.text != "|" {
-			continue
-		}
-
-		position := index + 1
-		valid := true
-		for matcherIndex, matcher := range required {
-			if position+2 >= len(tokens) ||
-				tokens[position].isString || tokens[position].text != matcher.Name ||
-				tokens[position+1].isString || tokens[position+1].text != matcher.Type.String() ||
-				!tokens[position+2].isString || tokens[position+2].text != matcher.Value {
-				valid = false
-				break
-			}
-			position += 3
-			if matcherIndex+1 < len(required) {
-				if position >= len(tokens) || tokens[position].isString || tokens[position].text != "and" {
-					valid = false
-					break
-				}
-				position++
-			}
-		}
-		if valid {
+	for _, selector := range selectors {
+		insertionIndex := authorizationInsertionIndex(query, selector.end)
+		if strings.HasPrefix(query[insertionIndex:], expectedPrefix) {
 			count++
 		}
 	}
 	return count
-}
-
-func logQLTokens(query string) []logQLToken {
-	var tokens []logQLToken
-	var current strings.Builder
-
-	flush := func() {
-		if current.Len() > 0 {
-			tokens = append(tokens, logQLToken{text: current.String()})
-			current.Reset()
-		}
-	}
-
-	for index := 0; index < len(query); index++ {
-		if query[index] == ' ' || query[index] == '\t' || query[index] == '\n' || query[index] == '\r' {
-			flush()
-			continue
-		}
-		if query[index] != '"' && query[index] != '\'' && query[index] != '`' {
-			current.WriteByte(query[index])
-			continue
-		}
-
-		flush()
-		value, next, valid := decodeLogQLString(query, index)
-		if !valid {
-			return nil
-		}
-		tokens = append(tokens, logQLToken{text: value, isString: true})
-		index = next
-	}
-	flush()
-	return tokens
-}
-
-func decodeLogQLString(query string, start int) (string, int, bool) {
-	quote := query[start]
-	var value strings.Builder
-	for index := start + 1; index < len(query); index++ {
-		if quote != '`' && query[index] == '\\' {
-			if index+1 >= len(query) {
-				return "", 0, false
-			}
-			index++
-			switch query[index] {
-			case 'n':
-				value.WriteByte('\n')
-			case 'r':
-				value.WriteByte('\r')
-			case 't':
-				value.WriteByte('\t')
-			case '"', '\'', '\\':
-				value.WriteByte(query[index])
-			default:
-				value.WriteByte('\\')
-				value.WriteByte(query[index])
-			}
-			continue
-		}
-		if query[index] == quote {
-			return value.String(), index, true
-		}
-		value.WriteByte(query[index])
-	}
-	return "", 0, false
 }

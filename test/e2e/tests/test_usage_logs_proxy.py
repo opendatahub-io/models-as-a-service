@@ -51,6 +51,10 @@ LEGACY_PROXY_RESOURCES = (
     ("networkpolicy", "usage-tenancy-proxy-allow-perses"),
     ("networkpolicy", "usage-tenancy-proxy-egress-restrict"),
     ("rolebinding", "usage-tenancy-proxy-scc-nonroot-v2"),
+    ("persesdashboard", "maas-portal-usage-logs"),
+    ("persesdashboard", "maas-portal-usage-logs-admin"),
+    ("persesdatasource", "maas-portal-usage-logs-multi-tenancy"),
+    ("persesdatasource", "maas-portal-usage-logs-all"),
 )
 
 LEGACY_PROXY_CLUSTER_RESOURCES = (
@@ -364,7 +368,7 @@ def test_monitoring_ingress_is_restricted_to_perses_operator():
             assert pod_labels.get("app.kubernetes.io/managed-by") == "perses-operator"
 
 
-def test_lokistack_ingress_allows_only_maas_api():
+def test_lokistack_ingress_allows_maas_api_and_collector():
     endpoint = _container_env(_maas_api_container(), "LOKI_READ_ENDPOINT")
     if endpoint != _expected_loki_endpoint():
         pytest.skip(
@@ -403,7 +407,7 @@ def test_lokistack_ingress_allows_only_maas_api():
     }
 
     ingress_rules = spec.get("ingress", [])
-    assert len(ingress_rules) == 1, "Expected exactly one LokiStack ingress rule"
+    assert len(ingress_rules) == 2, "Expected maas-api and collector ingress rules"
     rule = ingress_rules[0]
     assert rule.get("ports") == [{"protocol": "TCP", "port": 8080}]
     peers = rule.get("from", [])
@@ -424,10 +428,31 @@ def test_lokistack_ingress_allows_only_maas_api():
         }
     ]
 
+    assert ingress_rules[1] == {
+        "from": [
+            {
+                "podSelector": {
+                    "matchLabels": {
+                        "app.kubernetes.io/name": "usage-logs-collector",
+                    }
+                }
+            }
+        ],
+        "ports": [{"protocol": "TCP", "port": 8080}],
+    }
+
 
 def test_retired_python_usage_proxy_is_removed():
     namespace = _monitoring_namespace()
     for kind, name in LEGACY_PROXY_RESOURCES:
+        if kind == "persesdashboard" and get_json_or_none(
+            "customresourcedefinition", "persesdashboards.perses.dev"
+        ) is None:
+            continue
+        if kind == "persesdatasource" and get_json_or_none(
+            "customresourcedefinition", "persesdatasources.perses.dev"
+        ) is None:
+            continue
         resource = get_json_or_none(kind, name, namespace)
         assert resource is None, (
             f"Retired Python proxy resource {kind}/{name} still exists"
@@ -625,6 +650,10 @@ def test_internal_loki_proxy_queries_when_lokistack_exists(
             r'{app="api"} | line_format `{{ if eq .level "info" }}{{ .message }}{{ end }}`',
             ("query_range",),
         ),
+        "escaped client label filters": (
+            r'{app="api"} | user_id=~"alice\\.example" | user_id="alice\"example"',
+            ("query_range",),
+        ),
     }
     for query_name, (query, endpoints) in queries.items():
         encoded_query = urlencode({"only_user": "true", "query": query})
@@ -713,3 +742,49 @@ def test_perses_datasources_use_maas_api_when_installed():
         assert {"x-maas-username", "x-maas-group", "x-maas-organization-id"} <= (
             normalized_headers
         ), f"Perses datasource {name} must drop spoofable legacy identity headers"
+
+
+def test_admin_dashboard_variables_use_logql_when_installed():
+    namespace = _monitoring_namespace()
+    crd = get_json_or_none("customresourcedefinition", "persesdashboards.perses.dev")
+    if crd is None:
+        pytest.skip("PersesDashboard CRD is not installed")
+
+    dashboard = get_json_or_none(
+        "persesdashboard", "dashboard-4-maas-usage-logs-admin", namespace
+    )
+    assert dashboard is not None, (
+        "Admin usage dashboard must exist in the monitoring namespace"
+    )
+
+    variables = dashboard.get("spec", {}).get("variables", [])
+    expected = {
+        "subscription": (
+            "count by (subscription) (count_over_time("
+            '{service_name="models-as-a-service"} | subscription!="-" | '
+            "keep subscription [$__range]))"
+        ),
+        "model": (
+            "count by (model) (count_over_time("
+            '{service_name="models-as-a-service"} | model!="-" | '
+            'response_type!="error" | keep model [$__range]))'
+        ),
+    }
+    for variable_name, expected_expr in expected.items():
+        variable = next(
+            (
+                item
+                for item in variables
+                if item.get("spec", {}).get("name") == variable_name
+            ),
+            None,
+        )
+        assert variable is not None, f"Admin dashboard must define {variable_name}"
+        plugin = variable.get("spec", {}).get("plugin", {})
+        assert plugin.get("kind") == "LokiLogQLVariable", (
+            f"Admin dashboard variable {variable_name} must use LogQL so maas-api "
+            "can enforce post-parse authorization filters"
+        )
+        assert plugin.get("spec", {}).get("expr") == expected_expr, (
+            f"Admin dashboard variable {variable_name} has an unexpected LogQL query"
+        )
