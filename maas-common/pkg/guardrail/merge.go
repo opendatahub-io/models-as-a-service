@@ -22,8 +22,8 @@ import (
 	"slices"
 	"sort"
 
-	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/aigateway/v1alpha1"
-	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/pkg/guardrail"
+	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller/api/aigateway/v1alpha1"
+	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller/pkg/guardrail"
 	"k8s.io/apimachinery/pkg/types"
 )
 

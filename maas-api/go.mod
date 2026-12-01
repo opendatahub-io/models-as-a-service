@@ -14,7 +14,7 @@ require (
 	github.com/lib/pq v1.12.3
 	github.com/observatorium/api v0.1.3-0.20261022131938-9eb32eb1cbdf
 	github.com/openai/openai-go/v2 v2.7.1
-	github.com/opendatahub-io/ai-gateway-controller v0.0.0-20261016202447-4304b6313c92
+	github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller v0.0.0-20261016202447-4304b6313c92
 	github.com/opendatahub-io/models-as-a-service/maas-common v0.0.0-20261016154312-7292a1ccfe02
 	github.com/openshift/api v0.0.0-20260603130340-1ad2ac3eb53d
 	github.com/openshift/client-go v0.0.0-20260603140539-6892dc3e1ffc
