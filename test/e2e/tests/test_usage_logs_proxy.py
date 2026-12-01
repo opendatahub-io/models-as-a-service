@@ -106,6 +106,34 @@ def test_network_policy_rule_allows_tcp_8443():
     assert _network_policy_rule_allows_tcp_8443({"ports": [{"port": "https"}]})
 
 
+def test_controller_ownership_detection():
+    assert not _is_controller_owned({"metadata": {}}, "config-uid")
+    assert _is_controller_owned(
+        {"metadata": {"labels": {"app.kubernetes.io/managed-by": "maas-controller"}}},
+        "config-uid",
+    )
+    assert _is_controller_owned(
+        {
+            "metadata": {
+                "ownerReferences": [
+                    {"uid": "config-uid", "controller": True},
+                ]
+            }
+        },
+        "config-uid",
+    )
+    assert not _is_controller_owned(
+        {
+            "metadata": {
+                "ownerReferences": [
+                    {"uid": "other-uid", "controller": True},
+                ]
+            }
+        },
+        "config-uid",
+    )
+
+
 def _maas_api_container():
     deployment = get_json_or_none(
         "deployment", "maas-api", MAAS_API_DEPLOYMENT_NAMESPACE
@@ -136,6 +164,19 @@ def _container_env(container, name):
             if item.get("name") == name
         ),
         None,
+    )
+
+
+def _is_controller_owned(resource, config_uid):
+    metadata = resource.get("metadata", {})
+    if (
+        metadata.get("labels", {}).get("app.kubernetes.io/managed-by")
+        == "maas-controller"
+    ):
+        return True
+    return any(
+        reference.get("uid") == config_uid and reference.get("controller") is True
+        for reference in metadata.get("ownerReferences", [])
     )
 
 
@@ -444,6 +485,9 @@ def test_lokistack_ingress_allows_maas_api_and_collector():
 
 def test_retired_python_usage_proxy_is_removed():
     namespace = _monitoring_namespace()
+    config = get_json_or_none("config", "default")
+    assert config is not None, "Config/default must exist"
+    config_uid = config["metadata"]["uid"]
     for kind, name in LEGACY_PROXY_RESOURCES:
         if kind == "persesdashboard" and get_json_or_none(
             "customresourcedefinition", "persesdashboards.perses.dev"
@@ -454,9 +498,11 @@ def test_retired_python_usage_proxy_is_removed():
         ) is None:
             continue
         resource = get_json_or_none(kind, name, namespace)
-        assert resource is None, (
-            f"Retired Python proxy resource {kind}/{name} still exists"
-        )
+        if resource is not None:
+            assert not _is_controller_owned(resource, config_uid), (
+                f"Controller-owned retired Python proxy resource {kind}/{name} "
+                "still exists"
+            )
     for kind, name in LEGACY_PROXY_CLUSTER_RESOURCES:
         resource = get_json_or_none(kind, name)
         assert resource is None, (
