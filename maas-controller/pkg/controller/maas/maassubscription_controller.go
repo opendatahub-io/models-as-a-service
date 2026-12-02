@@ -234,7 +234,7 @@ func unlimitedTokenLimit(members []subInfo) map[string]any {
 	return map[string]any{
 		"when": []any{
 			map[string]any{
-				"predicate": fmt.Sprintf(`(%s) && !request.path.endsWith("/v1/models")`, strings.Join(matches, " || ")),
+				"predicate": "(" + strings.Join(matches, " || ") + ") && " + modelDiscoveryExemption,
 			},
 		},
 	}
