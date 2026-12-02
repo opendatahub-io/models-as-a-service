@@ -615,7 +615,40 @@ def _usage_provider(
                 "selector": {"matchLabels": {"app": sim}},
                 "template": {
                     "metadata": {"labels": {"app": sim}},
-                    "spec": {"containers": [container], "volumes": volumes},
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "sim",
+                                "image": LLM_D_INFERENCE_SIM_IMAGE,
+                                "command": ["/app/llm-d-inference-sim"],
+                                "args": [
+                                    "--port", "8000",
+                                    "--model", client_model_name,
+                                    "--mode", "random",
+                                    "--no-mm-encoder-only",
+                                    "--ssl-certfile", "/etc/sim/tls/tls.crt",
+                                    "--ssl-keyfile", "/etc/sim/tls/tls.key",
+                                ],
+                                "ports": [
+                                    {"containerPort": 8000, "name": "https", "protocol": "TCP"}
+                                ],
+                                "readinessProbe": {
+                                    "httpGet": {
+                                        # LLM_D_INFERENCE_SIM_IMAGE serves /health/ready.
+                                        # /ready is 404 on that image, so availableReplicas
+                                        # stays 0 and the quota fixture never becomes ready.
+                                        "path": "/health/ready",
+                                        "port": "https",
+                                        "scheme": "HTTPS",
+                                    }
+                                },
+                                "volumeMounts": [
+                                    {"name": "tls", "mountPath": "/etc/sim/tls", "readOnly": True}
+                                ],
+                            }
+                        ],
+                        "volumes": [{"name": "tls", "secret": {"secretName": cert_secret}}],
+                    },
                 },
             },
         }

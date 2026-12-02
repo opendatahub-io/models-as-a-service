@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	netwv1 "k8s.io/api/networking/v1"
@@ -30,9 +31,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -89,6 +92,8 @@ type TenantReconciler struct {
 	// UsageLogsManifestPath is the directory containing usage-logs kustomize manifests
 	// (--usage-logs-manifest-path). The EnvoyFilter YAML is resolved from this path at reconcile time.
 	UsageLogsManifestPath string
+	// Recorder emits events on the MaasTenantConfig about its payload-processing EnvoyFilter.
+	Recorder events.EventRecorder
 }
 
 // Tenant platform pipeline — resources the TenantReconciler creates and manages on behalf of maas-api.
@@ -156,11 +161,12 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if apierrors.IsConflict(err) && isMaasTenantConfigConflict(err, req) {
 		// Stale-cache conflict on the MaasTenantConfig itself: the in-memory object's
 		// UID/ResourceVersion diverged from etcd (e.g. deleted and recreated between
-		// Get and Status.Update). Requeue without surfacing an error so controller-runtime
-		// doesn't log "Reconciler error" or apply exponential back-off; the next reconcile
-		// will re-read a fresh copy. Conflicts on child resources are propagated unchanged.
+		// Get and Status.Update). Retry after a short fixed delay without surfacing an
+		// error, so controller-runtime doesn't log "Reconciler error" or apply its
+		// exponential back-off; by then the informer has caught up and the next
+		// reconcile reads a fresh copy. Conflicts on child resources are propagated unchanged.
 		oteljson.FromContext(ctx).V(1).Info("requeuing after stale-cache conflict on MaasTenantConfig", "error", err)
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	return result, err
 }
@@ -291,8 +297,25 @@ func (r *TenantReconciler) mapNetworkPolicyToMaasTenantConfigs(ctx context.Conte
 	if !r.isTenantPlatformNamespace(np.GetNamespace()) || !isManagedTenantNetworkPolicyLabels(np.GetLabels()) {
 		return nil
 	}
+	return r.enqueueLabeledTenant(ctx, obj)
+}
+
+// mapPluginsConfigMapToMaasTenantConfigs enqueues the tenant whose ipp response modes the
+// plugins ConfigMap decides, so adding or removing a response plugin re-renders the
+// payload-processing EnvoyFilter.
+func (r *TenantReconciler) mapPluginsConfigMapToMaasTenantConfigs(ctx context.Context, obj client.Object) []reconcile.Request {
+	cm, ok := obj.(*corev1.ConfigMap)
+	if !ok || !r.isTenantPlatformNamespace(cm.GetNamespace()) || !isIPPPluginsConfigMap(cm) {
+		return nil
+	}
+	return r.enqueueLabeledTenant(ctx, obj)
+}
+
+// enqueueLabeledTenant enqueues the tenant named by obj's tenant-namespace tracking label
+// when namespace discovery is on, and the default tenant otherwise.
+func (r *TenantReconciler) enqueueLabeledTenant(ctx context.Context, obj client.Object) []reconcile.Request {
 	if r.TenantNamespaceDiscoveryEnabled {
-		tenantNs := np.GetLabels()[tenantreconcile.LabelTenantNamespace]
+		tenantNs := obj.GetLabels()[tenantreconcile.LabelTenantNamespace]
 		if tenantNs != "" {
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{
 				Name:      maasv1alpha1.MaasTenantConfigInstanceName,
@@ -301,6 +324,28 @@ func (r *TenantReconciler) mapNetworkPolicyToMaasTenantConfigs(ctx context.Conte
 		}
 	}
 	return r.enqueueDefaultTenant(ctx, obj)
+}
+
+// isIPPPluginsConfigMap matches a tenant's IPP plugins ConfigMap by name and by the IPP
+// config key; ai-gateway-controller writes praxis ConfigMaps under the same names.
+func isIPPPluginsConfigMap(obj client.Object) bool {
+	cm, ok := obj.(*corev1.ConfigMap)
+	return ok && tenantreconcile.IsPayloadProcessingPluginsConfigMapName(cm.GetName()) &&
+		tenantreconcile.HasIPPProcessingConfig(cm)
+}
+
+// ippPluginsConfigMapChanged passes events for IPP plugins ConfigMaps. An update passes when
+// either side is one, so removing the IPP config also re-renders. ConfigMap edits do not
+// bump metadata.generation, so no generation predicate applies.
+func ippPluginsConfigMapChanged() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool { return isIPPPluginsConfigMap(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return isIPPPluginsConfigMap(e.ObjectOld) || isIPPPluginsConfigMap(e.ObjectNew)
+		},
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isIPPPluginsConfigMap(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return isIPPPluginsConfigMap(e.Object) },
+	}
 }
 
 func authenticationClusterSingleton() predicate.Predicate {
@@ -320,6 +365,9 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctx := context.Background()
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
+	}
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorder("maas-tenant-controller")
 	}
 
 	b := ctrl.NewControllerManagedBy(mgr).
@@ -362,6 +410,13 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&netwv1.NetworkPolicy{},
 			handler.EnqueueRequestsFromMapFunc(r.mapNetworkPolicyToMaasTenantConfigs),
 			builder.WithPredicates(r.inTenantPlatformNamespaces(), managedTenantNetworkPolicy()),
+		).
+		// The plugins ConfigMap decides the ipp response modes in the payload-processing
+		// EnvoyFilter. The IPP itself still loads it only on restart.
+		Watches(
+			&corev1.ConfigMap{},
+			handler.EnqueueRequestsFromMapFunc(r.mapPluginsConfigMapToMaasTenantConfigs),
+			builder.WithPredicates(r.inTenantPlatformNamespaces(), ippPluginsConfigMapChanged()),
 		)
 
 	const authCRD = "authentications.config.openshift.io"
