@@ -170,10 +170,10 @@ func TestClassifiedRateLimitIdentity(t *testing.T) {
 
 func trlpRateLimitPredicate(subNS, subName, modelNS, modelName string) string {
 	id := SubscriptionRateLimitID(ModelScopedSubscriptionKey(subNS, subName, modelNS, modelName))
-	return `auth.identity.selected_subscription_id == "` + id + `" && !request.path.endsWith("/v1/models")`
+	return `auth.identity.selected_subscription_id == "` + id + `" && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 }
 
 func trlpRateLimitKeyPredicate(subNS, subName, modelNS, modelName string) string {
 	key := ModelScopedSubscriptionKey(subNS, subName, modelNS, modelName)
-	return `auth.identity.selected_subscription_key == "` + key + `" && !request.path.endsWith("/v1/models")`
+	return `auth.identity.selected_subscription_key == "` + key + `" && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 }
