@@ -4254,28 +4254,41 @@
 <a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a><span class="c1"># 2. Reload IPP</span>
 <a id="__codelineno-14-8" name="__codelineno-14-8" href="#__codelineno-14-8"></a>kubectl<span class="w"> </span>rollout<span class="w"> </span>restart<span class="w"> </span>deployment/payload-processing<span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">GATEWAY_NAMESPACE</span><span class="si">}</span><span class="s2">&quot;</span>
 </code></pre></div>
+<p>maas-controller also sets the <code>ext_proc.ipp</code> response modes in the tenant's <code>payload-processing</code> EnvoyFilter from this ConfigMap, and updates them when the ConfigMap changes:</p>
+<ul>
+<li>With no response plugin in any profile, the product default, the IPP is off the response path (<code>SKIP</code>/<code>NONE</code>/<code>SKIP</code>). The IPP then records no time-to-first-token metric and emits no response event to its data layer.</li>
+<li>With a response plugin in any profile, or with fields the controller doesn't check such as <code>postProcessing</code> or <code>profilePicker</code>, the IPP gets response headers, bodies and trailers (<code>SEND</code>/<code>FULL_DUPLEX_STREAMED</code>/<code>SEND</code>). On Envoy 1.36 (OpenShift 4.22), a profile with a streaming response plugin such as <code>external-metering-streaming</code> can still get empty or stalled responses from models served through an InferencePool.</li>
+<li>Changing the modes rebuilds the gateway listeners, which cuts requests still open after the listener drain (about 45 s). Edit the ConfigMap when traffic is quiet. The IPP still needs the restart above to load the new profile.</li>
+<li>If you worked around empty responses on 3.5, with <code>opendatahub.io/managed=false</code> on this EnvoyFilter or a route-level <code>ipp-response-off</code> EnvoyFilter, remove the workaround as described in <a href="../../migration/upgrade-to-3.6/#ipp-response-modes">Upgrade to 3.6</a>.</li>
+<li>
+<p>maas-controller reports the response modes in the <a href="../../reference/crds/tenant/#ippresponsemodesapplied"><code>IPPResponseModesApplied</code></a> condition on the <code>MaasTenantConfig</code>. It is <code>False</code> with reason <code>EnvoyFilterUnmanaged</code> while the EnvoyFilter has <code>opendatahub.io/managed=false</code>. After you remove the annotation, the next reconcile, within 5 minutes, sets the modes and the condition turns <code>True</code>. For the default tenant:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>kubectl<span class="w"> </span>get<span class="w"> </span>maastenantconfig<span class="w"> </span>default-tenant<span class="w"> </span>-n<span class="w"> </span>models-as-a-service<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a><span class="w">  </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.conditions[?(@.type==&quot;IPPResponseModesApplied&quot;)]}&#39;</span>
+</code></pre></div>
+</li>
+</ul>
 <p>maas-controller stamps the ConfigMap with <code>opendatahub.io/managed=false</code> so it keeps your edits. To reset it to product defaults once, or to have the controller own it continuously:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="c1"># One-shot reset to defaults (controller re-applies, then stamps managed=false again)</span>
-<a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a>kubectl<span class="w"> </span>annotate<span class="w"> </span>configmap<span class="w"> </span>payload-processing-plugins<span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">GATEWAY_NAMESPACE</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>opendatahub.io/managed-
-<a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a>
-<a id="__codelineno-15-4" name="__codelineno-15-4" href="#__codelineno-15-4"></a><span class="c1"># Or keep the reconciler owning the ConfigMap continuously:</span>
-<a id="__codelineno-15-5" name="__codelineno-15-5" href="#__codelineno-15-5"></a>kubectl<span class="w"> </span>annotate<span class="w"> </span>configmap<span class="w"> </span>payload-processing-plugins<span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">GATEWAY_NAMESPACE</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>opendatahub.io/managed<span class="o">=</span><span class="nb">true</span><span class="w"> </span>--overwrite
+<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="c1"># One-shot reset to defaults (controller re-applies, then stamps managed=false again)</span>
+<a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a>kubectl<span class="w"> </span>annotate<span class="w"> </span>configmap<span class="w"> </span>payload-processing-plugins<span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">GATEWAY_NAMESPACE</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>opendatahub.io/managed-
+<a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a>
+<a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a><span class="c1"># Or keep the reconciler owning the ConfigMap continuously:</span>
+<a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a>kubectl<span class="w"> </span>annotate<span class="w"> </span>configmap<span class="w"> </span>payload-processing-plugins<span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">GATEWAY_NAMESPACE</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>opendatahub.io/managed<span class="o">=</span><span class="nb">true</span><span class="w"> </span>--overwrite
 </code></pre></div>
 <h2 id="cleanup">Cleanup</h2>
 <p>To remove an external model and all its managed resources:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="c1"># Delete the MaaSModelRef</span>
-<a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>maasmodelref<span class="w"> </span>gpt-4o<span class="w"> </span>-n<span class="w"> </span>llm
-<a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a>
-<a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a><span class="c1"># Delete the ExternalModel; ai-gateway-controller removes its route and Praxis configuration</span>
-<a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>externalmodels.inference.opendatahub.io<span class="w"> </span>gpt-4o<span class="w"> </span>-n<span class="w"> </span>llm
-<a id="__codelineno-16-6" name="__codelineno-16-6" href="#__codelineno-16-6"></a>
-<a id="__codelineno-16-7" name="__codelineno-16-7" href="#__codelineno-16-7"></a><span class="c1"># Delete auth and subscription</span>
-<a id="__codelineno-16-8" name="__codelineno-16-8" href="#__codelineno-16-8"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>maasauthpolicy<span class="w"> </span>gpt-4o-access<span class="w"> </span>-n<span class="w"> </span>models-as-a-service
-<a id="__codelineno-16-9" name="__codelineno-16-9" href="#__codelineno-16-9"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>maassubscription<span class="w"> </span>gpt-4o-subscription<span class="w"> </span>-n<span class="w"> </span>models-as-a-service
+<div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="c1"># Delete the MaaSModelRef</span>
+<a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>maasmodelref<span class="w"> </span>gpt-4o<span class="w"> </span>-n<span class="w"> </span>llm
+<a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a>
+<a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a><span class="c1"># Delete the ExternalModel; ai-gateway-controller removes its route and Praxis configuration</span>
+<a id="__codelineno-17-5" name="__codelineno-17-5" href="#__codelineno-17-5"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>externalmodels.inference.opendatahub.io<span class="w"> </span>gpt-4o<span class="w"> </span>-n<span class="w"> </span>llm
+<a id="__codelineno-17-6" name="__codelineno-17-6" href="#__codelineno-17-6"></a>
+<a id="__codelineno-17-7" name="__codelineno-17-7" href="#__codelineno-17-7"></a><span class="c1"># Delete auth and subscription</span>
+<a id="__codelineno-17-8" name="__codelineno-17-8" href="#__codelineno-17-8"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>maasauthpolicy<span class="w"> </span>gpt-4o-access<span class="w"> </span>-n<span class="w"> </span>models-as-a-service
+<a id="__codelineno-17-9" name="__codelineno-17-9" href="#__codelineno-17-9"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>maassubscription<span class="w"> </span>gpt-4o-subscription<span class="w"> </span>-n<span class="w"> </span>models-as-a-service
 </code></pre></div>
 <p>Delete the provider and its Secret only when no other ExternalModel, in this or another namespace, references them, and no other provider uses the Secret:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>externalproviders.inference.opendatahub.io<span class="w"> </span>openai<span class="w"> </span>-n<span class="w"> </span>llm
-<a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>secret<span class="w"> </span>openai-api-key<span class="w"> </span>-n<span class="w"> </span>llm
+<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>externalproviders.inference.opendatahub.io<span class="w"> </span>openai<span class="w"> </span>-n<span class="w"> </span>llm
+<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a>kubectl<span class="w"> </span>delete<span class="w"> </span>secret<span class="w"> </span>openai-api-key<span class="w"> </span>-n<span class="w"> </span>llm
 </code></pre></div>
 <h2 id="related">Related</h2>
 <ul>
@@ -4307,7 +4320,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="November 25, 2026 02:17:26 UTC">November 25, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 2, 2026 15:27:32 UTC">December 2, 2026</span>
   </span>
 
     

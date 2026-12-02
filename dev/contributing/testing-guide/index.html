@@ -4061,8 +4061,8 @@
 </tr>
 <tr>
 <td><code>inference_priority</code></td>
-<td><code>test_inference_priority.py</code>, <code>test_pool_payload_fidelity.py</code></td>
-<td>Pool-backed models on the default gateway: subscription <code>inferencePriority</code> / InferenceObjective, payload fidelity through the EPP (<code>serial</code>)</td>
+<td><code>test_inference_priority.py</code>, <code>test_pool_payload_fidelity.py</code>, <code>test_tenant_ipp_payload_fidelity.py</code></td>
+<td>Pool-backed models: subscription <code>inferencePriority</code> / InferenceObjective and payload fidelity through the EPP on the default gateway, and payload fidelity on a tenant gateway served by the IPP (<code>serial</code>; the tenant module also <code>legacy_ipp_pass2b</code>)</td>
 </tr>
 <tr>
 <td><code>echo_io</code></td>
@@ -4254,7 +4254,7 @@ does not identify the model route. SSE parsing is centralized in
 <ol>
 <li><strong>Pass 1</strong>: <code>-m "not serial and not serial_exclusive and not legacy_ipp and not legacy_ipp_pass2b"</code></li>
 <li><strong>Pass 2a (<code>serial_exclusive</code>)</strong>: <code>-m "serial_exclusive and not legacy_ipp"</code></li>
-<li><strong>Pass 2b (serial)</strong>: <code>-m "((serial and not legacy_ipp) or legacy_ipp_pass2b) and not serial_exclusive"</code> — includes <code>test_per_tenant_ipp_isolation</code> after parallel work. Full legacy IPP catalog (<code>test_external_models</code>, <code>test_gateway_filter_chain</code>) stays <strong><code>legacy_ipp</code> opt-in</strong> only.</li>
+<li><strong>Pass 2b (serial)</strong>: <code>-m "((serial and not legacy_ipp) or legacy_ipp_pass2b) and not serial_exclusive"</code> — includes <code>test_per_tenant_ipp_isolation</code> and <code>test_tenant_ipp_payload_fidelity</code> after parallel work. Full legacy IPP catalog (<code>test_external_models</code>, <code>test_gateway_filter_chain</code>) stays <strong><code>legacy_ipp</code> opt-in</strong> only.</li>
 </ol>
 <p>Set <code>E2E_PARALLEL_WORKERS=1</code> to disable xdist on pass 1 while keeping the serial/non-serial split (useful for debugging on shared clusters). Pass <code>./run_e2e_tests.sh --serial-only</code> only when intentionally limiting the run to serial mutators.</p>
 <h4 id="xdist-groups">xdist Groups</h4>
@@ -4277,7 +4277,7 @@ does not identify the model route. SSE parsing is centralized in
 <p><strong>Read-only tests go in <code>readonly</code></strong>: Tests that only read cluster state (no creates, no deletes, no patches) belong in the <code>readonly</code> group. This group finishes fast and never conflicts with other groups.</p>
 </li>
 <li>
-<p><strong>Self-managing tenant tests</strong> use <code>mt_lc_*</code>, <code>tenant_iso_*</code>, <code>tenant_inference</code>, or <code>tenant_ipp_ext_*</code> groups. Legacy per-tenant IPP isolation (<code>test_per_tenant_ipp_isolation.py</code>) uses <code>legacy_ipp_pass2b</code> and runs in serial pass 2b, not pass 1.</p>
+<p><strong>Self-managing tenant tests</strong> use <code>mt_lc_*</code>, <code>tenant_iso_*</code>, <code>tenant_inference</code>, or <code>tenant_ipp_ext_*</code> groups. Legacy per-tenant IPP modules (<code>test_per_tenant_ipp_isolation.py</code>, <code>test_tenant_ipp_payload_fidelity.py</code>) use <code>legacy_ipp_pass2b</code> and run in serial pass 2b, not pass 1.</p>
 </li>
 <li>
 <p><strong>Externally-gated tests go in <code>external</code></strong>: Tests that require external infrastructure (Keycloak OIDC, external endpoints) and use <code>pytest.mark.skipif</code> to self-gate belong in the <code>external</code> group.</p>
@@ -4556,7 +4556,7 @@ does not identify the model route. SSE parsing is centralized in
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="November 27, 2026 18:42:37 UTC">November 27, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 2, 2026 15:27:32 UTC">December 2, 2026</span>
   </span>
 
     
