@@ -177,7 +177,7 @@ func TestReviewCache_KeyStability(t *testing.T) {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/v1/tenants", nil)
 		req.Header.Set("Authorization", "Bearer token-a")
-		req.Header.Set("X-Request-Id", "different-every-time")
+		req.Header.Set("X-Request-ID", "different-every-time")
 		r.ServeHTTP(w, req)
 		require.Equal(t, http.StatusOK, w.Code)
 	}
