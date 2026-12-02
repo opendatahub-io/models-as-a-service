@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,8 +22,9 @@ const ssaFieldOwner = "maas-controller"
 // ApplyRendered server-side-applies rendered objects with Config as controller owner.
 //
 // The cluster-scoped Config is a valid owner for namespaced resources in any namespace
-// and for cluster-scoped operands. Tenant tracking labels are always applied so the
-// reconciler can correlate resources with the namespace-local config object for status and debugging.
+// and for cluster-scoped operands. Tenant tracking labels are applied so the reconciler
+// can correlate resources with the namespace-local config object for status and debugging,
+// except on tenant-neutral operands (see isTenantNeutralOperand).
 //
 // Objects matched by skipConfigControllerOwnerRef (see configOwnerRefSkips) do not receive a
 // Config controller ownerReference; they still receive tenant tracking labels. Add predicates
@@ -57,9 +59,7 @@ func ApplyRendered(ctx context.Context, c client.Client, scheme *runtime.Scheme,
 			continue
 		}
 
-		if skipConfigControllerOwnerRef(u, appNs) {
-			setTenantTrackingLabels(u, tenant)
-		} else {
+		if !skipConfigControllerOwnerRef(u, appNs) {
 			if err := controllerutil.SetControllerReference(mcfg, u, scheme); err != nil {
 				var already *controllerutil.AlreadyOwnedError
 				if errors.As(err, &already) {
@@ -70,6 +70,10 @@ func ApplyRendered(ctx context.Context, c client.Client, scheme *runtime.Scheme,
 					return fmt.Errorf("set controller reference (Config) on %s %s/%s: %w", u.GetKind(), u.GetNamespace(), u.GetName(), err)
 				}
 			}
+		}
+		// Leaving the labels out also removes them from objects an earlier release
+		// labeled: maas-controller owns them, so the next apply drops them.
+		if !isTenantNeutralOperand(u) {
 			setTenantTrackingLabels(u, tenant)
 		}
 		preparePayloadProcessingPluginsConfigMapApply(ctx, c, u)
@@ -120,8 +124,12 @@ func isLiveResourceUnmanaged(ctx context.Context, c client.Client, rendered *uns
 	if err := c.Get(ctx, key, live); err != nil {
 		return false
 	}
-	ann := live.GetAnnotations()
-	return ann != nil && ann[AnnotationManaged] == "false"
+	return isUnmanaged(live)
+}
+
+// isUnmanaged reports whether obj opted out of reconciliation with opendatahub.io/managed=false.
+func isUnmanaged(obj metav1.Object) bool {
+	return obj.GetAnnotations()[AnnotationManaged] == "false"
 }
 
 // isPayloadProcessingPluginsConfigMap reports whether u is the IPP plugins ConfigMap
@@ -130,11 +138,14 @@ func isPayloadProcessingPluginsConfigMap(u *unstructured.Unstructured) bool {
 	if u == nil || u.GetKind() != "ConfigMap" {
 		return false
 	}
-	name := u.GetName()
-	if name == PayloadProcessingPluginsConfigMapName {
-		return true
-	}
-	return strings.HasPrefix(name, PayloadProcessingPluginsConfigMapName+"-")
+	return IsPayloadProcessingPluginsConfigMapName(u.GetName())
+}
+
+// IsPayloadProcessingPluginsConfigMapName reports whether name is an IPP plugins ConfigMap
+// name: the default one or a per-tenant suffix.
+func IsPayloadProcessingPluginsConfigMapName(name string) bool {
+	return name == PayloadProcessingPluginsConfigMapName ||
+		strings.HasPrefix(name, PayloadProcessingPluginsConfigMapName+"-")
 }
 
 // preparePayloadProcessingPluginsConfigMapApply stamps opendatahub.io/managed on the
@@ -186,12 +197,27 @@ func isOwnedByExternalController(ctx context.Context, c client.Client, rendered 
 	if err := c.Get(ctx, key, live); err != nil {
 		return false
 	}
-	for _, ref := range live.GetOwnerReferences() {
+	return isControlledByOther(live, configUID)
+}
+
+// isControlledByOther reports whether obj has a controller owner other than the Config.
+func isControlledByOther(obj metav1.Object, configUID types.UID) bool {
+	for _, ref := range obj.GetOwnerReferences() {
 		if ref.Controller != nil && *ref.Controller && ref.UID != configUID {
 			return true
 		}
 	}
 	return false
+}
+
+// isTenantNeutralOperand reports whether every tenant renders u identically under one
+// name. It then carries no tenant tracking labels: each tenant's apply would relabel it,
+// and istiod pushes to every gateway whenever a Service changes. Tenant deletion
+// (cleanupTenantResources) and watches do not rely on these labels; Config garbage
+// collection removes it.
+func isTenantNeutralOperand(u *unstructured.Unstructured) bool {
+	gvk := u.GroupVersionKind()
+	return (gvk == GVKService || gvk == GVKServiceMonitor) && u.GetName() == maasAPIMetricsServiceMonitorName
 }
 
 func setTenantTrackingLabels(obj *unstructured.Unstructured, tenant client.Object) {

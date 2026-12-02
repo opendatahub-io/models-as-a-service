@@ -564,7 +564,10 @@ def _usage_provider(
                                 ],
                                 "readinessProbe": {
                                     "httpGet": {
-                                        "path": "/ready",
+                                        # LLM_D_INFERENCE_SIM_IMAGE serves /health/ready.
+                                        # /ready is 404 on that image, so availableReplicas
+                                        # stays 0 and the quota fixture never becomes ready.
+                                        "path": "/health/ready",
                                         "port": "https",
                                         "scheme": "HTTPS",
                                     }
