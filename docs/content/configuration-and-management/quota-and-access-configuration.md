@@ -306,6 +306,8 @@ When a user belongs to multiple groups that each have a subscription, the access
 
 **Fix:** Wait for the rate limit window to reset, or upgrade to a subscription with higher limits.
 
+A `429` on `POST /v1/batches` or `POST /v1/files` comes from the per-user limit on batch job and file creation, not from a token limit. See [TenantBatchConfig](../reference/crds/tenant.md#tenantbatchconfig).
+
 ### Model not appearing in GET /v1/models
 
 **Cause:** MaaSModelRef missing, not reconciled, or access probe failed.

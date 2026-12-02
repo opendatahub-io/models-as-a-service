@@ -323,6 +323,7 @@ func TestTenantReconcile_AITenantManagedDefaultDeletionCleansPlatformResources(t
 		tenantTestUnstructured(tenantreconcile.GVKCronJob, appNS, tenantreconcile.MaaSAPIKeyCleanupCronJobName("")),
 		tenantTestUnstructured(tenantreconcile.GVKTokenRateLimitPolicy, gatewayNS, tenantreconcile.GatewayTokenRateLimitDefaultDenyPolicyName("")),
 		tenantTestUnstructured(tenantreconcile.GVKDestinationRule, gatewayNS, tenantreconcile.GatewayDestinationRuleName("")),
+		batchTestPolicy("batch-api", batchCreationLimitPolicyPrefix+"batch-gateway-apiserver", tenantNS),
 	}
 
 	cl := fake.NewClientBuilder().

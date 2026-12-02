@@ -364,17 +364,8 @@ func validateHTTPRouteReferencesGateway(ctx context.Context, c client.Reader, ro
 		return fmt.Errorf("HTTPRoute %s/%s has %d parentRefs, exceeding supported maximum %d",
 			routeNamespace, routeName, len(route.Spec.ParentRefs), maxHTTPRouteParentRefs)
 	}
-	for _, parentRef := range route.Spec.ParentRefs {
-		if !parentRefTargetsGateway(parentRef) {
-			continue
-		}
-		parentNamespace := routeNamespace
-		if parentRef.Namespace != nil {
-			parentNamespace = string(*parentRef.Namespace)
-		}
-		if string(parentRef.Name) == gatewayRef.Name && parentNamespace == gatewayRef.Namespace {
-			return nil
-		}
+	if routeReferencesGateway(route, gatewayRef) {
+		return nil
 	}
 	return fmt.Errorf("HTTPRoute %s/%s %w %s/%s", routeNamespace, routeName, ErrHTTPRouteNotOnTenantGateway, gatewayRef.Namespace, gatewayRef.Name)
 }

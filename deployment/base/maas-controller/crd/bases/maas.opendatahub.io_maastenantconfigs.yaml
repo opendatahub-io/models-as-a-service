@@ -88,6 +88,41 @@ spec:
                       translation for new tenants.
                     type: boolean
                 type: object
+              batch:
+                description: |-
+                  Batch contains settings for the Batch API paths, /v1/batches and /v1/files,
+                  that batch-gateway serves through the tenant Gateway.
+                properties:
+                  creationRateLimit:
+                    description: |-
+                      CreationRateLimit is how many batch jobs and files one user may create within
+                      a time window. POST /v1/batches and POST /v1/files count against the same
+                      limit; listing, polling, downloads and cancellation are not counted. A request
+                      over the limit gets 429. Defaults to 20 per minute when omitted.
+                    properties:
+                      limit:
+                        description: |-
+                          Limit is the number of creation requests one user may send within the window.
+                          Must be between 1 and 1,000,000.
+                        format: int32
+                        maximum: 1000000
+                        minimum: 1
+                        type: integer
+                      window:
+                        description: |-
+                          Window is the time window of the limit (e.g., "1m", "1h", "24h").
+                          Allowed units: s (seconds), m (minutes), h (hours). Days (d) are not
+                          supported; use hours instead (e.g., "24h" for one day).
+                          The numeric part must be between 1 and 9999.
+                        maxLength: 5
+                        minLength: 2
+                        pattern: ^[1-9]\d{0,3}(s|m|h)$
+                        type: string
+                    required:
+                    - limit
+                    - window
+                    type: object
+                type: object
               guardrails:
                 description: |-
                   Guardrails attaches reusable AIGuardrail policies at the MaaS tenant-config

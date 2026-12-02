@@ -39,6 +39,7 @@ See [AITenant CRD](ai-tenant.md) for creating additional tenants.
 | maasApi | MaasAPIConfig | No | Replica count and resource configuration for the maas-api Deployment |
 | payloadProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-processing Deployment |
 | payloadPreProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-pre-processing Deployment |
+| batch | TenantBatchConfig | No | Settings for the Batch API paths served through the tenant Gateway; see [TenantBatchConfig](#tenantbatchconfig) |
 
 ---
 
@@ -204,6 +205,51 @@ spec:
 |-------|------|----------|-------------|
 | maxExpirationDays | int32 | No | Maximum number of days an API key can be valid. Must be at least 1. |
 | deletionRetentionDays | int32 | No | Number of days lifecycle-invalidated API keys remain soft-deleted for audit before physical deletion. Defaults to 90; must be at least 1. |
+
+---
+
+## TenantBatchConfig
+
+`spec.batch` holds settings for the Batch API paths, `/v1/batches` and `/v1/files`, that batch-gateway serves through the tenant Gateway.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| creationRateLimit | BatchCreationRateLimit | No | 20 per `1m` | How many batch jobs and files one user may create within a time window |
+
+### BatchCreationRateLimit
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| limit | int32 | Yes | Number of creation requests one user may send within the window. Valid range: 1–1000000. |
+| window | string | Yes | Time window of the limit, as a number from 1 to 9999 and a unit: `s`, `m` or `h` (for example `1m`, `24h`). Days are not supported. |
+
+The limit works as follows:
+
+- `POST /v1/batches` and `POST /v1/files` count against one limit, so a user who uploads a file and creates a job has used two.
+- Listing, polling, downloads, file deletion and `POST /v1/batches/{id}/cancel` are not counted.
+- The limit is counted per user. One user reaching it does not limit another.
+- A request over the limit gets `429 Too Many Requests`. The response does not name the limit or the window; this page does.
+- Each tenant has its own limit, taken from the `MaasTenantConfig` in its namespace.
+
+The controller attaches the limit to every HTTPRoute that serves `/v1/batches` on the tenant Gateway, which is the route batch-gateway creates. It does so with a RateLimitPolicy named `maas-batch-limit-<route name>` (`maas-batch-limit-<route name>-{tenantID}` for an additional tenant) in the route's namespace. A Gateway without such a route gets no policy, and a route that serves only `/v1/files` is not limited.
+
+To change the limit, set `spec.batch.creationRateLimit`. Do not edit the policy: the controller puts it back.
+
+```yaml
+spec:
+  batch:
+    creationRateLimit:
+      limit: 100
+      window: 1h
+```
+
+Remove the block to return to the default. To list the policies and see whether they are enforced:
+
+```bash
+kubectl get ratelimitpolicy -A -l app.kubernetes.io/component=batch-creation-limit
+```
+
+Keep no other RateLimitPolicy on the batch route: with two on one route, only one of them takes effect.
 
 ---
 

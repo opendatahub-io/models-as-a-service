@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -417,6 +419,12 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.mapPluginsConfigMapToMaasTenantConfigs),
 			builder.WithPredicates(r.inTenantPlatformNamespaces(), ippPluginsConfigMapChanged()),
+		).
+		// A route that serves the Batch API gets the tenant's batch creation limit.
+		Watches(
+			&gatewayapiv1.HTTPRoute{},
+			handler.EnqueueRequestsFromMapFunc(r.mapHTTPRouteToMaasTenantConfigs),
+			builder.WithPredicates(batchRouteChanged()),
 		)
 
 	const authCRD = "authentications.config.openshift.io"
@@ -463,6 +471,16 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// No dynamic watch for Authentication CRD: it ships with OpenShift itself,
 	// so it is either present at boot (OCP) or will never appear (xKS).
 
+	// Kuadrant may be installed after this controller starts.
+	batchCreationLimits := func() source.Source { return r.batchCreationLimitSource(mgr.GetCache()) }
+	if crdExists(ctx, mgr.GetAPIReader(), rateLimitPolicyCRD) {
+		if err := c.Watch(batchCreationLimits()); err != nil {
+			return fmt.Errorf("failed to watch batch creation limit policies: %w", err)
+		}
+	} else if err := registerWatchWhenCRDAppears(c, mgr, rateLimitPolicyCRD, batchCreationLimits); err != nil {
+		return fmt.Errorf("failed to register CRD watcher for RateLimitPolicy: %w", err)
+	}
+
 	if !dsciExists {
 		if err := registerWatchWhenCRDAppears(c, mgr, dsciCRD, func() source.Source {
 			dsci := &unstructured.Unstructured{}
@@ -485,6 +503,62 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return nil
 }
 
+// batchRouteChanged passes HTTPRoute events that can add or remove a Batch API route. An
+// update passes when either side serves the Batch API, so a route that stops doing so
+// loses its policy. Status updates do not change the generation.
+func batchRouteChanged() predicate.Predicate {
+	servesBatchJobs := func(obj client.Object) bool {
+		route, ok := obj.(*gatewayapiv1.HTTPRoute)
+		return ok && routeServesBatchJobs(route)
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool { return servesBatchJobs(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() &&
+				(servesBatchJobs(e.ObjectOld) || servesBatchJobs(e.ObjectNew))
+		},
+		DeleteFunc:  func(e event.DeleteEvent) bool { return servesBatchJobs(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// mapHTTPRouteToMaasTenantConfigs maps a route to the tenants whose Gateway it attaches to.
+func (r *TenantReconciler) mapHTTPRouteToMaasTenantConfigs(ctx context.Context, obj client.Object) []reconcile.Request {
+	route, ok := obj.(*gatewayapiv1.HTTPRoute)
+	if !ok {
+		return nil
+	}
+	var requests []reconcile.Request
+	for _, parentRef := range route.Spec.ParentRefs {
+		if !parentRefTargetsGateway(parentRef) {
+			continue
+		}
+		for _, request := range r.maasTenantConfigsForGateway(ctx, routeParentGateway(route, parentRef)) {
+			if !slices.Contains(requests, request) {
+				requests = append(requests, request)
+			}
+		}
+	}
+	return requests
+}
+
+// batchCreationLimitSource watches the policies ensureBatchCreationLimits generated, so
+// one that is deleted or edited by hand is put back. Status updates do not change the
+// generation.
+func (r *TenantReconciler) batchCreationLimitSource(c cache.Cache) source.Source {
+	policy := &unstructured.Unstructured{}
+	policy.SetGroupVersionKind(tenantreconcile.GVKRateLimitPolicy)
+	return source.Kind(c, policy,
+		handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, obj *unstructured.Unstructured) []reconcile.Request {
+			return r.enqueueLabeledTenant(ctx, obj)
+		}),
+		predicate.NewTypedPredicateFuncs(func(obj *unstructured.Unstructured) bool {
+			return obj.GetLabels()[labelComponent] == batchCreationLimitComponent
+		}),
+		predicate.TypedGenerationChangedPredicate[*unstructured.Unstructured]{},
+	)
+}
+
 // mapGatewayToMaasTenantConfigs re-renders every tenant whose resolved Gateway
 // matches the changed Gateway. The configured default Gateway is always mapped
 // because legacy/default installations may not have an AITenant object yet.
@@ -493,6 +567,11 @@ func (r *TenantReconciler) mapGatewayToMaasTenantConfigs(ctx context.Context, ob
 	if !ok {
 		return nil
 	}
+	return r.maasTenantConfigsForGateway(ctx, client.ObjectKeyFromObject(gateway))
+}
+
+// maasTenantConfigsForGateway returns the tenants whose resolved Gateway is gateway.
+func (r *TenantReconciler) maasTenantConfigsForGateway(ctx context.Context, gateway types.NamespacedName) []reconcile.Request {
 	requests := map[types.NamespacedName]struct{}{}
 	if gateway.Namespace == r.GatewayNamespace && gateway.Name == r.GatewayName {
 		requests[types.NamespacedName{

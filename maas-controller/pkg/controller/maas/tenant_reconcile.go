@@ -439,6 +439,12 @@ func (r *TenantReconciler) reconcilePlatform(
 		return nil, &res, nil
 	}
 
+	if err := r.ensureBatchCreationLimits(ctx, log, tenant, platformContext.GatewayRef, mcfg); err != nil {
+		log.Error(err, "failed to ensure batch creation limits, will retry")
+		res := ctrl.Result{RequeueAfter: 45 * time.Second}
+		return nil, &res, nil
+	}
+
 	if runRes.DeploymentPending {
 		tenant.Status.Phase = "Pending"
 		setDeploymentsAvailableCondition(tenant, false, "DeploymentsNotReady", runRes.Detail)
@@ -866,7 +872,7 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 		log.Info("Deleted tenant resource", "gvk", res.gvk.Kind, "name", res.name, "namespace", res.namespace)
 	}
 
-	return nil
+	return r.deleteBatchCreationLimits(ctx, log, tenant, nil)
 }
 
 // cleanupMaaSSubscriptions deletes all MaaSSubscription CRs in the tenant namespace.
