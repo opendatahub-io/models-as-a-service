@@ -443,6 +443,7 @@ func TestGatewayDefaultDenyExemptsBatchPaths(t *testing.T) {
 				for _, path := range []string{
 					"/v1/batches",
 					"/v1/batches?limit=20&after=batch_abc",
+					"/v1/batches/",
 					"/v1/batches/batch_abc",
 					"/v1/batches/batch_abc/cancel",
 					"/v1/files",
@@ -452,13 +453,19 @@ func TestGatewayDefaultDenyExemptsBatchPaths(t *testing.T) {
 				} {
 					assert.False(t, denied(path), "%s must be exempt", path)
 				}
-				// Inference without a per-route TokenRateLimitPolicy stays denied.
+				// Inference without a per-route TokenRateLimitPolicy stays denied. So does
+				// a path that only shares a prefix with a batch path, such as a model
+				// named filesystem in a namespace named v1.
 				for _, path := range []string{
 					"/v1/chat/completions",
 					"/v1/completions",
 					"/v1/embeddings",
 					"/v1/responses",
 					"/llm/model-a/v1/chat/completions",
+					"/v1/batchesx",
+					"/v1/batches-archive/v1/chat/completions",
+					"/v1/filesystem/v1/chat/completions",
+					"/v1/files-summarizer?purpose=batch",
 				} {
 					assert.True(t, denied(path), "%s must stay denied", path)
 				}
