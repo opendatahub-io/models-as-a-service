@@ -517,14 +517,21 @@ func batchRouteChanged() predicate.Predicate {
 	}
 }
 
-// mapHTTPRouteToMaasTenantConfigs maps a route to the tenants whose Gateway it attaches to.
+// mapHTTPRouteToMaasTenantConfigs maps a route to the tenants whose Gateway it attaches to
+// or has a status from. A route moved off a Gateway keeps that Gateway's status entry
+// until the Gateway's controller removes it, and only then does the tenant delete its
+// policy: the route as it was before that update names the Gateway in its status alone.
 func (r *TenantReconciler) mapHTTPRouteToMaasTenantConfigs(ctx context.Context, obj client.Object) []reconcile.Request {
 	route, ok := obj.(*gatewayapiv1.HTTPRoute)
 	if !ok {
 		return nil
 	}
+	parentRefs := slices.Clone(route.Spec.ParentRefs)
+	for _, parent := range route.Status.Parents {
+		parentRefs = append(parentRefs, parent.ParentRef)
+	}
 	var requests []reconcile.Request
-	for _, parentRef := range route.Spec.ParentRefs {
+	for _, parentRef := range parentRefs {
 		if !parentRefTargetsGateway(parentRef) {
 			continue
 		}

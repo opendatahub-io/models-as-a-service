@@ -4,6 +4,7 @@ package maas
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -27,6 +28,11 @@ import (
 )
 
 const batchTestTenantNamespace = "models-as-a-service"
+
+// batchPolicyName is the name of the test tenant's policy for a route.
+func batchPolicyName(routeName string) string {
+	return batchCreationLimitPolicyName(batchTestTenantNamespace, routeName)
+}
 
 func batchTestScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
@@ -222,10 +228,10 @@ func TestEnsureBatchCreationLimits(t *testing.T) {
 
 	// then: one policy per Batch API route the tenant Gateway accepted, and the other tenant's.
 	policies := batchLimitPolicies(g, cl)
-	batchPolicy := types.NamespacedName{Namespace: "batch-api", Name: "maas-batch-limit-batch-gateway-apiserver"}
+	batchPolicy := types.NamespacedName{Namespace: "batch-api", Name: batchPolicyName("batch-gateway-apiserver")}
 	g.Expect(policies).To(HaveLen(3))
 	g.Expect(policies).To(HaveKey(batchPolicy))
-	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: testTenantGatewayNamespace, Name: "maas-batch-limit-local-batch"}))
+	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: testTenantGatewayNamespace, Name: batchPolicyName("local-batch")}))
 	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: "redteam-batch", Name: "maas-batch-limit-batch"}))
 
 	policy := policies[batchPolicy]
@@ -278,7 +284,7 @@ func TestEnsureBatchCreationLimitsSurvivesAFailingRoute(t *testing.T) {
 		batchGatewayRoute("batch-api", "batch-gateway-apiserver"),
 		batchGatewayRoute("locked", "batch-gateway-apiserver"),
 		// An earlier reconcile applied the failing route's policy, and one for a route that is gone.
-		batchTestPolicy("locked", batchCreationLimitPolicyPrefix+"batch-gateway-apiserver", batchTestTenantNamespace),
+		batchTestPolicy("locked", batchPolicyName("batch-gateway-apiserver"), batchTestTenantNamespace),
 		batchTestPolicy("old-batch", batchCreationLimitPolicyPrefix+"removed", batchTestTenantNamespace),
 	).Build()
 	r := &TenantReconciler{Client: cl, Scheme: cl.Scheme(), TenantNamespace: batchTestTenantNamespace}
@@ -291,9 +297,9 @@ func TestEnsureBatchCreationLimitsSurvivesAFailingRoute(t *testing.T) {
 	g.Expect(warning).To(ContainSubstring("namespace locked refuses the policy"))
 	policies := batchLimitPolicies(g, cl)
 	g.Expect(policies).To(HaveLen(2))
-	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: "batch-api", Name: "maas-batch-limit-batch-gateway-apiserver"}))
+	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: "batch-api", Name: batchPolicyName("batch-gateway-apiserver")}))
 	// The policy that could not be re-applied is still wanted, so it stays.
-	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: "locked", Name: "maas-batch-limit-batch-gateway-apiserver"}))
+	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: "locked", Name: batchPolicyName("batch-gateway-apiserver")}))
 }
 
 // A route attached to the Gateways of two tenants gets one policy from each. A policy
@@ -319,10 +325,8 @@ func TestEnsureBatchCreationLimitsOnRouteSharedByTenants(t *testing.T) {
 	// then
 	policies := batchLimitPolicies(g, cl)
 	g.Expect(policies).To(HaveLen(2))
-	for name, tenantNamespace := range map[string]string{
-		"maas-batch-limit-shared":         batchTestTenantNamespace,
-		"maas-batch-limit-shared-redteam": "ai-tenant-redteam",
-	} {
+	for _, tenantNamespace := range []string{batchTestTenantNamespace, "ai-tenant-redteam"} {
+		name := batchCreationLimitPolicyName(tenantNamespace, "shared")
 		policy, found := policies[types.NamespacedName{Namespace: "batch-api", Name: name}]
 		g.Expect(found).To(BeTrue(), name)
 		g.Expect(policy.GetLabels()).To(HaveKeyWithValue(tenantreconcile.LabelTenantNamespace, tenantNamespace))
@@ -330,8 +334,29 @@ func TestEnsureBatchCreationLimitsOnRouteSharedByTenants(t *testing.T) {
 
 	// when one tenant goes, the other keeps its policy
 	g.Expect(r.deleteBatchCreationLimits(ctx, logr.Discard(), redteam, nil)).To(Succeed())
-	g.Expect(batchLimitPolicies(g, cl)).To(HaveKey(types.NamespacedName{Namespace: "batch-api", Name: "maas-batch-limit-shared"}))
+	g.Expect(batchLimitPolicies(g, cl)).To(HaveKey(types.NamespacedName{Namespace: "batch-api", Name: batchPolicyName("shared")}))
 	g.Expect(batchLimitPolicies(g, cl)).To(HaveLen(1))
+}
+
+func TestBatchCreationLimitPolicyName(t *testing.T) {
+	g := NewWithT(t)
+	name := batchCreationLimitPolicyName
+
+	// A name that changed between two builds would leave the old policy behind until the
+	// next reconcile, so the name is fixed here.
+	g.Expect(name("models-as-a-service", "batch-gateway-apiserver")).To(Equal("maas-batch-limit-batch-gateway-apiserver-983eb0b5"))
+
+	// One route on the Gateways of two tenants: a policy each.
+	g.Expect(name("models-as-a-service", "batch")).NotTo(Equal(name("ai-tenant-redteam", "batch")))
+	// Two routes in one namespace whose names differ by a tenant's name. With the tenant
+	// name as the suffix both policies would be "maas-batch-limit-batch-redteam".
+	g.Expect(name("models-as-a-service", "batch-redteam")).NotTo(Equal(name("ai-tenant-redteam", "batch")))
+
+	// The longest route name still gives a valid object name, one per tenant.
+	long := strings.Repeat("a", 253)
+	g.Expect(len(name("models-as-a-service", long))).To(BeNumerically("<=", 253))
+	g.Expect(name("models-as-a-service", long)).NotTo(Equal(name("ai-tenant-redteam", long)))
+	g.Expect(name("models-as-a-service", long)).NotTo(Equal(name("models-as-a-service", long[:252]+"b")))
 }
 
 func TestMapHTTPRouteToMaasTenantConfigs(t *testing.T) {
@@ -361,6 +386,21 @@ func TestMapHTTPRouteToMaasTenantConfigs(t *testing.T) {
 		tenantRequest(batchTestTenantNamespace),
 		tenantRequest(tenantreconcile.TenantNamespaceForAITenant("redteam", batchTestTenantNamespace)),
 	))
+
+	// A route moved from the default Gateway to the tenant Gateway. Its status names the
+	// default Gateway until that Gateway's controller removes the entry; the default
+	// tenant deletes its policy on that update, so it has to receive it.
+	moved := batchGatewayRoute("batch-api", "batch-gateway-apiserver")
+	moved.Spec.ParentRefs = []gatewayapiv1.ParentReference{tenantGateway}
+	g.Expect(r.mapHTTPRouteToMaasTenantConfigs(context.Background(), moved)).To(ConsistOf(
+		tenantRequest(batchTestTenantNamespace),
+		tenantRequest(tenantreconcile.TenantNamespaceForAITenant("redteam", batchTestTenantNamespace)),
+	))
+
+	// A route on no Gateway at all maps to no tenant.
+	detached := batchGatewayRoute("batch-api", "batch-gateway-apiserver")
+	detached.Spec.ParentRefs, detached.Status.Parents = nil, nil
+	g.Expect(r.mapHTTPRouteToMaasTenantConfigs(context.Background(), detached)).To(BeEmpty())
 }
 
 func TestBatchRouteChanged(t *testing.T) {

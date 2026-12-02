@@ -18,6 +18,8 @@ package maas
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -110,14 +112,21 @@ func isBatchRoute(route *gatewayapiv1.HTTPRoute) bool {
 	return false
 }
 
-// batchCreationLimitPolicy builds a tenant's RateLimitPolicy for one Batch API route. The
-// name carries the tenant, like the tenant's other resources: a route attached to the
-// Gateways of two tenants gets a policy from each, and Kuadrant enforces one of them.
-func batchCreationLimitPolicy(route *gatewayapiv1.HTTPRoute, tenantID string, rate maasv1alpha1.BatchCreationRateLimit) unstructured.Unstructured {
-	tenantSuffix := ""
-	if tenantID != "" {
-		tenantSuffix = "-" + tenantID
-	}
+// batchCreationLimitPolicyName names a tenant's policy for a route. The suffix is a hash of
+// the tenant namespace and has a fixed length, so two names are equal only for the same
+// route and the same tenant. A readable suffix does not give that: with "-<tenant name>",
+// route "batch-redteam" of the default tenant and route "batch" of tenant "redteam" share
+// a name, and each tenant overwrites the other's policy.
+func batchCreationLimitPolicyName(tenantNamespace, routeName string) string {
+	sum := sha256.Sum256([]byte(tenantNamespace))
+	// A Kubernetes object name holds at most 253 characters.
+	return tenantreconcile.BoundedName(batchCreationLimitPolicyPrefix, routeName, "-"+hex.EncodeToString(sum[:])[:8], 253)
+}
+
+// batchCreationLimitPolicy builds a tenant's RateLimitPolicy for one Batch API route. A
+// route attached to the Gateways of two tenants gets a policy from each, and Kuadrant
+// enforces one of them.
+func batchCreationLimitPolicy(route *gatewayapiv1.HTTPRoute, tenantNamespace string, rate maasv1alpha1.BatchCreationRateLimit) unstructured.Unstructured {
 	policy := unstructured.Unstructured{Object: map[string]any{
 		"spec": map[string]any{
 			"targetRef": map[string]any{
@@ -136,8 +145,7 @@ func batchCreationLimitPolicy(route *gatewayapiv1.HTTPRoute, tenantID string, ra
 	}}
 	policy.SetGroupVersionKind(tenantreconcile.GVKRateLimitPolicy)
 	policy.SetNamespace(route.Namespace)
-	// A Kubernetes object name holds at most 253 characters.
-	policy.SetName(tenantreconcile.BoundedName(batchCreationLimitPolicyPrefix, route.Name, tenantSuffix, 253))
+	policy.SetName(batchCreationLimitPolicyName(tenantNamespace, route.Name))
 	policy.SetLabels(map[string]string{
 		"app.kubernetes.io/managed-by": "maas-controller",
 		"app.kubernetes.io/part-of":    "maas-controller",
@@ -163,11 +171,7 @@ func (r *TenantReconciler) ensureBatchCreationLimits(
 	var failures []error
 	var policies []unstructured.Unstructured
 	var routes gatewayapiv1.HTTPRouteList
-	tenantID, err := tenantreconcile.TenantIdentifierFor(tenant)
-	if err == nil {
-		err = r.List(ctx, &routes)
-	}
-	if err != nil {
+	if err := r.List(ctx, &routes); err != nil {
 		// Without the routes nothing says which policies to keep.
 		log.Error(err, "failed to reconcile batch creation limits")
 		return "batch creation limit not applied: " + err.Error()
@@ -179,7 +183,7 @@ func (r *TenantReconciler) ensureBatchCreationLimits(
 		if !route.DeletionTimestamp.IsZero() || !isBatchRoute(route) || !acceptedRouteParents(route).Has(tenantGateway) {
 			continue
 		}
-		policy := batchCreationLimitPolicy(route, tenantID, rate)
+		policy := batchCreationLimitPolicy(route, tenant.Namespace, rate)
 		// A policy that could not be applied is still wanted, so it is not deleted below.
 		policies = append(policies, policy)
 		if err := tenantreconcile.ApplyRendered(ctx, r.Client, r.Scheme, tenant, r.appNamespaceForTenant(), mcfg, []unstructured.Unstructured{policy}); err != nil {
