@@ -20,31 +20,55 @@ type Details struct {
 	SupportedRateLimitTypes []string `json:"supportedRateLimitTypes,omitempty"`
 }
 
-// GetSupportedRateLimitTypes derives supported rate-limit mechanisms from model capabilities.
-// Maps each capability to its supported quota types:
-//   - "chat-completions" → ["token", "request"]
-//   - "rerank" → ["request"]
-//   - "embeddings" → ["token", "request"]
-//   - "image-*", "audio-*" → ["request"]
-//   - default → ["request"]
-func GetSupportedRateLimitTypes(capabilities []string) []string {
-	if len(capabilities) == 0 {
-		return []string{"request"}
+// supportsTokenAccounting reports whether a single capability can be governed
+// by token-based quotas. Everything not listed here is request-only: that is
+// the conservative default, so an unrecognised or future capability is never
+// advertised as token-capable on the strength of a guess.
+func supportsTokenAccounting(capability string) bool {
+	switch capability {
+	case "chat-completions", "embeddings":
+		return true
+	default:
+		// rerank, image-*, audio-* and any unknown capability.
+		return false
 	}
+}
 
-	for _, cap := range capabilities {
-		switch {
-		case cap == "rerank":
-			return []string{"request"}
-		case cap == "chat-completions", cap == "embeddings":
-			return []string{"token", "request"}
-		case strings.HasPrefix(cap, "image-"), strings.HasPrefix(cap, "audio-"):
-			return []string{"request"}
-		default:
-			continue
+// GetSupportedRateLimitTypes derives the quota mechanisms a model can be
+// governed by, from its opendatahub.io/model-capabilities annotation.
+//
+// Semantics are an INTERSECTION over the declared capabilities: a mechanism is
+// advertised only if every capability the model declares can support it. For a
+// multi-capability model this is the safe direction -- a chat+rerank model
+// advertises ["request"] only, because its rerank path cannot account tokens
+// even though its chat path can. Advertising the union would over-promise on
+// the weaker path, and `supportedRateLimitTypes` describes what the endpoint can
+// *enforce*, not what the model can do.
+//
+// The result is therefore independent of the order capabilities appear in the
+// annotation: the computation is a logical AND over a set.
+//
+//   - ["chat-completions"]          → ["token", "request"]
+//   - ["embeddings"]                → ["token", "request"]
+//   - ["rerank"]                    → ["request"]
+//   - ["chat-completions","rerank"] → ["request"]  (intersection; order-independent)
+//   - []  / unrecognised            → ["request"]  (documented default)
+//
+// "request" is supported by every capability, so the result is never empty --
+// an empty list would mean "no advertised quota mechanism", which is a
+// different and stronger statement than this function should ever make.
+func GetSupportedRateLimitTypes(capabilities []string) []string {
+	token := len(capabilities) > 0
+	for _, capability := range capabilities {
+		if !supportsTokenAccounting(capability) {
+			token = false
+			break
 		}
 	}
 
+	if token {
+		return []string{"token", "request"}
+	}
 	return []string{"request"}
 }
 

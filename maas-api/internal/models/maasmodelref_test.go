@@ -309,6 +309,69 @@ func TestMaasModelRefToModel_SupportedRateLimitTypesInvalidJSON(t *testing.T) {
 	}
 }
 
+// --- intersection semantics and order-independence (D2) ---
+
+// TestGetSupportedRateLimitTypes_MultiCapabilityIntersection pins the rule that
+// a mechanism is advertised only if EVERY declared capability supports it.
+func TestGetSupportedRateLimitTypes_MultiCapabilityIntersection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		caps []string
+		want []string
+	}{
+		{"chat+rerank -> request only", []string{"chat-completions", "rerank"}, []string{"request"}},
+		{"chat+embeddings -> both", []string{"chat-completions", "embeddings"}, []string{"token", "request"}},
+		{"chat+image -> request only", []string{"chat-completions", "image-text-inferencing"}, []string{"request"}},
+		{"embeddings+rerank -> request only", []string{"embeddings", "rerank"}, []string{"request"}},
+		{"chat+unknown -> request only", []string{"chat-completions", "some-future-capability"}, []string{"request"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := models.GetSupportedRateLimitTypes(tc.caps); !stringSlicesEqual(got, tc.want) {
+				t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v", tc.caps, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestGetSupportedRateLimitTypes_OrderIndependent is the regression guard for
+// the defect this replaced: the previous implementation returned on the first
+// matching capability, so the result depended on annotation array order.
+func TestGetSupportedRateLimitTypes_OrderIndependent(t *testing.T) {
+	for _, caps := range [][]string{
+		{"chat-completions", "rerank"},
+		{"embeddings", "rerank"},
+		{"chat-completions", "image-text-inferencing"},
+		{"chat-completions", "embeddings"},
+	} {
+		forward := models.GetSupportedRateLimitTypes(caps)
+		reversed := models.GetSupportedRateLimitTypes([]string{caps[1], caps[0]})
+		if !stringSlicesEqual(forward, reversed) {
+			t.Fatalf("order-dependent: %v -> %v but reversed -> %v", caps, forward, reversed)
+		}
+	}
+}
+
+// TestGetSupportedRateLimitTypes_AlwaysAdvertisesRequest guards the invariant
+// that the result is never empty: an empty list would mean "no advertised quota
+// mechanism", a stronger claim than this derivation should ever make.
+func TestGetSupportedRateLimitTypes_AlwaysAdvertisesRequest(t *testing.T) {
+	for _, caps := range [][]string{
+		nil, {}, {"rerank"}, {"chat-completions"}, {"embeddings"},
+		{"unknown"}, {"chat-completions", "rerank"}, {"audio-speech-recognition"},
+	} {
+		got := models.GetSupportedRateLimitTypes(caps)
+		found := false
+		for _, v := range got {
+			if v == "request" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, missing \"request\"", caps, got)
+		}
+	}
+}
+
 // stringSlicesEqual compares two string slices for equality
 func stringSlicesEqual(a, b []string) bool {
 	if len(a) != len(b) {
