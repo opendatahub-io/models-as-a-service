@@ -214,7 +214,7 @@ The token counter reads `usage.total_tokens` from the response body and cannot r
 
 - The gateway removes the client's `Accept-Encoding` header, so the model server or external provider is not asked to compress.
 - A response the provider gzips anyway is decoded at the gateway before tokens are counted. Counting such a response needs RHCL 1.5 or later: RHCL 1.4 serves it without counting it.
-- A client that accepts `gzip` gets a JSON response back gzip-compressed, unless the provider sent it with `Cache-Control: no-transform`. Everything else is returned uncompressed: the gateway does not compress with `br` or `zstd`, and it does not compress streamed (`text/event-stream`) responses.
+- A client that accepts `gzip` gets JSON and other text responses (`text/plain`, `text/html`, XML) back gzip-compressed. A response stays uncompressed when its `Content-Length` is under 30 bytes, when the provider sent it with `Cache-Control: no-transform`, or when it is streamed (`text/event-stream`). The gateway does not compress with `br` or `zstd`. Clients should go by the `Content-Encoding` header of each response.
 
 maas-controller renders this as the `maas-gateway-encoding` EnvoyFilter (`maas-gateway-encoding-<tenant>` for other tenants) in the gateway namespace, one per tenant Gateway. It must be applied after the other EnvoyFilters on the gateway, which its `priority` takes care of. Do not remove it or lower its priority: responses would still be served, but compressed ones would no longer be counted, and usage logs would lose their token counts.
 

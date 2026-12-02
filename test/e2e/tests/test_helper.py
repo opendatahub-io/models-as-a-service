@@ -23,6 +23,8 @@ Environment variables (all optional unless noted):
   - E2E_SKIP_TLS_VERIFY: Set to "true" to skip TLS verification
   - E2E_CURL_CA_CONFIGMAP: ConfigMap containing CA bundle for curl pod TLS (default: "" = OpenShift service CA, then SA ca.crt fallback)
   - E2E_CURL_CA_CONFIGMAP_KEY: Key within the CA ConfigMap (default: service-ca.crt)
+  - E2E_PYTHON_IMAGE: Python image that runs the gzip test provider of the compressed-response quota tests
+    (default: a pinned ubi9/python-312 digest; set it to a mirror on clusters that cannot pull from registry.access.redhat.com)
   - E2E_MODEL_PATH: Path to free model (default: /llm/facebook-opt-125m-simulated)
   - E2E_MODEL_NAME: Model name for API requests (default: facebook/opt-125m)
   - E2E_MODEL_REF: Model ref for CRs (default: facebook-opt-125m-simulated)

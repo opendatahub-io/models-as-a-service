@@ -54,8 +54,10 @@ spec:
               # header, so the provider is not asked for any encoding. Without this it
               # answers in whatever the client accepts, br and zstd included.
               remove_accept_encoding_header: true
-            # Default content types: JSON is compressed, text/event-stream is not, so
-            # streamed responses are passed through as they arrive.
+            # Envoy's defaults decide what is compressed: JSON and the other text types
+            # (text/plain, text/html, XML, ...), unless Content-Length says the body is
+            # under 30 bytes. text/event-stream is not one of them, so streamed
+            # responses are passed through as they arrive.
             compressor_library:
               name: gzip
               typed_config:

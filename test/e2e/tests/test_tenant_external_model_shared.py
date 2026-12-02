@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import time
 import uuid
@@ -761,22 +760,32 @@ def _exhaust_budget(
 
 def _require_decompressed_responses_counted() -> None:
     """Skip where the policy engine serves a response the gateway decompressed
-    without counting it.
+    without counting it, and where its version cannot be told.
 
     Envoy ends such a response with trailers, and an older wasm filter only
     reports token usage when the body ends the stream: RHCL 1.4.3 does not
     count it, RHCL 1.5.0 does. Kuadrant 1.6 is the upstream of RHCL 1.5.
+
+    The version is read from the operator's OLM Subscription, whichever
+    namespace it was installed in (ClusterServiceVersions are copied into
+    every namespace, so listing those cluster-wide is far heavier).
     """
     counts_since = {"rhcl-operator": (1, 5), "kuadrant-operator": (1, 6)}
-    operator_namespace = os.environ.get("RHCL_NAMESPACE", "kuadrant-system")
-    for csv in list_json("clusterserviceversions.operators.coreos.com", operator_namespace):
-        name = csv["metadata"]["name"]
+    needs = "that needs RHCL 1.5 or Kuadrant 1.6"
+    version_found = False
+    for subscription in list_json("subscriptions.operators.coreos.com", all_namespaces=True):
+        name = subscription.get("status", {}).get("installedCSV") or ""
         match = re.match(r"(rhcl-operator|kuadrant-operator)\.v(\d+)\.(\d+)", name)
-        if match and (int(match[2]), int(match[3])) < counts_since[match[1]]:
-            pytest.skip(
-                f"{name} does not count a response the gateway decompressed: "
-                "that needs RHCL 1.5 or Kuadrant 1.6"
-            )
+        if not match:
+            continue
+        if (int(match[2]), int(match[3])) < counts_since[match[1]]:
+            pytest.skip(f"{name} does not count a response the gateway decompressed: {needs}")
+        version_found = True
+    if not version_found:
+        pytest.skip(
+            "no rhcl-operator or kuadrant-operator Subscription reports an installed version, "
+            f"so it is unknown whether a response the gateway decompressed is counted: {needs}"
+        )
 
 
 class TestTenantQuotaIsolation:
