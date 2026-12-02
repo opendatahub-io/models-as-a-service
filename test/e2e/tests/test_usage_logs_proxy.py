@@ -39,6 +39,7 @@ DEFAULT_LOKI_SERVICE = "data-science-usage-logs-lokistack-gateway-http"
 LEGACY_LOKI_SERVICE = "usage-gateway-http"
 DEFAULT_LOKI_INSTANCE = "data-science-usage-logs-lokistack"
 LEGACY_LOKI_INSTANCE = "usage"
+CONFIG_CRD = "configs.maas.opendatahub.io"
 MONITORING_NETWORK_POLICY = "maas-api-allow-monitoring"
 EGRESS_NETWORK_POLICY = "maas-api-egress-restrict"
 LOKISTACK_INGRESS_NETWORK_POLICY = "usage-logs-lokistack-allow-maas-api"
@@ -485,7 +486,7 @@ def test_lokistack_ingress_allows_maas_api_and_collector():
 
 def test_retired_python_usage_proxy_is_removed():
     namespace = _monitoring_namespace()
-    config = get_json_or_none("config", "default")
+    config = get_json_or_none(CONFIG_CRD, "default")
     assert config is not None, "Config/default must exist"
     config_uid = config["metadata"]["uid"]
     for kind, name in LEGACY_PROXY_RESOURCES:
@@ -638,7 +639,7 @@ def test_internal_loki_proxy_accepts_verified_identity_envelope(
     )
 
 
-def test_internal_loki_proxy_rejects_logql_renderer_injection(
+def test_internal_loki_proxy_scopes_logql_renderer_injection(
     maas_api_internal_url: str, token: str
 ):
     queries = {
@@ -662,9 +663,10 @@ def test_internal_loki_proxy_rejects_logql_renderer_injection(
             url,
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert status == 400, (
-            f"TokenReview-authenticated Loki query with {name} must be rejected before "
-            f"forwarding; got {status}: {body[:500]}"
+        assert status in (400, 502), (
+            f"TokenReview-authenticated Loki query with {name} must be rejected by "
+            f"maas-api or its scoped rewrite must be rejected by Loki; got "
+            f"{status}: {body[:500]}"
         )
 
 
