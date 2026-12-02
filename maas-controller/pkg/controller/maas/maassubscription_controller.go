@@ -733,31 +733,15 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		trlpGatewayNamespace = gateway.Namespace
 	}
 
-	var subs []subInfo
-	for _, sub := range allSubs {
-		for _, mRef := range sub.Spec.ModelRefs {
-			if mRef.Namespace != modelNamespace || mRef.Name != modelName {
-				continue
-			}
-			rates, unlimited, err := modelRefTokenRates(mRef)
-			if err != nil {
-				// Skip this subscription to prevent poisoning the aggregated TRLP.
-				log.Error(err, "Skipping subscription with invalid token budget - fix the spec to include it in TRLP",
-					"subscription", sub.Name, "model", modelNamespace+"/"+modelName)
-				continue
-			}
-			subs = append(subs, subInfo{
-				subNamespace: sub.Namespace,
-				subName:      sub.Name,
-				rates:        rates,
-				unlimited:    unlimited,
-				modelScoped:  fmt.Sprintf("%s/%s@%s/%s", sub.Namespace, sub.Name, mRef.Namespace, mRef.Name),
-				groupKey:     rateGroupKey(rates),
-				legacy:       classifiedRateLimitIdentity(&sub) == RateLimitIdentityLegacy,
-			})
-			break
-		}
-	}
+	subs := subInfosForModelRef(log, allSubs, modelNamespace, modelName)
+	// Direct contributors only, captured before the shared-route sibling merge
+	// below: the TRLP's subscriptions annotation must keep meaning
+	// "subscriptions whose spec.modelRefs include this modelref", because
+	// cleanupStaleTRLPs deletes a TRLP when a subscription listed there drops
+	// the modelref. Listing sibling contributors there would make every
+	// subscription on a shared route delete its siblings' TRLPs, and the
+	// recreating reconciles would fight forever.
+	directNames := sortedUniqueSubNames(subs)
 
 	// If all subscriptions were skipped due to invalid limits, treat as no effective
 	// subscriptions — delete the TRLP instead of writing one with empty limits.
@@ -765,6 +749,39 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		log.Info("All subscriptions for model have invalid rate limits — deleting TRLP",
 			"model", modelNamespace+"/"+modelName, "invalidCount", len(allSubs))
 		return r.deleteModelTRLP(ctx, log, modelNamespace, modelName)
+	}
+
+	// Kuadrant enforces only one TokenRateLimitPolicy per target (GEP-713
+	// "None" merge: oldest wins, ties by name), so modelrefs sharing one
+	// HTTPRoute would leave every subscription outside the enforced policy's
+	// modelref without limits — those requests fall to the gateway
+	// default-deny limit (RHAI-135613). Give every TRLP on a shared route the
+	// limit groups of all modelrefs resolving to that route so the enforced
+	// policy covers every subscription regardless of which TRLP Kuadrant
+	// selects. Each sibling is gathered with the same tenant-namespace and
+	// gateway validation as its own TRLP build, so the copies converge to
+	// identical content. A sibling that cannot be resolved contributes no
+	// limits to its own TRLP either and is skipped.
+	siblingRefs, err := findSiblingModelRefsForRoute(ctx, r.Client, modelNamespace, modelName, httpRouteName, httpRouteNS)
+	if err != nil {
+		return fmt.Errorf("failed to list sibling modelrefs for route %s/%s: %w", httpRouteNS, httpRouteName, err)
+	}
+	for i := range siblingRefs {
+		sibling := siblingRefs[i]
+		sibSubs, sibErr := findAllSubscriptionsForModel(ctx, r.Client, modelNamespace, sibling.Name)
+		if sibErr != nil {
+			log.Error(sibErr, "Skipping sibling modelref on shared route: failed to list subscriptions",
+				"model", modelNamespace+"/"+sibling.Name)
+			continue
+		}
+		sibSubs = filterSubscriptionsByTenantNamespace(ctx, r.Client, sibSubs, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
+		sibSubs, _, sibErr = r.validateSubscriptionTenantGatewaysForRoute(ctx, sibSubs, httpRouteName, httpRouteNS, modelNamespace, sibling.Name)
+		if sibErr != nil {
+			log.Error(sibErr, "Skipping sibling modelref on shared route: gateway validation failed",
+				"model", modelNamespace+"/"+sibling.Name)
+			continue
+		}
+		subs = append(subs, subInfosForModelRef(log, sibSubs, modelNamespace, sibling.Name)...)
 	}
 
 	// New subscriptions match auth.identity.selected_subscription_id (16-hex
@@ -800,7 +817,12 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	}
 	policy.SetLabels(labels)
 	policy.SetAnnotations(map[string]string{
-		"maas.opendatahub.io/subscriptions": strings.Join(subNames, ","),
+		// Direct contributors only (see directNames above): membership is the
+		// staleness signal for cleanupStaleTRLPs.
+		"maas.opendatahub.io/subscriptions": strings.Join(directNames, ","),
+		// Full contributor list including shared-route siblings, for
+		// observability; not read by any cleanup path.
+		"maas.opendatahub.io/shared-route-subscriptions": strings.Join(subNames, ","),
 	})
 
 	// Set HTTPRoute as owner for garbage collection (TRLP deleted when route is deleted)
@@ -839,6 +861,82 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		}
 	}
 	return nil
+}
+
+// subInfosForModelRef turns the subscriptions referencing one modelref into
+// the (subscription, modelref) pairs the TRLP builder groups by rate set.
+// Subscriptions with an invalid token budget are skipped so they cannot
+// poison the aggregated TRLP.
+// sortedUniqueSubNames returns the sorted, deduplicated qualified names of the
+// subscriptions in infos. Mirrors the name list buildGroupedLimits returns, so
+// the direct-contributor annotation stays consistent with the limit groups.
+func sortedUniqueSubNames(infos []subInfo) []string {
+	seen := make(map[string]struct{}, len(infos))
+	names := make([]string, 0, len(infos))
+	for _, si := range infos {
+		name := qualifiedName(si.subNamespace, si.subName)
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func subInfosForModelRef(log logr.Logger, subs []maasv1alpha1.MaaSSubscription, modelNamespace, modelName string) []subInfo {
+	var infos []subInfo
+	for _, sub := range subs {
+		for _, mRef := range sub.Spec.ModelRefs {
+			if mRef.Namespace != modelNamespace || mRef.Name != modelName {
+				continue
+			}
+			rates, unlimited, err := modelRefTokenRates(mRef)
+			if err != nil {
+				log.Error(err, "Skipping subscription with invalid token budget - fix the spec to include it in TRLP",
+					"subscription", sub.Name, "model", modelNamespace+"/"+modelName)
+				continue
+			}
+			infos = append(infos, subInfo{
+				subNamespace: sub.Namespace,
+				subName:      sub.Name,
+				rates:        rates,
+				unlimited:    unlimited,
+				modelScoped:  fmt.Sprintf("%s/%s@%s/%s", sub.Namespace, sub.Name, mRef.Namespace, mRef.Name),
+				groupKey:     rateGroupKey(rates),
+				legacy:       classifiedRateLimitIdentity(&sub) == RateLimitIdentityLegacy,
+			})
+			break
+		}
+	}
+	return infos
+}
+
+// findSiblingModelRefsForRoute returns the MaaSModelRefs in modelNamespace,
+// other than modelName, that resolve to the same HTTPRoute. Modelrefs that
+// cannot be resolved (missing, deleting, unknown kind, or no route yet) are
+// skipped: they contribute no limits to their own TRLP either.
+func findSiblingModelRefsForRoute(ctx context.Context, c client.Reader, modelNamespace, modelName, httpRouteName, httpRouteNS string) ([]maasv1alpha1.MaaSModelRef, error) {
+	var refs maasv1alpha1.MaaSModelRefList
+	if err := c.List(ctx, &refs, client.InNamespace(modelNamespace)); err != nil {
+		return nil, fmt.Errorf("failed to list MaaSModelRefs in %s: %w", modelNamespace, err)
+	}
+	var siblings []maasv1alpha1.MaaSModelRef
+	for i := range refs.Items {
+		ref := refs.Items[i]
+		if ref.Name == modelName || !ref.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		routeName, routeNS, err := findHTTPRouteForModel(ctx, c, modelNamespace, ref.Name)
+		if err != nil {
+			continue
+		}
+		if routeName == httpRouteName && routeNS == httpRouteNS {
+			siblings = append(siblings, ref)
+		}
+	}
+	return siblings, nil
 }
 
 // updateExistingTRLP merges the desired spec and metadata into the existing managed
