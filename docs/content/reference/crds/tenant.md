@@ -231,9 +231,9 @@ The limit works as follows:
 - A request over the limit gets `429 Too Many Requests`. The response does not name the limit or the window; this page does.
 - Each tenant has its own limit, taken from the `MaasTenantConfig` in its namespace.
 
-The controller attaches the limit to every HTTPRoute that serves `/v1/batches` on the tenant Gateway, which is the route batch-gateway creates. It does so with a RateLimitPolicy named `maas-batch-limit-<route name>` (`maas-batch-limit-<route name>-{tenantID}` for an additional tenant) in the route's namespace. A Gateway without such a route gets no policy, and a route that serves only `/v1/files` is not limited.
+The controller attaches the limit to every HTTPRoute that the tenant Gateway accepted and that has a path match for `/v1/batches` (`PathPrefix` or `Exact`), which is the route batch-gateway creates. It does so with a RateLimitPolicy named `maas-batch-limit-<route name>` (`maas-batch-limit-<route name>-{tenantID}` for an additional tenant) in the route's namespace. A Gateway without such a route gets no policy, and a route that serves only `/v1/files` is not limited. If a policy cannot be applied, the `MaasTenantConfig` reports `Degraded` with reason `BatchCreationLimitNotApplied`.
 
-To change the limit, set `spec.batch.creationRateLimit`. Do not edit the policy: the controller puts it back.
+To change the limit, set `spec.batch.creationRateLimit`. Do not edit the policy: the controller overwrites it.
 
 ```yaml
 spec:
@@ -249,7 +249,7 @@ Remove the block to return to the default. To list the policies and see whether 
 kubectl get ratelimitpolicy -A -l app.kubernetes.io/component=batch-creation-limit
 ```
 
-Keep no other RateLimitPolicy on the batch route: with two on one route, only one of them takes effect.
+Keep no other RateLimitPolicy on the batch route: with two on one route, only the more recently created one takes effect. For the same reason, tenants that need different limits need a batch route each: a route attached to the Gateways of two tenants gets one of the two limits.
 
 ---
 

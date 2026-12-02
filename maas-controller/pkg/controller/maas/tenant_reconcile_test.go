@@ -1143,14 +1143,15 @@ func TestTenantReconcile_InvalidTenantIdentifierFailsAfterDeletionCheck(t *testi
 
 func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 	tests := []struct {
-		name             string
-		prereqWarnings   []string
-		replicaWarnings  []string
-		kuadrantWarning  string
-		usageLogsWarning string
-		wantReason       string
-		wantStatus       metav1.ConditionStatus
-		wantMessage      string
+		name              string
+		prereqWarnings    []string
+		replicaWarnings   []string
+		kuadrantWarning   string
+		usageLogsWarning  string
+		batchLimitWarning string
+		wantReason        string
+		wantStatus        metav1.ConditionStatus
+		wantMessage       string
 	}{
 		{
 			name:            "no warnings",
@@ -1216,6 +1217,13 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 			wantMessage:      "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
 		},
 		{
+			name:              "batch creation limit warning only",
+			batchLimitWarning: "batch creation limit not applied: boom",
+			wantReason:        "BatchCreationLimitNotApplied",
+			wantStatus:        metav1.ConditionTrue,
+			wantMessage:       "batch creation limit not applied: boom",
+		},
+		{
 			name:             "usage logging warning with prerequisite warning",
 			prereqWarnings:   []string{"DSCI monitoring stack not available"},
 			usageLogsWarning: "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
@@ -1270,7 +1278,7 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 				Scheme: s,
 			}
 
-			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning)
+			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning, tt.batchLimitWarning)
 
 			degradedCond := apimeta.FindStatusCondition(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded)
 			g.Expect(degradedCond).NotTo(BeNil(), "Degraded condition should be set")

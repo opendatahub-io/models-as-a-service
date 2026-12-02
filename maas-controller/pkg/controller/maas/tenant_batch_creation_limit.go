@@ -18,8 +18,8 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -39,9 +39,9 @@ import (
 //
 // batch-gateway serves the Batch API (/v1/batches, /v1/files) through a tenant Gateway on
 // an HTTPRoute of its own. The tenant reconcile attaches a RateLimitPolicy to every route
-// that serves /v1/batches on the tenant Gateway. The policy counts POST /v1/batches and
-// POST /v1/files against one limit per user; listing, polling, downloads and
-// POST /v1/batches/{id}/cancel are not counted.
+// the tenant Gateway accepted that has a path match for /v1/batches. The policy counts
+// POST /v1/batches and POST /v1/files against one limit per user; listing, polling,
+// downloads and POST /v1/batches/{id}/cancel are not counted.
 //
 // The policy targets the route, not the Gateway, for two reasons. A Gateway-level
 // RateLimitPolicy is effective on every route without one of its own, so Kuadrant copies
@@ -68,7 +68,6 @@ const (
 	batchCreationLimitName         = "creation-per-user"
 	batchCreationLimitComponent    = "batch-creation-limit"
 	labelComponent                 = "app.kubernetes.io/component"
-	rateLimitPolicyCRD             = "ratelimitpolicies.kuadrant.io"
 
 	// The default when MaasTenantConfig spec.batch.creationRateLimit is unset.
 	defaultBatchCreationLimit  = 20
@@ -83,55 +82,32 @@ func batchCreationRate(tenant *maasv1alpha1.MaasTenantConfig) maasv1alpha1.Batch
 	return maasv1alpha1.BatchCreationRateLimit{Limit: defaultBatchCreationLimit, Window: defaultBatchCreationWindow}
 }
 
-// routeServesBatchJobs reports whether a POST /v1/batches can match one of the route's
-// rules. Header and query conditions are ignored: they narrow a match, they do not move
-// it to another path. A route that serves only /v1/files is not a Batch API route.
-func routeServesBatchJobs(route *gatewayapiv1.HTTPRoute) bool {
+// isBatchRoute reports whether the route names /v1/batches in a path match, as an exact
+// path or as a prefix. A match without a path does not count, nor does a wider prefix:
+// every model route has a rule that matches on the X-Gateway-Model-Name header alone, and
+// that rule takes any path. A route for /v1/files alone may be another Files API.
+func isBatchRoute(route *gatewayapiv1.HTTPRoute) bool {
 	for _, rule := range route.Spec.Rules {
-		if len(rule.Matches) == 0 {
-			return true // a rule without matches takes every request
-		}
 		for _, match := range rule.Matches {
+			if match.Path == nil || match.Path.Value == nil {
+				continue
+			}
 			if match.Method != nil && *match.Method != gatewayapiv1.HTTPMethodPost {
 				continue
 			}
-			if pathMatchCovers(match.Path, batchJobsPath) {
+			path := *match.Path.Value
+			// PathPrefix is the default match type, and it ignores a trailing slash.
+			if match.Path.Type == nil || *match.Path.Type == gatewayapiv1.PathMatchPathPrefix {
+				path = strings.TrimSuffix(path, "/")
+			} else if *match.Path.Type != gatewayapiv1.PathMatchExact {
+				continue
+			}
+			if path == batchJobsPath {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-// pathMatchCovers reports whether a Gateway API path match accepts path.
-func pathMatchCovers(match *gatewayapiv1.HTTPPathMatch, path string) bool {
-	if match == nil || match.Value == nil {
-		return true // the default is PathPrefix "/"
-	}
-	matchType := gatewayapiv1.PathMatchPathPrefix
-	if match.Type != nil {
-		matchType = *match.Type
-	}
-	switch matchType {
-	case gatewayapiv1.PathMatchExact:
-		return *match.Value == path
-	case gatewayapiv1.PathMatchPathPrefix:
-		prefix := strings.TrimSuffix(*match.Value, "/")
-		return path == prefix || strings.HasPrefix(path, prefix+"/")
-	default:
-		// RegularExpression is implementation-specific. Istio matches the whole path
-		// with RE2, the syntax Go implements.
-		matched, err := regexp.MatchString("^(?:"+*match.Value+")$", path)
-		return err == nil && matched
-	}
-}
-
-// routeReferencesGateway reports whether the route has a parentRef to the Gateway.
-func routeReferencesGateway(route *gatewayapiv1.HTTPRoute, gateway maasv1alpha1.TenantGatewayRef) bool {
-	want := types.NamespacedName{Namespace: gateway.Namespace, Name: gateway.Name}
-	return slices.ContainsFunc(route.Spec.ParentRefs, func(parentRef gatewayapiv1.ParentReference) bool {
-		return parentRefTargetsGateway(parentRef) && routeParentGateway(route, parentRef) == want
-	})
 }
 
 // batchCreationLimitPolicy builds a tenant's RateLimitPolicy for one Batch API route. The
@@ -171,35 +147,57 @@ func batchCreationLimitPolicy(route *gatewayapiv1.HTTPRoute, tenantID string, ra
 }
 
 // ensureBatchCreationLimits applies the tenant's creation limit to every Batch API route
-// on the tenant Gateway and removes it from routes that stopped being one. Config owns the
-// policies, as it owns the rest of the tenant platform.
+// the tenant Gateway accepted, and removes it from routes that stopped being one. Config
+// owns the policies, as it owns the rest of the tenant platform.
+//
+// The routes live in namespaces the tenant does not control, so a failure does not stop
+// the tenant reconcile: it is logged and returned as a warning for the Degraded condition.
+// One route's failure does not keep the others from their policy.
 func (r *TenantReconciler) ensureBatchCreationLimits(
 	ctx context.Context,
 	log logr.Logger,
 	tenant *maasv1alpha1.MaasTenantConfig,
 	gateway maasv1alpha1.TenantGatewayRef,
 	mcfg *maasv1alpha1.Config,
-) error {
+) string {
+	var failures []error
+	var policies []unstructured.Unstructured
 	var routes gatewayapiv1.HTTPRouteList
-	if err := r.List(ctx, &routes); err != nil {
-		return fmt.Errorf("list HTTPRoutes for the batch creation limit: %w", err)
-	}
 	tenantID, err := tenantreconcile.TenantIdentifierFor(tenant)
+	if err == nil {
+		err = r.List(ctx, &routes)
+	}
 	if err != nil {
-		return err
+		// Without the routes nothing says which policies to keep.
+		log.Error(err, "failed to reconcile batch creation limits")
+		return "batch creation limit not applied: " + err.Error()
 	}
 	rate := batchCreationRate(tenant)
-	var policies []unstructured.Unstructured
+	tenantGateway := types.NamespacedName{Namespace: gateway.Namespace, Name: gateway.Name}
 	for i := range routes.Items {
 		route := &routes.Items[i]
-		if route.DeletionTimestamp.IsZero() && routeReferencesGateway(route, gateway) && routeServesBatchJobs(route) {
-			policies = append(policies, batchCreationLimitPolicy(route, tenantID, rate))
+		if !route.DeletionTimestamp.IsZero() || !isBatchRoute(route) || !acceptedRouteParents(route).Has(tenantGateway) {
+			continue
+		}
+		policy := batchCreationLimitPolicy(route, tenantID, rate)
+		// A policy that could not be applied is still wanted, so it is not deleted below.
+		policies = append(policies, policy)
+		if err := tenantreconcile.ApplyRendered(ctx, r.Client, r.Scheme, tenant, r.appNamespaceForTenant(), mcfg, []unstructured.Unstructured{policy}); err != nil {
+			failures = append(failures, err)
 		}
 	}
-	if err := tenantreconcile.ApplyRendered(ctx, r.Client, r.Scheme, tenant, r.appNamespaceForTenant(), mcfg, policies); err != nil {
-		return fmt.Errorf("apply the batch creation limit: %w", err)
+	if err := r.deleteBatchCreationLimits(ctx, log, tenant, policies); err != nil {
+		failures = append(failures, err)
 	}
-	return r.deleteBatchCreationLimits(ctx, log, tenant, policies)
+	if len(failures) == 0 {
+		return ""
+	}
+	log.Error(errors.Join(failures...), "failed to reconcile batch creation limits")
+	messages := make([]string, 0, len(failures))
+	for _, failure := range failures {
+		messages = append(messages, failure.Error())
+	}
+	return "batch creation limit not applied: " + strings.Join(messages, "; ")
 }
 
 // deleteBatchCreationLimits deletes the tenant's batch creation limit policies other than

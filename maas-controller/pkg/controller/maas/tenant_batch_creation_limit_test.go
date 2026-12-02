@@ -3,6 +3,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -37,17 +39,48 @@ func pathMatch(matchType gatewayapiv1.PathMatchType, value string) gatewayapiv1.
 	return gatewayapiv1.HTTPRouteMatch{Path: &gatewayapiv1.HTTPPathMatch{Type: &matchType, Value: &value}}
 }
 
-// batchTestRoute is an HTTPRoute attached to the test tenant Gateway from another namespace.
+// modelHeaderMatch is the match ExternalModel routes have for body-based routing: the
+// model header alone, with no path.
+func modelHeaderMatch() gatewayapiv1.HTTPRouteMatch {
+	return gatewayapiv1.HTTPRouteMatch{Headers: []gatewayapiv1.HTTPHeaderMatch{{Name: "X-Gateway-Model-Name", Value: "llm/model-a"}}}
+}
+
+func withModelHeader(match gatewayapiv1.HTTPRouteMatch) gatewayapiv1.HTTPRouteMatch {
+	match.Headers = modelHeaderMatch().Headers
+	return match
+}
+
+func gatewayParentRef(name string) gatewayapiv1.ParentReference {
+	return gatewayapiv1.ParentReference{
+		Name:      gatewayapiv1.ObjectName(name),
+		Namespace: ptr.To(gatewayapiv1.Namespace(testTenantGatewayNamespace)),
+	}
+}
+
+// batchTestRoute is an HTTPRoute the test tenant Gateway accepted, in another namespace.
 func batchTestRoute(namespace, name string, matches ...gatewayapiv1.HTTPRouteMatch) *gatewayapiv1.HTTPRoute {
-	return &gatewayapiv1.HTTPRoute{
+	route := &gatewayapiv1.HTTPRoute{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
 		Spec: gatewayapiv1.HTTPRouteSpec{
-			CommonRouteSpec: gatewayapiv1.CommonRouteSpec{ParentRefs: []gatewayapiv1.ParentReference{{
-				Name:      gatewayapiv1.ObjectName(testTenantGatewayName),
-				Namespace: ptr.To(gatewayapiv1.Namespace(testTenantGatewayNamespace)),
-			}}},
-			Rules: []gatewayapiv1.HTTPRouteRule{{Matches: matches}},
+			CommonRouteSpec: gatewayapiv1.CommonRouteSpec{ParentRefs: []gatewayapiv1.ParentReference{gatewayParentRef(testTenantGatewayName)}},
+			Rules:           []gatewayapiv1.HTTPRouteRule{{Matches: matches}},
 		},
+	}
+	setRouteAccepted(route, metav1.ConditionTrue)
+	return route
+}
+
+// setRouteAccepted reports the Accepted condition for every parent of the route.
+func setRouteAccepted(route *gatewayapiv1.HTTPRoute, status metav1.ConditionStatus) {
+	route.Status.Parents = nil
+	for _, parentRef := range route.Spec.ParentRefs {
+		route.Status.Parents = append(route.Status.Parents, gatewayapiv1.RouteParentStatus{
+			ParentRef:      parentRef,
+			ControllerName: "openshift.io/gateway-controller/v1",
+			Conditions: []metav1.Condition{{
+				Type: string(gatewayapiv1.RouteConditionAccepted), Status: status, Reason: "Test", LastTransitionTime: metav1.Now(),
+			}},
+		})
 	}
 }
 
@@ -58,13 +91,14 @@ func batchGatewayRoute(namespace, name string) *gatewayapiv1.HTTPRoute {
 		pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/files"))
 }
 
-func TestRouteServesBatchJobs(t *testing.T) {
+func TestIsBatchRoute(t *testing.T) {
 	get := gatewayapiv1.HTTPMethodGet
 	post := gatewayapiv1.HTTPMethodPost
 	withMethod := func(match gatewayapiv1.HTTPRouteMatch, method *gatewayapiv1.HTTPMethod) gatewayapiv1.HTTPRouteMatch {
 		match.Method = method
 		return match
 	}
+	batches := "/v1/batches"
 	cases := []struct {
 		name    string
 		matches []gatewayapiv1.HTTPRouteMatch
@@ -72,35 +106,44 @@ func TestRouteServesBatchJobs(t *testing.T) {
 	}{
 		{"the batch-gateway route", batchGatewayRoute("ns", "r").Spec.Rules[0].Matches, true},
 		{"exact /v1/batches", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchExact, "/v1/batches")}, true},
+		// Gateway API: a PathPrefix match ignores a trailing slash.
 		{"prefix with a trailing slash", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/batches/")}, true},
-		{"a wider prefix", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1")}, true},
-		{"the root prefix", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/")}, true},
-		{"a match without a path", []gatewayapiv1.HTTPRouteMatch{{}}, true},
-		{"a rule without matches", nil, true},
-		{"a regular expression that takes the path", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchRegularExpression, "/v1/(batches|files)(/.*)?")}, true},
+		{"a path without a type is a prefix", []gatewayapiv1.HTTPRouteMatch{{Path: &gatewayapiv1.HTTPPathMatch{Value: &batches}}}, true},
 		{"POST only", []gatewayapiv1.HTTPRouteMatch{withMethod(pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/batches"), &post)}, true},
-		// The prefix match is by path element, so these are other paths.
-		{"a path that only shares the prefix", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/batch")}, false},
+		{"with a header condition", []gatewayapiv1.HTTPRouteMatch{withModelHeader(pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/batches"))}, true},
+
+		// The model routes of the platform: each has a rule on the model header alone
+		// that takes any path, written with PathPrefix "/" or with no path at all.
+		{"an LLMInferenceService route", []gatewayapiv1.HTTPRouteMatch{
+			pathMatch(gatewayapiv1.PathMatchPathPrefix, "/llm/model-a/v1/chat/completions"),
+			withModelHeader(pathMatch(gatewayapiv1.PathMatchExact, "/v1/chat/completions")),
+			withModelHeader(pathMatch(gatewayapiv1.PathMatchPathPrefix, "/")),
+		}, false},
+		{"an ExternalModel route", []gatewayapiv1.HTTPRouteMatch{
+			pathMatch(gatewayapiv1.PathMatchPathPrefix, "/llm/model-a"),
+			modelHeaderMatch(),
+		}, false},
+		{"a match without a path", []gatewayapiv1.HTTPRouteMatch{{}}, false},
+		{"a rule without matches", nil, false},
+		{"the root prefix", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/")}, false},
+		{"a wider prefix", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1")}, false},
+		{"a path that only shares the prefix", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/batchesx")}, false},
 		{"a longer path", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/batches/batch_abc")}, false},
-		{"exact on another path", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchExact, "/v1/batches/")}, false},
+		// An Exact match keeps the trailing slash.
+		{"exact with a trailing slash", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchExact, "/v1/batches/")}, false},
 		// A route for /v1/files alone may be another Files API, such as the AI gateway's.
 		{"files only", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/files")}, false},
-		{"a model route", []gatewayapiv1.HTTPRouteMatch{
-			pathMatch(gatewayapiv1.PathMatchPathPrefix, "/llm/model-a"),
-			pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/chat/completions"),
-		}, false},
 		{"the maas-api route", []gatewayapiv1.HTTPRouteMatch{
 			pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/models"),
 			pathMatch(gatewayapiv1.PathMatchPathPrefix, "/maas-api/v1"),
 		}, false},
 		{"GET only", []gatewayapiv1.HTTPRouteMatch{withMethod(pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/batches"), &get)}, false},
-		{"a regular expression for another path", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchRegularExpression, "/v1/batches/.+")}, false},
-		{"an invalid regular expression", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchRegularExpression, "/v1/batches(")}, false},
+		{"a regular expression", []gatewayapiv1.HTTPRouteMatch{pathMatch(gatewayapiv1.PathMatchRegularExpression, "/v1/batches")}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			g.Expect(routeServesBatchJobs(batchTestRoute("ns", "route", tc.matches...))).To(Equal(tc.want))
+			g.Expect(isBatchRoute(batchTestRoute("ns", "route", tc.matches...))).To(Equal(tc.want))
 		})
 	}
 }
@@ -137,23 +180,35 @@ func batchLimitPolicies(g Gomega, c client.Client) map[types.NamespacedName]unst
 	return policies
 }
 
+var (
+	batchTestGateway = maasv1alpha1.TenantGatewayRef{Namespace: testTenantGatewayNamespace, Name: testTenantGatewayName}
+	batchTestConfig  = &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: "config-uid"}}
+)
+
 func TestEnsureBatchCreationLimits(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
-	gateway := maasv1alpha1.TenantGatewayRef{Namespace: testTenantGatewayNamespace, Name: testTenantGatewayName}
-	mcfg := &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: "config-uid"}}
 
 	otherGateway := batchGatewayRoute("other-batch", "batch-gateway-apiserver")
 	otherGateway.Spec.ParentRefs[0].Name = "another-gateway"
+	setRouteAccepted(otherGateway, metav1.ConditionTrue)
 	// A parentRef without a namespace names a Gateway in the route's own namespace.
 	sameNamespaceGateway := batchGatewayRoute(testTenantGatewayNamespace, "local-batch")
 	sameNamespaceGateway.Spec.ParentRefs[0].Namespace = nil
+	setRouteAccepted(sameNamespaceGateway, metav1.ConditionTrue)
+	// The Gateway's allowedRoutes do not admit this namespace.
+	rejected := batchGatewayRoute("uninvited", "batch-gateway-apiserver")
+	setRouteAccepted(rejected, metav1.ConditionFalse)
+	undecided := batchGatewayRoute("new-batch", "batch-gateway-apiserver")
+	undecided.Status.Parents = nil
 
 	cl := fake.NewClientBuilder().WithScheme(batchTestScheme(t)).WithObjects(
 		batchGatewayRoute("batch-api", "batch-gateway-apiserver"),
 		sameNamespaceGateway,
 		otherGateway,
-		batchTestRoute("llm", "model-a", pathMatch(gatewayapiv1.PathMatchPathPrefix, "/llm/model-a")),
+		rejected,
+		undecided,
+		batchTestRoute("llm", "model-a", pathMatch(gatewayapiv1.PathMatchPathPrefix, "/llm/model-a"), modelHeaderMatch()),
 		batchTestRoute("files", "files-api", pathMatch(gatewayapiv1.PathMatchPathPrefix, "/v1/files")),
 		// The route of this policy is gone, and this tenant created the policy.
 		batchTestPolicy("old-batch", batchCreationLimitPolicyPrefix+"removed", batchTestTenantNamespace),
@@ -163,9 +218,9 @@ func TestEnsureBatchCreationLimits(t *testing.T) {
 	r := &TenantReconciler{Client: cl, Scheme: cl.Scheme(), TenantNamespace: batchTestTenantNamespace}
 
 	// when
-	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), batchTestTenant(nil), gateway, mcfg)).To(Succeed())
+	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), batchTestTenant(nil), batchTestGateway, batchTestConfig)).To(BeEmpty())
 
-	// then: one policy per Batch API route on the tenant Gateway, and the other tenant's.
+	// then: one policy per Batch API route the tenant Gateway accepted, and the other tenant's.
 	policies := batchLimitPolicies(g, cl)
 	batchPolicy := types.NamespacedName{Namespace: "batch-api", Name: "maas-batch-limit-batch-gateway-apiserver"}
 	g.Expect(policies).To(HaveLen(3))
@@ -184,11 +239,11 @@ func TestEnsureBatchCreationLimits(t *testing.T) {
 	}))
 	g.Expect(policy.GetLabels()).To(HaveKeyWithValue(tenantreconcile.LabelTenantNamespace, batchTestTenantNamespace))
 	g.Expect(policy.GetOwnerReferences()).To(HaveLen(1))
-	g.Expect(policy.GetOwnerReferences()[0].UID).To(Equal(mcfg.UID))
+	g.Expect(policy.GetOwnerReferences()[0].UID).To(Equal(batchTestConfig.UID))
 
 	// when the admin sets a limit
 	tenant := batchTestTenant(&maasv1alpha1.BatchCreationRateLimit{Limit: 300, Window: "1h"})
-	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), tenant, gateway, mcfg)).To(Succeed())
+	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), tenant, batchTestGateway, batchTestConfig)).To(BeEmpty())
 
 	// then
 	policy = batchLimitPolicies(g, cl)[batchPolicy]
@@ -205,28 +260,61 @@ func TestEnsureBatchCreationLimits(t *testing.T) {
 	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: "redteam-batch", Name: "maas-batch-limit-batch"}))
 }
 
+// The routes live in namespaces the tenant does not control. One that cannot take its
+// policy, here a namespace that refuses it, costs the other routes nothing and comes back
+// as a warning, not as an error that would stop the tenant reconcile.
+func TestEnsureBatchCreationLimitsSurvivesAFailingRoute(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	refuseNamespace := interceptor.Funcs{
+		Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+			if u, ok := obj.(interface{ GetNamespace() string }); ok && u.GetNamespace() == "locked" {
+				return errors.New("namespace locked refuses the policy")
+			}
+			return c.Apply(ctx, obj, opts...)
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(batchTestScheme(t)).WithInterceptorFuncs(refuseNamespace).WithObjects(
+		batchGatewayRoute("batch-api", "batch-gateway-apiserver"),
+		batchGatewayRoute("locked", "batch-gateway-apiserver"),
+		// An earlier reconcile applied the failing route's policy, and one for a route that is gone.
+		batchTestPolicy("locked", batchCreationLimitPolicyPrefix+"batch-gateway-apiserver", batchTestTenantNamespace),
+		batchTestPolicy("old-batch", batchCreationLimitPolicyPrefix+"removed", batchTestTenantNamespace),
+	).Build()
+	r := &TenantReconciler{Client: cl, Scheme: cl.Scheme(), TenantNamespace: batchTestTenantNamespace}
+
+	// when
+	warning := r.ensureBatchCreationLimits(ctx, logr.Discard(), batchTestTenant(nil), batchTestGateway, batchTestConfig)
+
+	// then
+	g.Expect(warning).To(HavePrefix("batch creation limit not applied: "))
+	g.Expect(warning).To(ContainSubstring("namespace locked refuses the policy"))
+	policies := batchLimitPolicies(g, cl)
+	g.Expect(policies).To(HaveLen(2))
+	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: "batch-api", Name: "maas-batch-limit-batch-gateway-apiserver"}))
+	// The policy that could not be re-applied is still wanted, so it stays.
+	g.Expect(policies).To(HaveKey(types.NamespacedName{Namespace: "locked", Name: "maas-batch-limit-batch-gateway-apiserver"}))
+}
+
 // A route attached to the Gateways of two tenants gets one policy from each. A policy
 // both tenants wrote would change hands on every reconcile.
 func TestEnsureBatchCreationLimitsOnRouteSharedByTenants(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
-	mcfg := &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: "config-uid"}}
 	redteamGateway := maasv1alpha1.TenantGatewayRef{Namespace: testTenantGatewayNamespace, Name: "redteam-gateway"}
 	redteam := batchTestTenant(&maasv1alpha1.BatchCreationRateLimit{Limit: 5, Window: "1m"})
 	redteam.Namespace = "ai-tenant-redteam"
 	redteam.Labels = map[string]string{tenantreconcile.LabelManagedByAITenant: "true", tenantreconcile.LabelTenantName: "redteam"}
 
 	route := batchGatewayRoute("batch-api", "shared")
-	secondParent := route.Spec.ParentRefs[0]
-	secondParent.Name = gatewayapiv1.ObjectName(redteamGateway.Name)
-	route.Spec.ParentRefs = append(route.Spec.ParentRefs, secondParent)
+	route.Spec.ParentRefs = append(route.Spec.ParentRefs, gatewayParentRef(redteamGateway.Name))
+	setRouteAccepted(route, metav1.ConditionTrue)
 	cl := fake.NewClientBuilder().WithScheme(batchTestScheme(t)).WithObjects(route).Build()
 	r := &TenantReconciler{Client: cl, Scheme: cl.Scheme(), TenantNamespace: batchTestTenantNamespace}
 
 	// when
-	defaultGateway := maasv1alpha1.TenantGatewayRef{Namespace: testTenantGatewayNamespace, Name: testTenantGatewayName}
-	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), batchTestTenant(nil), defaultGateway, mcfg)).To(Succeed())
-	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), redteam, redteamGateway, mcfg)).To(Succeed())
+	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), batchTestTenant(nil), batchTestGateway, batchTestConfig)).To(BeEmpty())
+	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), redteam, redteamGateway, batchTestConfig)).To(BeEmpty())
 
 	// then
 	policies := batchLimitPolicies(g, cl)
@@ -265,8 +353,7 @@ func TestMapHTTPRouteToMaasTenantConfigs(t *testing.T) {
 
 	// A route on the default Gateway and on a tenant Gateway, the second one twice.
 	route := batchGatewayRoute("batch-api", "batch-gateway-apiserver")
-	tenantGateway := route.Spec.ParentRefs[0]
-	tenantGateway.Name = "redteam-gateway"
+	tenantGateway := gatewayParentRef("redteam-gateway")
 	service := gatewayapiv1.ParentReference{Kind: ptr.To(gatewayapiv1.Kind("Service")), Name: "mesh"}
 	route.Spec.ParentRefs = append(route.Spec.ParentRefs, tenantGateway, tenantGateway, service)
 
@@ -280,7 +367,7 @@ func TestBatchRouteChanged(t *testing.T) {
 	g := NewWithT(t)
 	changed := batchRouteChanged()
 	batch := batchGatewayRoute("batch-api", "batch-gateway-apiserver")
-	model := batchTestRoute("llm", "model-a", pathMatch(gatewayapiv1.PathMatchPathPrefix, "/llm/model-a"))
+	model := batchTestRoute("llm", "model-a", pathMatch(gatewayapiv1.PathMatchPathPrefix, "/llm/model-a"), modelHeaderMatch())
 	edited := func(route *gatewayapiv1.HTTPRoute) *gatewayapiv1.HTTPRoute {
 		route = route.DeepCopy()
 		route.Generation++
@@ -291,11 +378,22 @@ func TestBatchRouteChanged(t *testing.T) {
 	g.Expect(changed.Create(event.CreateEvent{Object: model})).To(BeFalse())
 	g.Expect(changed.Delete(event.DeleteEvent{Object: batch})).To(BeTrue())
 	g.Expect(changed.Delete(event.DeleteEvent{Object: model})).To(BeFalse())
-	// A status update keeps the generation.
-	g.Expect(changed.Update(event.UpdateEvent{ObjectOld: batch, ObjectNew: batch.DeepCopy()})).To(BeFalse())
 	g.Expect(changed.Update(event.UpdateEvent{ObjectOld: batch, ObjectNew: edited(batch)})).To(BeTrue())
-	// A route that stops or starts serving the Batch API.
+	// A route that stops or starts being a Batch API route.
 	g.Expect(changed.Update(event.UpdateEvent{ObjectOld: batch, ObjectNew: edited(model)})).To(BeTrue())
 	g.Expect(changed.Update(event.UpdateEvent{ObjectOld: model, ObjectNew: edited(batch)})).To(BeTrue())
 	g.Expect(changed.Update(event.UpdateEvent{ObjectOld: model, ObjectNew: edited(model)})).To(BeFalse())
+
+	// The Gateway accepting the route is a status update that matters.
+	pending := batch.DeepCopy()
+	pending.Status.Parents = nil
+	g.Expect(changed.Update(event.UpdateEvent{ObjectOld: pending, ObjectNew: batch})).To(BeTrue())
+	// Other status updates are not, such as the condition Kuadrant adds for a policy.
+	affected := batch.DeepCopy()
+	affected.Status.Parents = append(affected.Status.Parents, gatewayapiv1.RouteParentStatus{
+		ParentRef:      affected.Spec.ParentRefs[0],
+		ControllerName: "kuadrant.io/policy-controller",
+		Conditions:     []metav1.Condition{{Type: "kuadrant.io/RateLimitPolicyAffected", Status: metav1.ConditionTrue, Reason: "Accepted"}},
+	})
+	g.Expect(changed.Update(event.UpdateEvent{ObjectOld: batch, ObjectNew: affected})).To(BeFalse())
 }

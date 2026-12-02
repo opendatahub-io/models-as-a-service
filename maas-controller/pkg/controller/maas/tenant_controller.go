@@ -35,7 +35,6 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -471,16 +470,6 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// No dynamic watch for Authentication CRD: it ships with OpenShift itself,
 	// so it is either present at boot (OCP) or will never appear (xKS).
 
-	// Kuadrant may be installed after this controller starts.
-	batchCreationLimits := func() source.Source { return r.batchCreationLimitSource(mgr.GetCache()) }
-	if crdExists(ctx, mgr.GetAPIReader(), rateLimitPolicyCRD) {
-		if err := c.Watch(batchCreationLimits()); err != nil {
-			return fmt.Errorf("failed to watch batch creation limit policies: %w", err)
-		}
-	} else if err := registerWatchWhenCRDAppears(c, mgr, rateLimitPolicyCRD, batchCreationLimits); err != nil {
-		return fmt.Errorf("failed to register CRD watcher for RateLimitPolicy: %w", err)
-	}
-
 	if !dsciExists {
 		if err := registerWatchWhenCRDAppears(c, mgr, dsciCRD, func() source.Source {
 			dsci := &unstructured.Unstructured{}
@@ -504,20 +493,26 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // batchRouteChanged passes HTTPRoute events that can add or remove a Batch API route. An
-// update passes when either side serves the Batch API, so a route that stops doing so
-// loses its policy. Status updates do not change the generation.
+// update passes when either side is one, so a route that stops being one loses its
+// policy, and only when its spec or the Gateways that accept it changed: other status
+// updates, such as the conditions Kuadrant writes, change neither.
 func batchRouteChanged() predicate.Predicate {
-	servesBatchJobs := func(obj client.Object) bool {
+	batchRoute := func(obj client.Object) (*gatewayapiv1.HTTPRoute, bool) {
 		route, ok := obj.(*gatewayapiv1.HTTPRoute)
-		return ok && routeServesBatchJobs(route)
+		return route, ok && isBatchRoute(route)
 	}
 	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { return servesBatchJobs(e.Object) },
+		CreateFunc: func(e event.CreateEvent) bool { _, ok := batchRoute(e.Object); return ok },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() &&
-				(servesBatchJobs(e.ObjectOld) || servesBatchJobs(e.ObjectNew))
+			oldRoute, wasBatch := batchRoute(e.ObjectOld)
+			newRoute, isBatch := batchRoute(e.ObjectNew)
+			if !wasBatch && !isBatch {
+				return false
+			}
+			return oldRoute.GetGeneration() != newRoute.GetGeneration() ||
+				!acceptedRouteParents(oldRoute).Equal(acceptedRouteParents(newRoute))
 		},
-		DeleteFunc:  func(e event.DeleteEvent) bool { return servesBatchJobs(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { _, ok := batchRoute(e.Object); return ok },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }
@@ -540,23 +535,6 @@ func (r *TenantReconciler) mapHTTPRouteToMaasTenantConfigs(ctx context.Context, 
 		}
 	}
 	return requests
-}
-
-// batchCreationLimitSource watches the policies ensureBatchCreationLimits generated, so
-// one that is deleted or edited by hand is put back. Status updates do not change the
-// generation.
-func (r *TenantReconciler) batchCreationLimitSource(c cache.Cache) source.Source {
-	policy := &unstructured.Unstructured{}
-	policy.SetGroupVersionKind(tenantreconcile.GVKRateLimitPolicy)
-	return source.Kind(c, policy,
-		handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, obj *unstructured.Unstructured) []reconcile.Request {
-			return r.enqueueLabeledTenant(ctx, obj)
-		}),
-		predicate.NewTypedPredicateFuncs(func(obj *unstructured.Unstructured) bool {
-			return obj.GetLabels()[labelComponent] == batchCreationLimitComponent
-		}),
-		predicate.TypedGenerationChangedPredicate[*unstructured.Unstructured]{},
-	)
 }
 
 // mapGatewayToMaasTenantConfigs re-renders every tenant whose resolved Gateway
