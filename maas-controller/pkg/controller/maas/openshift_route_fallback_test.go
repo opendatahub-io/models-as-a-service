@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"knative.dev/pkg/apis"
 	duckv1 "knative.dev/pkg/apis/duck/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -35,6 +36,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 )
 
 func TestLLMISvcGetModelEndpointFallsBackToOpenShiftRoute(t *testing.T) {
@@ -341,6 +344,133 @@ func TestGatewayServiceSelectorChangeTriggersWatch(t *testing.T) {
 	})
 	if !changed {
 		t.Fatal("gatewayResourceChangedForModelRef().Update() = false, want true for selector change")
+	}
+}
+
+func TestReadyModelEndpointRefreshesAfterOpenShiftRouteChanges(t *testing.T) {
+	ctx := t.Context()
+	const (
+		modelName   = "ready-model"
+		llmisvcName = "ready-provider"
+		namespace   = "default"
+	)
+
+	model := newMaaSModelRefForLLMISvc(modelName, namespace, llmisvcName)
+	llmisvc := newReadyLLMISvc(llmisvcName, namespace, []duckv1.Addressable{{
+		Name: strPtr("gateway-external"),
+		URL:  mustParseURL("https://maas-default-gateway.openshift-ingress.svc.cluster.local"),
+	}})
+	llmisvc.Status.Conditions = duckv1.Conditions{{Type: apis.ConditionReady, Status: corev1.ConditionTrue}}
+	route := newLLMISvcRoute(llmisvcName, namespace)
+	route.Spec.Hostnames = nil
+	gateway := newGatewayWithStatusAddress(
+		testGatewayName, testGatewayNamespace, "maas-default-gateway.openshift-ingress.svc.cluster.local")
+	service := newGatewayService("tenant-gateway-service", testGatewayNamespace, testGatewayName)
+	openShiftRoute := newAdmittedRoute(
+		"tenant-gateway-route", testGatewayNamespace, "maas.apps.example.com", service.Name, true)
+	openShiftRoute.Labels[gatewayNameLabel] = testGatewayName
+	openShiftRoute.Status.Ingress = nil
+
+	subscription := newMaaSSubscription("sub1", "admin-ns", "team-a", modelName, 100)
+	subscription.Spec.ModelRefs[0].Namespace = namespace
+	authPolicy := newMaaSAuthPolicy("auth1", "admin-ns", "team-a",
+		maasv1alpha1.ModelRef{Name: modelName, Namespace: namespace})
+
+	reconciler, client := newTestReconcilerWithMapper(
+		model, llmisvc, route, gateway, service, openShiftRoute, subscription, authPolicy)
+	request := reconcile.Request{
+		NamespacedName: types.NamespacedName{Name: modelName, Namespace: namespace},
+	}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("Reconcile (Route not admitted): %v", err)
+	}
+	currentModel := &maasv1alpha1.MaaSModelRef{}
+	if err := client.Get(ctx, request.NamespacedName, currentModel); err != nil {
+		t.Fatalf("Get model (Route not admitted): %v", err)
+	}
+	if currentModel.Status.Phase != "Ready" {
+		t.Fatalf("Phase (Route not admitted) = %q, want Ready", currentModel.Status.Phase)
+	}
+	wantClusterLocal := "https://maas-default-gateway.openshift-ingress.svc.cluster.local/ready-model"
+	if currentModel.Status.Endpoint != wantClusterLocal {
+		t.Fatalf("Endpoint (Route not admitted) = %q, want %q", currentModel.Status.Endpoint, wantClusterLocal)
+	}
+
+	currentRoute := &routv1.Route{}
+	if err := client.Get(ctx, types.NamespacedName{
+		Name:      openShiftRoute.Name,
+		Namespace: openShiftRoute.Namespace,
+	}, currentRoute); err != nil {
+		t.Fatalf("Get OpenShift Route: %v", err)
+	}
+	currentRoute.Status.Ingress = []routv1.RouteIngress{{
+		Host: "maas.apps.example.com",
+		Conditions: []routv1.RouteIngressCondition{{
+			Type:   routv1.RouteAdmitted,
+			Status: corev1.ConditionTrue,
+		}},
+	}}
+	if err := client.Update(ctx, currentRoute); err != nil {
+		t.Fatalf("Update OpenShift Route to admitted: %v", err)
+	}
+	updatedRoute := &routv1.Route{}
+	if err := client.Get(ctx, types.NamespacedName{
+		Name:      openShiftRoute.Name,
+		Namespace: openShiftRoute.Namespace,
+	}, updatedRoute); err != nil {
+		t.Fatalf("Get updated OpenShift Route: %v", err)
+	}
+	if len(updatedRoute.Status.Ingress) == 0 {
+		t.Fatal("OpenShift Route status was not persisted")
+	}
+	routeEndpoint, found, err := reconciler.openShiftRouteEndpoint(
+		ctx, zap.New(zap.UseDevMode(true)), testGatewayName, testGatewayNamespace)
+	if err != nil {
+		t.Fatalf("openShiftRouteEndpoint after admission: %v", err)
+	}
+	if !found || routeEndpoint.Host != "maas.apps.example.com" {
+		t.Fatalf("openShiftRouteEndpoint after admission = (%+v, %t), want maas.apps.example.com", routeEndpoint, found)
+	}
+
+	requests := reconciler.mapGatewayResourceToMaaSModelRefs(ctx, currentRoute)
+	if len(requests) != 1 || requests[0] != request {
+		t.Fatalf("mapGatewayResourceToMaaSModelRefs() = %v, want [%v]", requests, request)
+	}
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("Reconcile (Route admitted): %v", err)
+	}
+	if err := client.Get(ctx, request.NamespacedName, currentModel); err != nil {
+		t.Fatalf("Get model (Route admitted): %v", err)
+	}
+	if currentModel.Status.Endpoint != "https://maas.apps.example.com/ready-model" {
+		t.Fatalf("Endpoint (Route admitted) = %q, want %q",
+			currentModel.Status.Endpoint, "https://maas.apps.example.com/ready-model")
+	}
+
+	currentRoute.Status.Ingress[0].Host = "new-maas.apps.example.com"
+	if err := client.Update(ctx, currentRoute); err != nil {
+		t.Fatalf("Update OpenShift Route host: %v", err)
+	}
+	if !openShiftRouteChangedForModelRef().Update(event.TypedUpdateEvent[*routv1.Route]{
+		ObjectOld: updatedRoute,
+		ObjectNew: currentRoute,
+	}) {
+		t.Fatal("openShiftRouteChangedForModelRef().Update() = false, want true for host-only change")
+	}
+	requests = reconciler.mapGatewayResourceToMaaSModelRefs(ctx, currentRoute)
+	if len(requests) != 1 || requests[0] != request {
+		t.Fatalf("mapGatewayResourceToMaaSModelRefs() after host change = %v, want [%v]", requests, request)
+	}
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("Reconcile (Route host changed): %v", err)
+	}
+	if err := client.Get(ctx, request.NamespacedName, currentModel); err != nil {
+		t.Fatalf("Get model (Route host changed): %v", err)
+	}
+	if currentModel.Status.Endpoint != "https://new-maas.apps.example.com/ready-model" {
+		t.Fatalf("Endpoint (Route host changed) = %q, want %q",
+			currentModel.Status.Endpoint, "https://new-maas.apps.example.com/ready-model")
 	}
 }
 
