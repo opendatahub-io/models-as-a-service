@@ -221,6 +221,10 @@ const (
 	ConditionDeploymentsAvailable       = "DeploymentsAvailable"
 	ConditionTypeDegraded               = "Degraded"
 	ReadyConditionType                  = "Ready"
+
+	// ConditionTypeIPPResponseModesApplied reports the ipp response modes of the tenant's
+	// payload-processing EnvoyFilter. It is informational: Ready, Degraded and the phase ignore it.
+	ConditionTypeIPPResponseModesApplied = "IPPResponseModesApplied"
 )
 
 // maasAPIDashboardDeploymentLabelValues lists deployment labels for pods that call maas-api

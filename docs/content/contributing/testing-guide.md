@@ -76,7 +76,7 @@ Tests are organized into **xdist groups** for parallel execution. All tests in a
 | `tenant_ipp_ext_*` | `test_tenant_external_model_*.py` (one group per file, e.g. `tenant_ipp_ext_attach`) | AGC/Praxis external models on tenant gateways (pass 1; split for wall clock) |
 | `tenant_ipp_extproc_*` | `test_praxis_extproc_restart.py`, `test_praxis_extproc_secret_rotation.py` | Praxis extproc lifecycle |
 | `tenant_auto_resolve` | `test_tenant_auto_resolve.py` | MaaSModelRef tenant auto-resolution from gateway parentRef |
-| `inference_priority` | `test_inference_priority.py`, `test_pool_payload_fidelity.py` | Pool-backed models on the default gateway: subscription `inferencePriority` / InferenceObjective, payload fidelity through the EPP (`serial`) |
+| `inference_priority` | `test_inference_priority.py`, `test_pool_payload_fidelity.py`, `test_tenant_ipp_payload_fidelity.py` | Pool-backed models: subscription `inferencePriority` / InferenceObjective and payload fidelity through the EPP on the default gateway, and payload fidelity on a tenant gateway served by the IPP (`serial`; the tenant module also `legacy_ipp_pass2b`) |
 | `echo_io` | `test_echo_large_io.py` | Large payload echo (`serial`) |
 | `large_io` | `test_large_io.py` | Large payload streaming inference (~3.2MB prompt / ~145MB SSE, gated by `E2E_LARGE_IO=1`); validates WASM/ext_proc/Envoy buffer limits and progressive SSE delivery on the streaming path (`serial`) |
 | `external` | `test_external_oidc.py`, `test_external_model_routing.py`, Grid governance modules | Externally gated OIDC/routing/admin tests |
@@ -225,7 +225,7 @@ does not identify the model route. SSE parsing is centralized in
 
 1. **Pass 1**: `-m "not serial and not serial_exclusive and not legacy_ipp and not legacy_ipp_pass2b"`
 2. **Pass 2a (`serial_exclusive`)**: `-m "serial_exclusive and not legacy_ipp"`
-3. **Pass 2b (serial)**: `-m "((serial and not legacy_ipp) or legacy_ipp_pass2b) and not serial_exclusive"` — includes `test_per_tenant_ipp_isolation` after parallel work. Full legacy IPP catalog (`test_external_models`, `test_gateway_filter_chain`) stays **`legacy_ipp` opt-in** only.
+3. **Pass 2b (serial)**: `-m "((serial and not legacy_ipp) or legacy_ipp_pass2b) and not serial_exclusive"` — includes `test_per_tenant_ipp_isolation` and `test_tenant_ipp_payload_fidelity` after parallel work. Full legacy IPP catalog (`test_external_models`, `test_gateway_filter_chain`) stays **`legacy_ipp` opt-in** only.
 
 Set `E2E_PARALLEL_WORKERS=1` to disable xdist on pass 1 while keeping the serial/non-serial split (useful for debugging on shared clusters). Pass `./run_e2e_tests.sh --serial-only` only when intentionally limiting the run to serial mutators.
 
@@ -251,7 +251,7 @@ When adding a new test file, assign it to a group using these criteria (in prior
 
 3. **Read-only tests go in `readonly`**: Tests that only read cluster state (no creates, no deletes, no patches) belong in the `readonly` group. This group finishes fast and never conflicts with other groups.
 
-4. **Self-managing tenant tests** use `mt_lc_*`, `tenant_iso_*`, `tenant_inference`, or `tenant_ipp_ext_*` groups. Legacy per-tenant IPP isolation (`test_per_tenant_ipp_isolation.py`) uses `legacy_ipp_pass2b` and runs in serial pass 2b, not pass 1.
+4. **Self-managing tenant tests** use `mt_lc_*`, `tenant_iso_*`, `tenant_inference`, or `tenant_ipp_ext_*` groups. Legacy per-tenant IPP modules (`test_per_tenant_ipp_isolation.py`, `test_tenant_ipp_payload_fidelity.py`) use `legacy_ipp_pass2b` and run in serial pass 2b, not pass 1.
 
 5. **Externally-gated tests go in `external`**: Tests that require external infrastructure (Keycloak OIDC, external endpoints) and use `pytest.mark.skipif` to self-gate belong in the `external` group.
 
