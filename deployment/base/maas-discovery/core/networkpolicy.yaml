@@ -4,6 +4,9 @@
 # - podSelector: Restricted to maas-discovery pods only (not all namespace pods)
 # - 9090: Metrics scrapes from the platform monitoring namespace only,
 #   mirroring maas-api-allow-monitoring (deployment/base/maas-api/monitoring).
+#   The default below matches the shipped --monitoring-namespace default
+#   (opendatahub); maas-controller patches it at render time to the
+#   configured monitoring namespace (redhat-ods-monitoring on managed OCP).
 # - 8443: nothing may reach the tenant API yet. Public exposure via the
 #   data-science-gateway lands with RHAI-136567, which must add the
 #   Istio-managed gateway pods in openshift-ingress to this policy.
@@ -27,7 +30,7 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: redhat-ods-monitoring
+              kubernetes.io/metadata.name: opendatahub
       ports:
         - protocol: TCP
           port: 9090
