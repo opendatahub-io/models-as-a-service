@@ -1,6 +1,7 @@
 package models_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -174,7 +175,7 @@ func TestMaasModelRefToModel_ExternalModelIDFallsBackToCRName(t *testing.T) {
 	}
 }
 
-// Tests for GetSupportedRateLimitTypes mapping function
+// Tests for GetSupportedRateLimitTypes mapping function.
 func TestGetSupportedRateLimitTypes_ChatCompletions(t *testing.T) {
 	caps := []string{"chat-completions"}
 	got := models.GetSupportedRateLimitTypes(caps)
@@ -238,7 +239,7 @@ func TestGetSupportedRateLimitTypes_Unknown(t *testing.T) {
 	}
 }
 
-// Tests for model details integration with model capabilities
+// Tests for model details integration with model capabilities.
 func TestMaasModelRefToModel_SupportedRateLimitTypesFromChatCapability(t *testing.T) {
 	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
 	u.SetAnnotations(map[string]string{
@@ -405,15 +406,7 @@ func TestGetSupportedRateLimitTypes_CanonicalCapabilityValues(t *testing.T) {
 	}
 }
 
-// stringSlicesEqual compares two string slices for equality
+// stringSlicesEqual reports whether two string slices are element-wise equal.
 func stringSlicesEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(a, b)
 }
