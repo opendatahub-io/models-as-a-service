@@ -164,6 +164,83 @@ func requeueWhileBackendNotReady(runtimeReady bool) ctrl.Result {
 	return ctrl.Result{RequeueAfter: backendNotReadyRequeueInterval}
 }
 
+func (r *MaaSModelRefReconciler) preserveStatusOnOpenShiftRouteLookupFailure(
+	ctx context.Context,
+	model *maasv1alpha1.MaaSModelRef,
+	statusSnapshot *maasv1alpha1.MaaSModelStatus,
+	lookupErr error,
+	previousStatus metav1.ConditionStatus,
+	previousStatusExisted bool,
+) error {
+	model.Status = *statusSnapshot.DeepCopy()
+	setOpenShiftRouteLookupCondition(
+		model,
+		metav1.ConditionFalse,
+		maasv1alpha1.ReasonGetFailed,
+		lookupErr.Error(),
+	)
+	r.emitOpenShiftRouteLookupEvent(model, previousStatus, previousStatusExisted)
+	if equality.Semantic.DeepEqual(*statusSnapshot, model.Status) {
+		return nil
+	}
+	return r.Status().Update(ctx, model)
+}
+
+func setOpenShiftRouteLookupCondition(
+	model *maasv1alpha1.MaaSModelRef,
+	status metav1.ConditionStatus,
+	reason maasv1alpha1.ConditionReason,
+	message string,
+) (previousStatus metav1.ConditionStatus, existed bool) {
+	previous := apimeta.FindStatusCondition(model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if previous != nil {
+		previousStatus = previous.Status
+		existed = true
+	}
+	apimeta.SetStatusCondition(&model.Status.Conditions, metav1.Condition{
+		Type:               maasv1alpha1.ConditionOpenShiftRouteLookupReady,
+		Status:             status,
+		Reason:             string(reason),
+		Message:            message,
+		ObservedGeneration: model.GetGeneration(),
+	})
+	return previousStatus, existed
+}
+
+func openShiftRouteLookupStatus(
+	model *maasv1alpha1.MaaSModelRef,
+) (metav1.ConditionStatus, bool) {
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if condition == nil {
+		return metav1.ConditionUnknown, false
+	}
+	return condition.Status, true
+}
+
+func (r *MaaSModelRefReconciler) emitOpenShiftRouteLookupEvent(
+	model *maasv1alpha1.MaaSModelRef,
+	previousStatus metav1.ConditionStatus,
+	previousStatusExisted bool,
+) {
+	current := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if r.Recorder == nil || current == nil ||
+		previousStatusExisted && current.Status == previousStatus {
+		return
+	}
+	if current.Status == metav1.ConditionFalse {
+		r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "OpenShiftRouteLookupFailed",
+			"Reconcile", "%s", current.Message)
+		return
+	}
+	if current.Status == metav1.ConditionTrue &&
+		previousStatusExisted && previousStatus == metav1.ConditionFalse {
+		r.Recorder.Eventf(model, nil, corev1.EventTypeNormal, "OpenShiftRouteLookupRecovered",
+			"Reconcile", "OpenShift Route lookup recovered")
+	}
+}
+
 // Reconcile is part of the main kubernetes reconciliation loop
 func (r *MaaSModelRefReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	ctx = oteljson.IntoContext(ctx)
@@ -228,12 +305,29 @@ func (r *MaaSModelRefReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
+	routeLookupPreviousStatus, routeLookupStatusExisted := openShiftRouteLookupStatus(model)
+	setOpenShiftRouteLookupCondition(
+		model,
+		metav1.ConditionUnknown,
+		maasv1alpha1.ReasonUnknown,
+		"OpenShift Route lookup has not been evaluated",
+	)
 	endpoint, runtimeReady, err := handler.Status(ctx, log, model)
 	if err != nil {
 		if errors.Is(err, ErrKindNotImplemented) {
 			model.Status.Endpoint = ""
 			model.Status.Phase = "Failed"
 			return ctrl.Result{}, r.updateStatusWithReason(ctx, model, "Failed", fmt.Sprintf("kind not implemented: %s", kind), "Unsupported", statusSnapshot)
+		}
+		if errors.Is(err, errOpenShiftRouteLookup) {
+			log.Error(err, "OpenShift Route lookup failed; keeping last model status")
+			if statusErr := r.preserveStatusOnOpenShiftRouteLookupFailure(
+				ctx, model, statusSnapshot, err,
+				routeLookupPreviousStatus, routeLookupStatusExisted,
+			); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
+			return ctrl.Result{}, err
 		}
 		log.Error(err, "failed to update model status")
 		model.Status.Endpoint = ""
@@ -243,6 +337,7 @@ func (r *MaaSModelRefReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{}, err
 	}
+	r.emitOpenShiftRouteLookupEvent(model, routeLookupPreviousStatus, routeLookupStatusExisted)
 	if model.Spec.EndpointOverride != "" {
 		model.Status.Endpoint = model.Spec.EndpointOverride
 	} else {
@@ -778,15 +873,9 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// label-scoped cache. The shared manager cache must remain unrestricted
 		// for Services because other reconcilers read provider Services.
 		b = b.WatchesRawSource(source.Kind(gatewayResourceCache, &routv1.Route{},
-			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, route *routv1.Route) []reconcile.Request {
-				return r.mapGatewayResourceToMaaSModelRefs(ctx, route)
-			}),
-			openShiftRouteChangedForModelRef())).
+			gatewayResourceHandler[*routv1.Route](r), openShiftRouteChangedForModelRef())).
 			WatchesRawSource(source.Kind(gatewayResourceCache, &corev1.Service{},
-				handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, service *corev1.Service) []reconcile.Request {
-					return r.mapGatewayResourceToMaaSModelRefs(ctx, service)
-				}),
-				gatewayResourceChangedForModelRef()))
+				gatewayResourceHandler[*corev1.Service](r), gatewayResourceChangedForModelRef()))
 	}
 
 	const llmisvcCRD = "llminferenceservices.serving.kserve.io"
@@ -979,15 +1068,15 @@ func stripOpenShiftRouteSecrets(object any) (any, error) {
 
 func openShiftRouteChangedForModelRef() predicate.TypedPredicate[*routv1.Route] {
 	return predicate.Or(
-		predicate.TypedGenerationChangedPredicate[*routv1.Route]{},
 		predicate.TypedLabelChangedPredicate[*routv1.Route]{},
-		predicate.TypedFuncs[*routv1.Route]{UpdateFunc: openShiftRouteAdmissionChanged},
+		predicate.TypedFuncs[*routv1.Route]{UpdateFunc: openShiftRouteSpecOrAdmissionChanged},
 	)
 }
 
-func openShiftRouteAdmissionChanged(e event.TypedUpdateEvent[*routv1.Route]) bool {
+func openShiftRouteSpecOrAdmissionChanged(e event.TypedUpdateEvent[*routv1.Route]) bool {
 	oldRoute, newRoute := e.ObjectOld, e.ObjectNew
-	return !equality.Semantic.DeepEqual(oldRoute.Status.Ingress, newRoute.Status.Ingress)
+	return !equality.Semantic.DeepEqual(oldRoute.Spec, newRoute.Spec) ||
+		!equality.Semantic.DeepEqual(oldRoute.Status.Ingress, newRoute.Status.Ingress)
 }
 
 func gatewayResourceChangedForModelRef() predicate.TypedPredicate[*corev1.Service] {
@@ -1000,6 +1089,52 @@ func gatewayResourceChangedForModelRef() predicate.TypedPredicate[*corev1.Servic
 
 func gatewayServiceSelectorChanged(e event.TypedUpdateEvent[*corev1.Service]) bool {
 	return !equality.Semantic.DeepEqual(e.ObjectOld.Spec.Selector, e.ObjectNew.Spec.Selector)
+}
+
+func gatewayResourceHandler[T client.Object](r *MaaSModelRefReconciler) handler.TypedFuncs[T, reconcile.Request] {
+	return handler.TypedFuncs[T, reconcile.Request]{
+		CreateFunc: func(ctx context.Context, e event.TypedCreateEvent[T], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueueGatewayResourceRequests(ctx, r, e.Object, q)
+		},
+		UpdateFunc: func(ctx context.Context, e event.TypedUpdateEvent[T], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			for _, request := range r.mapGatewayResourceUpdateToMaaSModelRefs(ctx, e.ObjectOld, e.ObjectNew) {
+				q.Add(request)
+			}
+		},
+		DeleteFunc: func(ctx context.Context, e event.TypedDeleteEvent[T], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueueGatewayResourceRequests(ctx, r, e.Object, q)
+		},
+	}
+}
+
+func enqueueGatewayResourceRequests(
+	ctx context.Context,
+	r *MaaSModelRefReconciler,
+	obj client.Object,
+	q workqueue.TypedRateLimitingInterface[reconcile.Request],
+) {
+	for _, request := range r.mapGatewayResourceToMaaSModelRefs(ctx, obj) {
+		q.Add(request)
+	}
+}
+
+func (r *MaaSModelRefReconciler) mapGatewayResourceUpdateToMaaSModelRefs(
+	ctx context.Context,
+	oldObj client.Object,
+	newObj client.Object,
+) []reconcile.Request {
+	requests := make(map[reconcile.Request]struct{}, 0)
+	for _, request := range r.mapGatewayResourceToMaaSModelRefs(ctx, newObj) {
+		requests[request] = struct{}{}
+	}
+	for _, request := range r.mapGatewayResourceToMaaSModelRefs(ctx, oldObj) {
+		requests[request] = struct{}{}
+	}
+	result := make([]reconcile.Request, 0, len(requests))
+	for request := range requests {
+		result = append(result, request)
+	}
+	return result
 }
 
 func (r *MaaSModelRefReconciler) mapGatewayResourceToMaaSModelRefs(

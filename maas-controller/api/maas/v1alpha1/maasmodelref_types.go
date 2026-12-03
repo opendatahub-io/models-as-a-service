@@ -109,6 +109,8 @@ type ModelReference struct {
 //     or UIDs appear in any status field.
 //   - RuntimeReady: whether the model backend is healthy and serving, independent
 //     of governance state.
+//   - OpenShiftRouteLookupReady: whether the controller can currently resolve the
+//     Gateway's OpenShift Route endpoint.
 //   - ModelIdentityUnique: whether this model's ResolvedModelAlias collides with
 //     another MaaSModelRef in the same namespace resolving to the same tenant.
 //     False on a collision — body-based routing cannot disambiguate two
@@ -170,6 +172,8 @@ type MaaSModelStatus struct {
 	//   - Ready: overall readiness (governance + runtime).
 	//   - GovernanceAttached: active MaaSSubscription + MaaSAuthPolicy pairing exists.
 	//   - RuntimeReady: backend is healthy and serving.
+	//   - OpenShiftRouteLookupReady: whether the controller can currently resolve
+	//     the Gateway's OpenShift Route endpoint.
 	//   - ModelIdentityUnique: no other MaaSModelRef in this namespace resolves to the
 	//     same model alias and the same tenant (see MaaSModelStatus doc for details).
 	// +optional

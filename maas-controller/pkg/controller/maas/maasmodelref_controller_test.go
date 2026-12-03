@@ -19,6 +19,7 @@ package maas
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -57,15 +59,19 @@ var (
 
 // fakeHandler is a test-only BackendHandler that returns preconfigured values.
 type fakeHandler struct {
-	endpoint string
-	ready    bool
-	routeErr error
+	endpoint  string
+	ready     bool
+	routeErr  error
+	statusErr error
 }
 
 func (f *fakeHandler) ReconcileRoute(_ context.Context, _ logr.Logger, _ *maasv1alpha1.MaaSModelRef) error {
 	return f.routeErr
 }
 func (f *fakeHandler) Status(_ context.Context, _ logr.Logger, _ *maasv1alpha1.MaaSModelRef) (string, bool, error) {
+	if f.statusErr != nil {
+		return "", false, f.statusErr
+	}
 	return f.endpoint, f.ready, nil
 }
 func (f *fakeHandler) NotReadyReason() (maasv1alpha1.ConditionReason, string) {
@@ -183,19 +189,26 @@ func newTestReconciler(objects ...client.Object) (*MaaSModelRefReconciler, clien
 
 type failingModelRefStatusClient struct {
 	client.Client
-	err error
+	err     error
+	updated client.Object
 }
 
 func (c *failingModelRefStatusClient) Status() client.SubResourceWriter {
-	return &failingModelRefStatusWriter{SubResourceWriter: c.Client.Status(), err: c.err}
+	return &failingModelRefStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		err:               c.err,
+		updated:           &c.updated,
+	}
 }
 
 type failingModelRefStatusWriter struct {
 	client.SubResourceWriter
-	err error
+	err     error
+	updated *client.Object
 }
 
-func (w *failingModelRefStatusWriter) Update(_ context.Context, _ client.Object, _ ...client.SubResourceUpdateOption) error {
+func (w *failingModelRefStatusWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+	*w.updated = obj.DeepCopyObject().(client.Object)
 	return w.err
 }
 
@@ -230,6 +243,46 @@ func TestMaaSModelRef_ReconcileErrorPreservedOnStatusFailure(t *testing.T) {
 	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(model)})
 	if !errors.Is(err, reconcileErr) || errors.Is(err, statusErr) {
 		t.Fatalf("Reconcile error = %v, want original error %v", err, reconcileErr)
+	}
+}
+
+func TestMaaSModelRef_OpenShiftRouteLookupStatusFailurePreservesStatus(t *testing.T) {
+	const kind = "_test_route_lookup_status_failure"
+	statusErr := errors.New("status write failed")
+	lookupErr := fmt.Errorf("%w: API unavailable", errOpenShiftRouteLookup)
+	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
+		return &fakeHandler{statusErr: lookupErr}
+	}
+	defer delete(backendHandlerFactories, kind)
+
+	model := newMaaSModelRef("route-lookup-failure", "default", kind, "backend")
+	model.Generation = 1
+	model.Finalizers = []string{maasModelFinalizer}
+	model.Status.Phase = "Ready"
+	model.Status.Endpoint = "https://maas.apps.example.com/route-lookup-failure"
+	r, backing := newTestReconciler(model)
+	failingClient := &failingModelRefStatusClient{Client: backing, err: statusErr}
+	r.Client = failingClient
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(model)})
+	if !errors.Is(err, statusErr) || errors.Is(err, errOpenShiftRouteLookup) {
+		t.Fatalf("Reconcile error = %v, want status error %v", err, statusErr)
+	}
+	updated, ok := failingClient.updated.(*maasv1alpha1.MaaSModelRef)
+	if !ok {
+		t.Fatalf("status update captured %T, want *MaaSModelRef", failingClient.updated)
+	}
+	if updated.Status.Phase != "Ready" ||
+		updated.Status.Endpoint != "https://maas.apps.example.com/route-lookup-failure" {
+		t.Fatalf("preserved status = (%q, %q), want last Ready status",
+			updated.Status.Phase, updated.Status.Endpoint)
+	}
+	routeCondition := apimeta.FindStatusCondition(
+		updated.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionFalse ||
+		routeCondition.Reason != string(maasv1alpha1.ReasonGetFailed) ||
+		routeCondition.ObservedGeneration != model.Generation {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want False/GetFailed", routeCondition)
 	}
 }
 

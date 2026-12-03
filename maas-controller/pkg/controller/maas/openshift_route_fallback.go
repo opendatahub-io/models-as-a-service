@@ -18,6 +18,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -27,12 +28,17 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 )
 
 const gatewayNameLabel = "gateway.networking.k8s.io/gateway-name"
+
+var errOpenShiftRouteLookup = errors.New("OpenShift Route lookup failed")
 
 // GatewayNameLabelSelector is the label selector for the dedicated Gateway Route and Service cache.
 func GatewayNameLabelSelector() labels.Selector { //nolint:ireturn // controller-runtime cache configuration requires the interface.
@@ -51,26 +57,46 @@ type openShiftRouteEndpoint struct {
 func (r *MaaSModelRefReconciler) withOpenShiftRouteFallback(
 	ctx context.Context,
 	log logr.Logger,
+	model *maasv1alpha1.MaaSModelRef,
 	endpoint string,
 	gatewayName string,
 	gatewayNamespace string,
 ) (string, error) {
 	parsed, err := url.Parse(endpoint)
 	if err != nil {
+		setOpenShiftRouteLookupCondition(
+			model,
+			metav1.ConditionUnknown,
+			maasv1alpha1.ReasonUnknown,
+			"OpenShift Route lookup was not evaluated: the model endpoint could not be parsed",
+		)
 		return "", fmt.Errorf("parse model endpoint %q: %w", endpoint, err)
 	}
-	if !isClusterLocalURL(endpoint) {
+	if !isClusterLocalHostname(parsed.Hostname()) {
+		setOpenShiftRouteLookupCondition(
+			model,
+			metav1.ConditionUnknown,
+			maasv1alpha1.ReasonUnknown,
+			"OpenShift Route fallback is not applicable: the model endpoint is not cluster-local",
+		)
 		return endpoint, nil
 	}
 
 	routeEndpoint, found, err := r.openShiftRouteEndpoint(ctx, log, gatewayName, gatewayNamespace)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %v", errOpenShiftRouteLookup, err)
 	}
 	if !found {
+		setOpenShiftRouteLookupCondition(
+			model,
+			metav1.ConditionFalse,
+			maasv1alpha1.ReasonNotFound,
+			fmt.Sprintf("no admitted secure OpenShift Route found for Gateway %s in namespace %s", gatewayName, gatewayNamespace),
+		)
 		return endpoint, nil
 	}
 
+	setOpenShiftRouteLookupCondition(model, metav1.ConditionTrue, maasv1alpha1.ReasonReconciled, "")
 	parsed.Scheme = routeEndpoint.Protocol
 	parsed.Host = routeEndpoint.Host
 	return parsed.String(), nil
@@ -253,16 +279,26 @@ func admittedHostOnlyRouteEndpoint(
 	if route.Spec.Path != "" {
 		return openShiftRouteEndpoint{}, false
 	}
+	if !secureRouteTLS(route) {
+		return openShiftRouteEndpoint{}, false
+	}
 
 	host := admittedRouteHost(route)
 	if host == "" {
 		return openShiftRouteEndpoint{}, false
 	}
-	protocol := "http"
-	if route.Spec.TLS != nil {
-		protocol = "https"
+	return openShiftRouteEndpoint{Protocol: "https", Host: host}, true
+}
+
+func secureRouteTLS(route routv1.Route) bool {
+	if route.Spec.TLS == nil {
+		return false
 	}
-	return openShiftRouteEndpoint{Protocol: protocol, Host: host}, true
+	if route.Spec.TLS.Termination != routv1.TLSTerminationReencrypt &&
+		route.Spec.TLS.Termination != routv1.TLSTerminationPassthrough {
+		return false
+	}
+	return route.Spec.TLS.InsecureEdgeTerminationPolicy != routv1.InsecureEdgeTerminationPolicyAllow
 }
 
 func admittedRouteHost(route routv1.Route) string {

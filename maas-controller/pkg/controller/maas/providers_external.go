@@ -404,21 +404,21 @@ func (h *externalModelHandler) GetModelEndpoint(ctx context.Context, log logr.Lo
 	for _, listener := range gateway.Spec.Listeners {
 		if listener.Hostname != nil {
 			return h.r.withOpenShiftRouteFallback(
-				ctx, log, fmt.Sprintf("https://%s", string(*listener.Hostname)), gatewayName, gatewayNS)
+				ctx, log, model, fmt.Sprintf("https://%s", string(*listener.Hostname)), gatewayName, gatewayNS)
 		}
 	}
 
 	for _, addr := range gateway.Status.Addresses {
 		if addr.Type != nil && *addr.Type == gatewayapiv1.HostnameAddressType {
 			return h.r.withOpenShiftRouteFallback(
-				ctx, log, fmt.Sprintf("https://%s", addr.Value), gatewayName, gatewayNS)
+				ctx, log, model, fmt.Sprintf("https://%s", addr.Value), gatewayName, gatewayNS)
 		}
 	}
 	if len(gateway.Status.Addresses) > 0 {
 		log.Info("Using IP-based gateway address; TLS hostname verification may fail",
 			"address", gateway.Status.Addresses[0].Value, "model", extModelName)
 		return h.r.withOpenShiftRouteFallback(
-			ctx, log, fmt.Sprintf("https://%s", gateway.Status.Addresses[0].Value), gatewayName, gatewayNS)
+			ctx, log, model, fmt.Sprintf("https://%s", gateway.Status.Addresses[0].Value), gatewayName, gatewayNS)
 	}
 
 	return "", fmt.Errorf("unable to determine endpoint: gateway %s/%s has no hostname or addresses", gatewayNS, gatewayName)

@@ -146,7 +146,7 @@ func (h *llmisvcHandler) Status(ctx context.Context, log logr.Logger, model *maa
 			gatewayName = h.r.gatewayName()
 			gatewayNS = h.r.gatewayNamespace()
 		}
-		endpoint, err = h.r.withOpenShiftRouteFallback(ctx, log, endpoint, gatewayName, gatewayNS)
+		endpoint, err = h.r.withOpenShiftRouteFallback(ctx, log, model, endpoint, gatewayName, gatewayNS)
 		if err != nil {
 			return "", false, err
 		}
@@ -184,7 +184,7 @@ func (h *llmisvcHandler) GetModelEndpoint(ctx context.Context, log logr.Logger, 
 		for _, listener := range gateway.Spec.Listeners {
 			if listener.Hostname != nil {
 				return h.r.withOpenShiftRouteFallback(
-					ctx, log, fmt.Sprintf("https://%s/%s", string(*listener.Hostname), model.Name),
+					ctx, log, model, fmt.Sprintf("https://%s/%s", string(*listener.Hostname), model.Name),
 					gatewayName, gatewayNS)
 			}
 		}
@@ -193,11 +193,11 @@ func (h *llmisvcHandler) GetModelEndpoint(ctx context.Context, log logr.Logger, 
 		for _, addr := range gateway.Status.Addresses {
 			if addr.Type != nil && *addr.Type == gatewayapiv1.HostnameAddressType {
 				return h.r.withOpenShiftRouteFallback(
-					ctx, log, fmt.Sprintf("https://%s/%s", addr.Value, model.Name), gatewayName, gatewayNS)
+					ctx, log, model, fmt.Sprintf("https://%s/%s", addr.Value, model.Name), gatewayName, gatewayNS)
 			}
 		}
 		return h.r.withOpenShiftRouteFallback(
-			ctx, log, fmt.Sprintf("https://%s/%s", gateway.Status.Addresses[0].Value, model.Name),
+			ctx, log, model, fmt.Sprintf("https://%s/%s", gateway.Status.Addresses[0].Value, model.Name),
 			gatewayName, gatewayNS)
 	}
 	return "", fmt.Errorf("unable to determine endpoint: gateway %s/%s has no hostname or addresses", gatewayNS, gatewayName)
@@ -321,7 +321,11 @@ func isClusterLocalURL(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	return isClusterLocalHostname(parsed.Hostname())
+}
+
+func isClusterLocalHostname(hostname string) bool {
+	host := strings.TrimSuffix(strings.ToLower(hostname), ".")
 	if host == "" {
 		return false
 	}

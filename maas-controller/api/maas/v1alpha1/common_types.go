@@ -38,6 +38,13 @@ const (
 	// ConditionRuntimeReady indicates whether the model's backend
 	// (routes, gateways, inference service) is healthy and serving.
 	ConditionRuntimeReady = "RuntimeReady"
+
+	// ConditionOpenShiftRouteLookupReady indicates whether the controller can
+	// currently resolve the Gateway's OpenShift Route endpoint. True means a
+	// secure, admitted Route was resolved; False means the lookup failed or no
+	// compatible Route exists; Unknown means the lookup was not applicable or
+	// has not been evaluated.
+	ConditionOpenShiftRouteLookupReady = "OpenShiftRouteLookupReady"
 )
 
 // ConditionReason represents a machine-readable reason for a status condition.
