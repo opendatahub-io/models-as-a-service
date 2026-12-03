@@ -45,6 +45,7 @@ func TestEnsureDiscoveryService(t *testing.T) {
 	gvkService := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Service"}
 	gvkRole := schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "Role"}
 	gvkRoleBinding := schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "RoleBinding"}
+	gvkNetworkPolicy := schema.GroupVersionKind{Group: "networking.k8s.io", Version: "v1", Kind: "NetworkPolicy"}
 
 	manifestPath := discoveryManifestPath(t)
 
@@ -296,7 +297,36 @@ func TestEnsureDiscoveryService(t *testing.T) {
 			Controller: ptr.To(true),
 		}})
 
-		cl := newSSAFakeClientBuilder(s).WithStatusSubresource(&maasv1alpha1.Config{}).WithObjects(cfg, ownedDep, ownedRole).Build()
+		// The metrics Service and ingress NetworkPolicy from the rendered
+		// bundle: disabling discovery must tear them down too, or the
+		// Service keeps requesting its service-ca Secret and the stale
+		// NetworkPolicy keeps selecting any future pod with the discovery
+		// label.
+		ownedMetricsSvc := &unstructured.Unstructured{}
+		ownedMetricsSvc.SetGroupVersionKind(gvkService)
+		ownedMetricsSvc.SetName(discoveryMetricsServiceName)
+		ownedMetricsSvc.SetNamespace(discoveryNS)
+		ownedMetricsSvc.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: "maas.opendatahub.io/v1alpha1",
+			Kind:       "Config",
+			Name:       maasv1alpha1.ConfigInstanceName,
+			UID:        cfg.UID,
+			Controller: ptr.To(true),
+		}})
+
+		ownedNP := &unstructured.Unstructured{}
+		ownedNP.SetGroupVersionKind(gvkNetworkPolicy)
+		ownedNP.SetName(discoveryNetworkPolicyName)
+		ownedNP.SetNamespace(discoveryNS)
+		ownedNP.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: "maas.opendatahub.io/v1alpha1",
+			Kind:       "Config",
+			Name:       maasv1alpha1.ConfigInstanceName,
+			UID:        cfg.UID,
+			Controller: ptr.To(true),
+		}})
+
+		cl := newSSAFakeClientBuilder(s).WithStatusSubresource(&maasv1alpha1.Config{}).WithObjects(cfg, ownedDep, ownedRole, ownedMetricsSvc, ownedNP).Build()
 		r := &LifecycleReconciler{
 			Client:                cl,
 			Scheme:                s,
@@ -321,6 +351,16 @@ func TestEnsureDiscoveryService(t *testing.T) {
 		got.SetGroupVersionKind(gvkRole)
 		err = cl.Get(context.Background(), client.ObjectKey{Name: discoveryAITenantRBAC, Namespace: aitenantNS}, got)
 		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "owned Role should be deleted")
+
+		got = &unstructured.Unstructured{}
+		got.SetGroupVersionKind(gvkService)
+		err = cl.Get(context.Background(), client.ObjectKey{Name: discoveryMetricsServiceName, Namespace: discoveryNS}, got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "owned metrics Service should be deleted")
+
+		got = &unstructured.Unstructured{}
+		got.SetGroupVersionKind(gvkNetworkPolicy)
+		err = cl.Get(context.Background(), client.ObjectKey{Name: discoveryNetworkPolicyName, Namespace: discoveryNS}, got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "owned ingress NetworkPolicy should be deleted")
 	})
 
 	t.Run("disabled preserves unowned resources", func(t *testing.T) {

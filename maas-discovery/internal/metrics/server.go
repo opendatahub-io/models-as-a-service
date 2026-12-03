@@ -22,12 +22,13 @@ import (
 // metricsAuthzVerb and metricsAuthzURL define the permission a scraper must
 // hold: "get" on the /metrics non-resource URL, granted via a ClusterRole
 // nonResourceURLs rule — the same convention maas-api and controller-runtime
-// use.
+// use. metricsAuthTimeout is a var so tests can inject a shorter bound.
 const (
-	metricsAuthzVerb   = "get"
-	metricsAuthzURL    = "/metrics"
-	metricsAuthTimeout = 5 * time.Second
+	metricsAuthzVerb = "get"
+	metricsAuthzURL  = "/metrics"
 )
+
+var metricsAuthTimeout = 5 * time.Second
 
 // ServerOptions configures the standalone Prometheus metrics HTTP(S) server.
 type ServerOptions struct {
@@ -72,8 +73,13 @@ func (m *Metrics) NewServer(opts ServerOptions) (*http.Server, error) {
 		handler = metricsAuthFilter(opts.Log, opts.KubeClient, handler)
 	}
 
+	// Method-scoped pattern: scrapers only GET; any other method is
+	// rejected with 405 by the mux before reaching the auth filter, so
+	// non-GET traffic never spends TokenReview/SAR calls (the SAR always
+	// authorizes "get" — serving POST would authorize it under the wrong
+	// verb).
 	mux := http.NewServeMux()
-	mux.Handle(metricsAuthzURL, handler)
+	mux.Handle(http.MethodGet+" "+metricsAuthzURL, handler)
 
 	srv := &http.Server{
 		Addr:              opts.Addr,
@@ -141,8 +147,15 @@ func metricsAuthFilter(log *slog.Logger, kubeClient kubernetes.Interface, next h
 		sar, err := kubeClient.AuthorizationV1().SubjectAccessReviews().Create(authzCtx,
 			&authzv1.SubjectAccessReview{
 				Spec: authzv1.SubjectAccessReviewSpec{
+					// Copy the complete authenticated identity: Kubernetes
+					// authorization can also consider UID and Extra
+					// (e.g. certificate-based identities or authenticator
+					// attributes), so a SAR built from User+Groups alone can
+					// disagree with the token's real authorization decision.
 					User:   tr.Status.User.Username,
+					UID:    tr.Status.User.UID,
 					Groups: tr.Status.User.Groups,
+					Extra:  extraForSAR(tr.Status.User.Extra),
 					NonResourceAttributes: &authzv1.NonResourceAttributes{
 						Path: metricsAuthzURL,
 						Verb: metricsAuthzVerb,
@@ -172,6 +185,19 @@ func bearerToken(r *http.Request) string {
 		return auth[len(prefix):]
 	}
 	return ""
+}
+
+// extraForSAR converts TokenReview Extra values (authentication API types)
+// to the authorization API's identically-shaped type.
+func extraForSAR(extra map[string]authv1.ExtraValue) map[string]authzv1.ExtraValue {
+	if len(extra) == 0 {
+		return nil
+	}
+	out := make(map[string]authzv1.ExtraValue, len(extra))
+	for k, v := range extra {
+		out[k] = authzv1.ExtraValue(v)
+	}
+	return out
 }
 
 // disableHTTP2 prevents net/http from running its HTTP/2 setup on a server

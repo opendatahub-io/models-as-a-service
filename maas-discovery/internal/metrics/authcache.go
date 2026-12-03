@@ -38,7 +38,7 @@ var authCacheDescs = map[string]*prometheus.Desc{
 	),
 	"discovery_auth_cache_misses_total": prometheus.NewDesc(
 		"discovery_auth_cache_misses_total",
-		"Total auth review cache misses (token reviews that reached the TokenReview/SAR path).",
+		"Total auth review cache misses (token reviews that reached the TokenReview/SAR path, including every review when caching is disabled).",
 		nil, nil,
 	),
 	"discovery_auth_cache_evictions_total": prometheus.NewDesc(

@@ -40,6 +40,12 @@ const (
 	discoveryContainerName  = "maas-discovery"
 	discoveryAITenantRBAC   = "maas-discovery-aitenants"
 	discoveryGatewayRBAC    = "maas-discovery-gateway"
+	// Metrics Service and ingress NetworkPolicy from the rendered
+	// manifest bundle; listed here so disabling discovery tears them down
+	// instead of leaving orphans (the metrics Service would otherwise keep
+	// requesting its service-ca Secret).
+	discoveryMetricsServiceName = "maas-discovery-metrics"
+	discoveryNetworkPolicyName  = "maas-discovery-allow-ingress"
 )
 
 func (r *LifecycleReconciler) ensureDiscoveryService(ctx context.Context, log logr.Logger) error {
@@ -231,6 +237,8 @@ func buildDiscoveryStaticResources(discoveryNS string) []unstructured.Unstructur
 		newDiscoveryResource("v1", "ServiceAccount", discoveryNS, discoveryDeploymentName),
 		newDiscoveryResource("rbac.authorization.k8s.io/v1", "ClusterRole", "", discoveryDeploymentName),
 		newDiscoveryResource("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", "", discoveryDeploymentName),
+		newDiscoveryResource("v1", "Service", discoveryNS, discoveryMetricsServiceName),
+		newDiscoveryResource("networking.k8s.io/v1", "NetworkPolicy", discoveryNS, discoveryNetworkPolicyName),
 	}
 }
 
