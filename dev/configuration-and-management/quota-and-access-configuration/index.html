@@ -1743,6 +1743,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#compressed-responses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compressed responses
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#4-validate-the-configuration" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3487,6 +3498,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#compressed-responses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compressed responses
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#4-validate-the-configuration" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3785,6 +3807,14 @@ Client-supplied <code>x-grid-*</code> headers are rejected unless their names ar
 <p><strong>vLLM / llm-d</strong> — start the server with <code>--enable-force-include-usage</code>. This can be passed as a container arg, appended to <code>VLLM_ADDITIONAL_ARGS</code>, or added to the <code>vllm serve</code> command line. See the <a href="https://docs.vllm.ai/en/stable/cli/serve/#-enable-force-include-usage-no-enable-force-include-usage">vLLM documentation</a> for details.</p>
 <p><strong>TGI (Text Generation Inference)</strong> — consult the TGI documentation for the equivalent server option that includes usage data in streaming responses.</p>
 <p><strong>Other servers</strong> — ensure the server includes a <code>usage</code> object with <code>total_tokens</code> in every <code>/v1/chat/completions</code> response, including streamed (SSE) responses. The gateway extracts this field for rate limiting regardless of which server produced it.</p>
+<h3 id="compressed-responses">Compressed responses</h3>
+<p>The token counter reads <code>usage.total_tokens</code> from the response body and cannot read a compressed body. Most clients ask for compression without being told to: the OpenAI and Anthropic SDKs, Python <code>requests</code> and Node <code>fetch</code> all send <code>Accept-Encoding: gzip</code> by default. MaaS gateways therefore handle compression themselves:</p>
+<ul>
+<li>The gateway removes the client's <code>Accept-Encoding</code> header, so the model server or external provider is not asked to compress.</li>
+<li>A response the provider gzips anyway is decoded at the gateway before tokens are counted. Counting such a response needs RHCL 1.5 or later: RHCL 1.4 serves it without counting it.</li>
+<li>A client that accepts <code>gzip</code> gets JSON and other text responses (<code>text/plain</code>, <code>text/html</code>, XML) back gzip-compressed. A response stays uncompressed when its <code>Content-Length</code> is under 30 bytes, when the provider sent it with <code>Cache-Control: no-transform</code>, or when it is streamed (<code>text/event-stream</code>). The gateway does not compress with <code>br</code> or <code>zstd</code>. Clients should go by the <code>Content-Encoding</code> header of each response.</li>
+</ul>
+<p>maas-controller renders this as the <code>maas-gateway-encoding</code> EnvoyFilter (<code>maas-gateway-encoding-&lt;tenant&gt;</code> for other tenants) in the gateway namespace, one per tenant Gateway. It must be applied after the other EnvoyFilters on the gateway, which its <code>priority</code> takes care of. Do not remove it or lower its priority: responses would still be served, but compressed ones would no longer be counted, and usage logs would lose their token counts.</p>
 <div class="admonition note">
 <p class="admonition-title">Namespace requirements</p>
 <p>Both <strong>MaaSAuthPolicy</strong> and <strong>MaaSSubscription</strong> must be installed in the <code>models-as-a-service</code> namespace. Each <code>modelRefs</code> entry must specify the <code>namespace</code> where the MaaSModelRef lives (e.g. <code>llm</code>).</p>
@@ -3872,6 +3902,10 @@ Client-supplied <code>x-grid-*</code> headers are rejected unless their names ar
 <h3 id="token-rate-limits-not-enforced-no-429-errors">Token rate limits not enforced (no 429 errors)</h3>
 <p><strong>Cause:</strong> The model server is not returning <code>usage.total_tokens</code> in responses. The gateway sees 0 tokens consumed and never triggers the rate limit. This commonly affects streaming chat completion requests.</p>
 <p><strong>Fix:</strong> Ensure the model server returns <code>usage.total_tokens</code> in every response. For vLLM / llm-d, start with <code>--enable-force-include-usage</code>; for other servers, use the equivalent option. See <a href="#model-server-must-include-usage-data">Model server must include usage data</a> for server-specific instructions.</p>
+<p><strong>Cause:</strong> The provider's responses reach the token counter compressed. This happens when the <code>maas-gateway-encoding</code> EnvoyFilter is missing from the gateway namespace or is not applied last (see <a href="#compressed-responses">Compressed responses</a>). For each such response the gateway pod logs a wasm <code>JSON parse error: UnexpectedByte(31)</code> (byte 31 is the first byte of a gzip stream).</p>
+<p><strong>Fix:</strong> Check that the EnvoyFilter exists for the tenant's Gateway, and that in the gateway's Envoy configuration <code>envoy.filters.http.compressor</code> is the first HTTP filter and <code>envoy.filters.http.decompressor</code> is the one directly in front of <code>envoy.filters.http.router</code>.</p>
+<p><strong>Cause:</strong> The provider gzips its responses without being asked to, and the cluster runs RHCL 1.4. The gateway decodes those responses, but RHCL 1.4 does not count a decoded response, and the gateway logs no parse error for it.</p>
+<p><strong>Fix:</strong> Upgrade to RHCL 1.5 or later (see <a href="../../install/prerequisites/#version-compatibility">Version Compatibility</a>).</p>
 <h3 id="policies-not-enforced">Policies not enforced</h3>
 <p><strong>Cause:</strong> Kuadrant controller may need to re-sync.</p>
 <p><strong>Fix:</strong></p>
@@ -3907,7 +3941,7 @@ Client-supplied <code>x-grid-*</code> headers are rejected unless their names ar
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="November 24, 2026 17:47:33 UTC">November 24, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 3, 2026 13:57:26 UTC">December 3, 2026</span>
   </span>
 
     
