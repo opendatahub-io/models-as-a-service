@@ -11,6 +11,7 @@ permissions: {}
 
 jobs:
   promote:
+    if: github.repository == 'opendatahub-io/models-as-a-service'
     name: Promote stable to rhoai
     runs-on: ubuntu-latest
     permissions:
