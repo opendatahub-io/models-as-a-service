@@ -648,9 +648,53 @@ func (r *MaaSSubscriptionReconciler) reconcileTokenRateLimitPolicies(ctx context
 		if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
 			return err
 		}
+		// The enforced policy on a shared route may belong to a sibling
+		// modelref (oldest wins); rebuild the siblings so they pick up this
+		// subscription's changes too.
+		if err := r.reconcileSiblingTRLPsForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
+			return err
+		}
 	}
 	if err := r.cleanupStaleTRLPs(ctx, log, subscription); err != nil {
 		return err
+	}
+	return nil
+}
+
+// reconcileSiblingTRLPsForModel rebuilds the TokenRateLimitPolicies of every
+// other modelref resolving to the same HTTPRoute as modelNamespace/modelName.
+//
+// Kuadrant enforces only one TokenRateLimitPolicy per route target (GEP-713
+// "None" merge: oldest wins), so the enforced policy may be a sibling's. When
+// a subscription is created, deleted or changes limits, reconciling only its
+// own modelref's TRLP would leave that sibling policy stale — the enforced
+// policy would keep missing the subscription's limits, and its requests would
+// fall to the gateway default-deny limit until an unrelated event rebuilt the
+// sibling (RHAI-135613). Every TRLP on a shared route is built from the union
+// of all modelrefs on the route, so each rebuild converges to identical
+// content and the no-op update check in updateExistingTRLP keeps repeated
+// rebuilds from fighting.
+func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.Context, log logr.Logger, modelNamespace, modelName string) error {
+	httpRouteName, httpRouteNS, err := findHTTPRouteForModel(ctx, r.Client, modelNamespace, modelName)
+	if err != nil {
+		// A missing model or route was already handled by this model's own
+		// TRLP reconcile (deleted or skipped); there is nothing to refresh.
+		if errors.Is(err, ErrModelNotFound) || errors.Is(err, ErrHTTPRouteNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to resolve HTTPRoute for model %s/%s: %w", modelNamespace, modelName, err)
+	}
+	siblingRefs, err := findSiblingModelRefsForRoute(ctx, r.Client, modelNamespace, modelName, httpRouteName, httpRouteNS)
+	if err != nil {
+		return fmt.Errorf("failed to list sibling modelrefs for route %s/%s: %w", httpRouteNS, httpRouteName, err)
+	}
+	for i := range siblingRefs {
+		sibling := siblingRefs[i]
+		log.Info("Rebuilding sibling TokenRateLimitPolicy on shared route",
+			"model", modelNamespace+"/"+sibling.Name, "trigger", modelNamespace+"/"+modelName)
+		if err := r.reconcileTRLPForModel(ctx, log, modelNamespace, sibling.Name); err != nil {
+			return fmt.Errorf("failed to reconcile sibling TokenRateLimitPolicy for model %s/%s: %w", modelNamespace, sibling.Name, err)
+		}
 	}
 	return nil
 }
@@ -760,8 +804,12 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	// policy covers every subscription regardless of which TRLP Kuadrant
 	// selects. Each sibling is gathered with the same tenant-namespace and
 	// gateway validation as its own TRLP build, so the copies converge to
-	// identical content. A sibling that cannot be resolved contributes no
-	// limits to its own TRLP either and is skipped.
+	// identical content. A sibling that cannot be resolved at all (missing
+	// model, deleting, no route yet) contributes no limits to its own TRLP
+	// either and is skipped by findSiblingModelRefsForRoute; but unexpected
+	// lookup failures are propagated so this policy is not written without a
+	// sibling's limits — the enforced policy on a shared route must never be
+	// replaced with incomplete content (a retry re-enters with fresh data).
 	siblingRefs, err := findSiblingModelRefsForRoute(ctx, r.Client, modelNamespace, modelName, httpRouteName, httpRouteNS)
 	if err != nil {
 		return fmt.Errorf("failed to list sibling modelrefs for route %s/%s: %w", httpRouteNS, httpRouteName, err)
@@ -770,16 +818,14 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		sibling := siblingRefs[i]
 		sibSubs, sibErr := findAllSubscriptionsForModel(ctx, r.Client, modelNamespace, sibling.Name)
 		if sibErr != nil {
-			log.Error(sibErr, "Skipping sibling modelref on shared route: failed to list subscriptions",
-				"model", modelNamespace+"/"+sibling.Name)
-			continue
+			return fmt.Errorf("failed to list subscriptions for sibling modelref %s/%s on shared route %s/%s: %w",
+				modelNamespace, sibling.Name, httpRouteNS, httpRouteName, sibErr)
 		}
 		sibSubs = filterSubscriptionsByTenantNamespace(ctx, r.Client, sibSubs, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
 		sibSubs, _, sibErr = r.validateSubscriptionTenantGatewaysForRoute(ctx, sibSubs, httpRouteName, httpRouteNS, modelNamespace, sibling.Name)
 		if sibErr != nil {
-			log.Error(sibErr, "Skipping sibling modelref on shared route: gateway validation failed",
-				"model", modelNamespace+"/"+sibling.Name)
-			continue
+			return fmt.Errorf("gateway validation failed for sibling modelref %s/%s on shared route %s/%s: %w",
+				modelNamespace, sibling.Name, httpRouteNS, httpRouteName, sibErr)
 		}
 		subs = append(subs, subInfosForModelRef(log, sibSubs, modelNamespace, sibling.Name)...)
 	}
@@ -1263,6 +1309,12 @@ func (r *MaaSSubscriptionReconciler) handleDeletion(ctx context.Context, log log
 			log.Info("Rebuilding TokenRateLimitPolicy without deleted subscription", "model", modelRef.Namespace+"/"+modelRef.Name, "subscription", subscription.Name)
 			if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
 				log.Error(err, "failed to reconcile TokenRateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
+				return ctrl.Result{}, err
+			}
+			// The deleted subscription also contributed limits to the sibling
+			// modelrefs' TRLPs on the same route; rebuild those without it.
+			if err := r.reconcileSiblingTRLPsForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
+				log.Error(err, "failed to reconcile sibling TokenRateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
 				return ctrl.Result{}, err
 			}
 		}
