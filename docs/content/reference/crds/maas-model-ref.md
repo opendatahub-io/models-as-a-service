@@ -174,6 +174,61 @@ MaaSModelRef supports standard Kubernetes and OpenShift annotations. The MaaS AP
 | `opendatahub.io/context-window` | Context window size | `modelDetails.contextWindow` | `"4096"` |
 | `opendatahub.io/model-capabilities` | Model capabilities (JSON string array) | `modelDetails.modelCapabilities` | `'["text-generation","image-text-inferencing"]'` |
 
+### Derived field: `supportedRateLimitTypes`
+
+`modelDetails.supportedRateLimitTypes` is **not** an annotation. The MaaS API derives it from
+`opendatahub.io/model-capabilities` and returns it alongside the annotated fields. It states which
+quota mechanisms the model's endpoint can **enforce** — not what the model can do — so consumers can
+present or validate only the applicable quota families.
+
+| Capability | Contributes |
+| ---------- | ----------- |
+| `chat-completions` | `token`, `request` |
+| `embeddings` | `token`, `request` |
+| `rerank` | `request` |
+| `image-*`, `audio-*` | `request` |
+| unrecognised or absent | `request` |
+
+The value is the **intersection** across all declared capabilities: a mechanism is advertised only if
+every capability supports it. A model annotated `["chat-completions","rerank"]` therefore returns
+`["request"]` — its rerank path cannot account tokens even though its chat path can, and advertising
+`token` would over-promise on the weaker path.
+
+Because the result is a logical AND over a set, it does **not** depend on the order capabilities appear
+in the annotation. `["rerank","chat-completions"]` and `["chat-completions","rerank"]` return the same value.
+
+`request` is supported by every capability, so the list is never empty. An empty list would mean
+"no advertised quota mechanism", which is a stronger statement than this derivation makes.
+
+```json
+{
+  "id": "my-reranker",
+  "modelDetails": {
+    "modelCapabilities": ["rerank"],
+    "supportedRateLimitTypes": ["request"]
+  }
+}
+```
+
+!!! note "Clients that ignore the field"
+    `supportedRateLimitTypes` is additive. Clients that do not read it are unaffected. A missing value
+    from an older server must not be read as "no mechanism supported".
+
+!!! warning "Canonical capability values are not yet agreed"
+    Three vocabularies are currently in use for `opendatahub.io/model-capabilities`:
+
+    - this derivation matches `chat-completions`, `embeddings`, `rerank`, `image-*`, `audio-*`;
+    - the dashboard deployment wizard writes `reranking`, `embedding`, `vision`, `audio-transcription` verbatim;
+    - the example further down this page uses `text-generation`, `chat`, `image-text-inferencing`.
+
+    Values the derivation does not recognise fall through to the conservative default `["request"]`.
+    That is safe (it never over-advertises) but it is **not always correct** — an embedding model
+    annotated `embedding` rather than `embeddings` would lose its token-quota support silently.
+
+    Agreeing one canonical list, and matching it verbatim on every side, is tracked as a blocker on
+    [RHAI-138458](https://redhat.atlassian.net/browse/RHAI-138458) and
+    [RHAI-91068](https://redhat.atlassian.net/browse/RHAI-91068).
+
 ### Example with annotations
 
 ```yaml
