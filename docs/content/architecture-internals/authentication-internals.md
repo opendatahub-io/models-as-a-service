@@ -30,7 +30,7 @@ Today’s pipeline does **not** drive TokenRateLimitPolicy by splitting group me
    - **new subscriptions:** `auth.identity.selected_subscription_id`
    - **pre-upgrade subscriptions:** `auth.identity.selected_subscription_key`
    
-   Inference paths are distinguished from discovery; `/v1/models` is exempt from token consumption limits where configured. Counters use the same identity field as the predicate, plus `userid`. See [Reconciliation Flow](./reconciliation-flow.md#maassubscription-reconciler).
+   Inference paths are distinguished from discovery; model discovery (`GET /v1/models`) is exempt from token consumption limits where configured. Counters use the same identity field as the predicate, plus `userid`. See [Reconciliation Flow](./reconciliation-flow.md#maassubscription-reconciler).
 
 So enforcement is: **subscription resolved in AuthPolicy → the same identity the TRLP was built for**. Group-based **authorization** is resolved during subscription selection: **maas-api** evaluates **MaaSAuthPolicy** rules for the caller and returns `accessAllowed` in **`subscription-info`** metadata. The gateway authorization rule simply reads that boolean rather than embedding per-model allowlists, keeping the AuthPolicy CR fixed-size at any subscription count.
 

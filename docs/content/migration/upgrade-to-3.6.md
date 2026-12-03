@@ -46,6 +46,26 @@ If the cluster still uses per-subscription TRLP limit names from before rate gro
 - Rate limiting for **new** subscriptions matches `auth.identity.selected_subscription_id` (see [Authentication Internals](../architecture-internals/authentication-internals.md)).
 - Response header `X-MaaS-Subscription-Rate-Limit-Id` may be injected when select returns `rateLimitId` (new subscriptions only). Gateway AuthPolicy rejects inbound client values for that header; also ensure Praxis / identity-header strip configs treat `x-maas-*` (prefix or explicit list) so it cannot be spoofed upstream.
 
+## IPP response modes
+
+On OpenShift 4.22 (Envoy 1.36), pool-backed models could return empty or stalled responses when the EPP and `ext_proc.ipp` both streamed the response body ([envoyproxy/envoy#47449](https://github.com/envoyproxy/envoy/issues/47449)). For tenants that stay on the IPP (`payload-processing-type: ipp`, or a blocked migration below), maas-controller now takes `ipp` off the response path when no profile in the plugins ConfigMap has a response plugin, and reports it in the [`IPPResponseModesApplied`](../reference/crds/tenant.md#ippresponsemodesapplied) condition. See [IPP response translation](../install/external-model-setup.md#ipp-response-translation-opt-in) for how the ConfigMap decides the modes.
+
+The first reconcile after the upgrade rewrites the `payload-processing` EnvoyFilter of those tenants, which rebuilds the gateway listeners once and cuts requests still open after the drain (about 45 s). The maintenance window above covers it.
+
+If you applied one of the 3.5 workarounds for empty responses, remove it during the upgrade:
+
+- **`opendatahub.io/managed=false` on the tenant's `payload-processing` EnvoyFilter** (`payload-processing-<tenant>` for an AITenant tenant). It stops maas-controller from applying the response modes and any later filter order change. The condition stays `False` with reason `EnvoyFilterUnmanaged`, and its message has the command for the tenant's EnvoyFilter:
+
+    ```bash
+    kubectl annotate envoyfilter payload-processing -n <gateway-namespace> opendatahub.io/managed-
+    ```
+
+- **The route-level `ipp-response-off` EnvoyFilter.** It keeps `ipp` off the response path even after a profile adds a response plugin, and its request modes are those of the 3.5 IPP: on a tenant that migrates to Praxis they replace the modes Praxis needs. maas-controller cannot see it, so the condition does not report it:
+
+    ```bash
+    kubectl delete envoyfilter ipp-response-off -n <gateway-namespace>
+    ```
+
 ## IPP → Praxis API translation migration
 
 When a tenant flips to Praxis (`maas.opendatahub.io/payload-processing-type=praxis`),
@@ -124,6 +144,7 @@ While blocked:
 - `MaasTenantConfig` stays `Ready=False` with a message naming the force annotation
 - Annotation `maas.opendatahub.io/payload-processing-migration=blocked` is set
 - Legacy IPP resources remain until an operator acknowledges the risk
+- The legacy IPP keeps serving the tenant, so maas-controller keeps its `payload-processing` EnvoyFilter rendered, `ipp` response modes included (see [IPP response translation](../install/external-model-setup.md#ipp-response-translation-opt-in)), and leaves the other legacy IPP resources as they are
 
 Force migration after reviewing release notes. Back up the current tenant plugins
 ConfigMap from the gateway namespace first — cleanup deletes it and the controller
