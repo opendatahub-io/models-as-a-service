@@ -214,20 +214,24 @@ in the annotation. `["rerank","chat-completions"]` and `["chat-completions","rer
     `supportedRateLimitTypes` is additive. Clients that do not read it are unaffected. A missing value
     from an older server must not be read as "no mechanism supported".
 
-!!! warning "Canonical capability values are not yet agreed"
-    Three vocabularies are currently in use for `opendatahub.io/model-capabilities`:
+!!! warning "Canonical capability values are not yet fully aligned"
+    The canonical vocabulary is the shared registry in odh-dashboard
+    (`packages/gen-ai/bff/internal/constants/capabilities.go`): `text-generation` (the default),
+    `vision`, `audio-transcription`, with `reranking` and `embedding` added by the deployment wizard.
 
-    - this derivation matches `chat-completions`, `embeddings`, `rerank`, `image-*`, `audio-*`;
-    - the dashboard deployment wizard writes `reranking`, `embedding`, `vision`, `audio-transcription` verbatim;
-    - the example further down this page uses `text-generation`, `chat`, `image-text-inferencing`.
+    This derivation currently classifies **reranking** explicitly — it is the first governed use
+    case and is request-only until reliable end-to-end token accounting is established. The other
+    canonical values are not matched yet and fall through to the conservative `["request"]` default.
+    For `text-generation` and `embedding` that is conservative rather than correct: both are
+    token-accountable in principle.
 
-    Values the derivation does not recognise fall through to the conservative default `["request"]`.
-    That is safe (it never over-advertises) but it is **not always correct** — an embedding model
-    annotated `embedding` rather than `embeddings` would lose its token-quota support silently.
-
-    Agreeing one canonical list, and matching it verbatim on every side, is tracked as a blocker on
-    [RHAI-138458](https://redhat.atlassian.net/browse/RHAI-138458) and
+    Separately, the deployment wizard currently writes the display labels `Vision` and
+    `Transcription` rather than the canonical `vision` and `audio-transcription` — tracked as
     [RHAI-91068](https://redhat.atlassian.net/browse/RHAI-91068).
+
+    Reconciling the vocabularies is tracked on
+    [RHAI-138458](https://redhat.atlassian.net/browse/RHAI-138458) and must land before this field
+    is used to gate token quotas for text-generation or embedding models.
 
 ### Example with annotations
 

@@ -372,6 +372,39 @@ func TestGetSupportedRateLimitTypes_AlwaysAdvertisesRequest(t *testing.T) {
 	}
 }
 
+// TestGetSupportedRateLimitTypes_CanonicalCapabilityValues pins the derivation
+// against the canonical capability vocabulary from the odh-dashboard shared
+// registry (packages/gen-ai/bff/internal/constants/capabilities.go), plus the
+// values RHAI-91065 adds via the deployment wizard.
+//
+// Reranking is the first governed use case and must be request-only. The other
+// rows record CURRENT behaviour, not desired behaviour: text-generation and
+// embedding are token-accountable in principle but are not matched yet, so they
+// resolve to the conservative default. If that is ever corrected, these rows
+// should change deliberately rather than by accident -- see RHAI-138458.
+func TestGetSupportedRateLimitTypes_CanonicalCapabilityValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		caps []string
+		want []string
+		note string
+	}{
+		{"reranking (canonical)", []string{"reranking"}, []string{"request"}, "first use case; request-only by design"},
+		{"rerank (short form)", []string{"rerank"}, []string{"request"}, "tolerated alias, same result"},
+		{"audio-transcription", []string{"audio-transcription"}, []string{"request"}, "canonical ASR value"},
+		{"vision", []string{"vision"}, []string{"request"}, "CURRENT behaviour; vision is a modifier, see RHAI-138458"},
+		{"text-generation", []string{"text-generation"}, []string{"request"}, "CURRENT behaviour; token-accountable, not yet matched"},
+		{"embedding (canonical)", []string{"embedding"}, []string{"request"}, "CURRENT behaviour; differs from matched \"embeddings\""},
+		{"text-generation + vision", []string{"text-generation", "vision"}, []string{"request"}, "CURRENT behaviour"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := models.GetSupportedRateLimitTypes(tc.caps); !stringSlicesEqual(got, tc.want) {
+				t.Fatalf("GetSupportedRateLimitTypes(%v) = %v, want %v (%s)", tc.caps, got, tc.want, tc.note)
+			}
+		})
+	}
+}
+
 // stringSlicesEqual compares two string slices for equality
 func stringSlicesEqual(a, b []string) bool {
 	if len(a) != len(b) {

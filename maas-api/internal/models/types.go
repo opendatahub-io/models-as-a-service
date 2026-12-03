@@ -21,15 +21,27 @@ type Details struct {
 }
 
 // supportsTokenAccounting reports whether a single capability can be governed
-// by token-based quotas. Everything not listed here is request-only: that is
-// the conservative default, so an unrecognised or future capability is never
+// by token-based quotas. Everything not listed here is request-only: the
+// conservative default, so an unrecognised or future capability is never
 // advertised as token-capable on the strength of a guess.
+//
+// Reranking resolves to request-only through that default, which is the intended
+// result for the first use case: rerank endpoints are governed by request counts
+// until reliable end-to-end token accounting is established. Both the canonical
+// value "reranking" (odh-dashboard shared registry; added by RHAI-91065) and the
+// shorter "rerank" land there, and tests pin both so the behaviour cannot drift.
+//
+// Known gap: the canonical registry also defines "text-generation" (the default
+// capability), "vision" and "audio-transcription", and RHAI-91065 adds
+// "embedding". None are matched here, so they currently derive request-only.
+// For text-generation and embedding that is conservative rather than correct --
+// both can be token-accounted. Reconciling the vocabularies is tracked on
+// RHAI-138458 and must land before this field gates token quotas for those models.
 func supportsTokenAccounting(capability string) bool {
 	switch capability {
 	case "chat-completions", "embeddings":
 		return true
 	default:
-		// rerank, image-*, audio-* and any unknown capability.
 		return false
 	}
 }
