@@ -332,6 +332,7 @@ func TestGatewayAuthPolicyDeniesClientIdentityHeaders(t *testing.T) {
 		"x-maas-group",
 		"x-maas-exact-groups",
 		"x-maas-keyname",
+		"x-maas-key-id",
 		"x-maas-subscription-rate-limit-id",
 		"x-maas-organization-id",
 		"x-maas-cost-center",
@@ -345,7 +346,6 @@ func TestGatewayAuthPolicyDeniesClientIdentityHeaders(t *testing.T) {
 		conditionsFixtureSubHeader,
 		"x-maas-subscription",
 		"x-maas-subscription-namespace",
-		"x-maas-key-id",
 		"x-gateway-model-name",
 		"x-grid",
 		"x-aigateway-guardrail",
@@ -353,6 +353,7 @@ func TestGatewayAuthPolicyDeniesClientIdentityHeaders(t *testing.T) {
 		// Names are matched exactly.
 		"x-maas-username-extra",
 		"x-maas-keyname2",
+		"x-maas-key-id2",
 	}
 	type headerCase struct {
 		header, value string
@@ -465,6 +466,7 @@ func conditionsWantHeaders(request conditionsRequest) map[string]string {
 		"x-maas-username":                   request.credential.username,
 		"x-maas-group":                      request.credential.group,
 		"x-maas-keyname":                    "",
+		"x-maas-key-id":                     "",
 		"x-maas-subscription":               "",
 		"x-maas-subscription-rate-limit-id": "",
 		"x-maas-cost-center":                "",
@@ -473,6 +475,7 @@ func conditionsWantHeaders(request conditionsRequest) map[string]string {
 	}
 	if request.credential.apiKey {
 		want["x-maas-keyname"] = "laptop"
+		want["x-maas-key-id"] = "c0ffee00-aaaa-bbbb-cccc-ddddeeeeffff"
 		want["x-maas-subscription"] = "gold"
 	}
 	if request.selection != nil {

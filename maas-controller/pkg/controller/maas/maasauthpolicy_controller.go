@@ -864,6 +864,7 @@ var clientIdentityHeaders = []string{
 	"x-maas-group",
 	"x-maas-exact-groups",
 	"x-maas-keyname",
+	"x-maas-key-id",
 	"x-maas-subscription-rate-limit-id",
 	"x-maas-organization-id",
 	"x-maas-cost-center",
@@ -1374,6 +1375,20 @@ allow {
 							"expression": `auth.metadata.apiKeyValidation.keyName`,
 						},
 						"key":      "x-maas-keyname",
+						"metrics":  false,
+						"priority": int64(0),
+					},
+					// Row UUID of the authenticated API key (api_keys.id). Unlike keyName it is
+					// unique per key, so usage logs can attribute records to a single key even
+					// when names repeat. Not secret: the key itself is stored as a salted hash
+					// and the UUID is not derived from it. Lowercase key so it replaces any
+					// client copy (also denied by clientIdentityHeaders).
+					"X-MaaS-Key-Id": map[string]any{
+						"when": apiKeyWhen(xAPIKeyEnabled),
+						"plain": map[string]any{
+							"expression": `auth.metadata.apiKeyValidation.keyId`,
+						},
+						"key":      "x-maas-key-id",
 						"metrics":  false,
 						"priority": int64(0),
 					},
