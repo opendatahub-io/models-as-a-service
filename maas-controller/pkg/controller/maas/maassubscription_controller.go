@@ -693,6 +693,15 @@ func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.C
 		log.Info("Rebuilding sibling TokenRateLimitPolicy on shared route",
 			"model", modelNamespace+"/"+sibling.Name, "trigger", modelNamespace+"/"+modelName)
 		if err := r.reconcileTRLPForModel(ctx, log, modelNamespace, sibling.Name); err != nil {
+			// The sibling's own build can fail on that tenant's lifecycle
+			// state (AITenant gateway not ready yet, or already gone); that
+			// must not block this subscription's reconcile. See
+			// isSiblingTenantGatewayStateError.
+			if isSiblingTenantGatewayStateError(err) {
+				log.Info("Skipping sibling TokenRateLimitPolicy rebuild: tenant gateway cannot be resolved",
+					"model", modelNamespace+"/"+sibling.Name, "error", err.Error())
+				continue
+			}
 			return fmt.Errorf("failed to reconcile sibling TokenRateLimitPolicy for model %s/%s: %w", modelNamespace, sibling.Name, err)
 		}
 	}
@@ -824,6 +833,17 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		sibSubs = filterSubscriptionsByTenantNamespace(ctx, r.Client, sibSubs, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
 		sibSubs, _, sibErr = r.validateSubscriptionTenantGatewaysForRoute(ctx, sibSubs, httpRouteName, httpRouteNS, modelNamespace, sibling.Name)
 		if sibErr != nil {
+			// A sibling tenant's own lifecycle state (onboarding before
+			// AITenant status.gatewayRef is populated, or teardown after the
+			// AITenant is gone) must not fail this tenant's TRLP build: its
+			// subscriptions would go without limits and deletion would stick
+			// on the finalizer. Skip those siblings and let their own
+			// reconciles converge later. Real API errors still fail the build.
+			if isSiblingTenantGatewayStateError(sibErr) {
+				log.Info("Skipping sibling modelref on shared route: tenant gateway cannot be resolved",
+					"model", modelNamespace+"/"+sibling.Name, "error", sibErr.Error())
+				continue
+			}
 			return fmt.Errorf("gateway validation failed for sibling modelref %s/%s on shared route %s/%s: %w",
 				modelNamespace, sibling.Name, httpRouteNS, httpRouteName, sibErr)
 		}
@@ -862,14 +882,20 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		labels[trlpLabelGatewayNamespace] = trlpGatewayNamespace
 	}
 	policy.SetLabels(labels)
-	policy.SetAnnotations(map[string]string{
+	trlpAnnotations := map[string]string{
 		// Direct contributors only (see directNames above): membership is the
 		// staleness signal for cleanupStaleTRLPs.
 		"maas.opendatahub.io/subscriptions": strings.Join(directNames, ","),
+	}
+	// Only routes with more than one modelref get the union annotation, so
+	// single-modelref TRLPs stay byte-identical to pre-shared-route output
+	// and existing policies are not rewritten on upgrade.
+	if len(siblingRefs) > 0 {
 		// Full contributor list including shared-route siblings, for
 		// observability; not read by any cleanup path.
-		"maas.opendatahub.io/shared-route-subscriptions": strings.Join(subNames, ","),
-	})
+		trlpAnnotations["maas.opendatahub.io/shared-route-subscriptions"] = strings.Join(subNames, ",")
+	}
+	policy.SetAnnotations(trlpAnnotations)
 
 	// Set HTTPRoute as owner for garbage collection (TRLP deleted when route is deleted)
 	if err := setHTTPRouteControllerOwner(route, policy, r.Scheme); err != nil {
@@ -959,11 +985,44 @@ func subInfosForModelRef(log logr.Logger, subs []maasv1alpha1.MaaSSubscription, 
 	return infos
 }
 
+// isSiblingTenantGatewayStateError reports whether err reflects another
+// tenant's own lifecycle state — onboarding before the owning AITenant has a
+// gateway in status, teardown after it is gone, or a discovered tenant whose
+// config has not been created yet — rather than an API failure. Shared-route
+// sibling gathering skips tenants in these states instead of failing the
+// reconciling tenant's TRLP build; the skipped tenants' own reconciles
+// converge once their state settles.
+func isSiblingTenantGatewayStateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrDiscoveredTenantConfigNotFound) {
+		return true
+	}
+	if errors.Is(err, tenantreconcile.ErrAITenantGatewayNotReady) {
+		return true
+	}
+	// A missing owning AITenant (mid-teardown) surfaces as a wrapped NotFound.
+	return apierrors.IsNotFound(err)
+}
+
 // findSiblingModelRefsForRoute returns the MaaSModelRefs in modelNamespace,
 // other than modelName, that resolve to the same HTTPRoute. Modelrefs that
 // cannot be resolved (missing, deleting, unknown kind, or no route yet) are
 // skipped: they contribute no limits to their own TRLP either.
+//
+// Modelrefs referencing a different underlying service are skipped before any
+// route lookup: routes are keyed by the referenced service name (the llmisvc
+// resolver selects routes labeled app.kubernetes.io/name=<spec.modelRef.name>,
+// and the external resolver derives maas-<spec.modelRef.name>), so only refs
+// with the same service name can share a route. The kind string is not
+// compared because it varies for the same object ("llmisvc" vs
+// "LLMInferenceService").
 func findSiblingModelRefsForRoute(ctx context.Context, c client.Reader, modelNamespace, modelName, httpRouteName, httpRouteNS string) ([]maasv1alpha1.MaaSModelRef, error) {
+	own := &maasv1alpha1.MaaSModelRef{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: modelNamespace, Name: modelName}, own); err != nil {
+		return nil, fmt.Errorf("failed to get MaaSModelRef %s/%s: %w", modelNamespace, modelName, err)
+	}
 	var refs maasv1alpha1.MaaSModelRefList
 	if err := c.List(ctx, &refs, client.InNamespace(modelNamespace)); err != nil {
 		return nil, fmt.Errorf("failed to list MaaSModelRefs in %s: %w", modelNamespace, err)
@@ -972,6 +1031,9 @@ func findSiblingModelRefsForRoute(ctx context.Context, c client.Reader, modelNam
 	for i := range refs.Items {
 		ref := refs.Items[i]
 		if ref.Name == modelName || !ref.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		if ref.Spec.ModelRef.Name != own.Spec.ModelRef.Name {
 			continue
 		}
 		routeName, routeNS, err := findHTTPRouteForModel(ctx, c, modelNamespace, ref.Name)
@@ -1032,6 +1094,12 @@ func (r *MaaSSubscriptionReconciler) updateExistingTRLP(
 		}
 		for k, v := range policy.GetAnnotations() {
 			mergedAnnotations[k] = v
+		}
+		// Drop the union annotation when it is no longer desired (the last
+		// sibling modelref left the route): the merge above only adds or
+		// updates keys, so without this the stale list would persist.
+		if _, desired := policy.GetAnnotations()["maas.opendatahub.io/shared-route-subscriptions"]; !desired {
+			delete(mergedAnnotations, "maas.opendatahub.io/shared-route-subscriptions")
 		}
 		existing.SetAnnotations(mergedAnnotations)
 
