@@ -17,7 +17,6 @@ limitations under the License.
 package maas
 
 import (
-	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,6 +110,13 @@ func addRateGroupLimits(limitsMap map[string]any, key string, members []subInfo)
 	}
 }
 
+// modelDiscoveryExemption keeps model discovery (GET /v1/models) out of every
+// token limit: discovery consumes no tokens, and users should be able to
+// discover models with their quota exhausted. It matches the method and
+// request.url_path, the path without the query string, so only a GET on a
+// path ending in /v1/models counts as discovery.
+const modelDiscoveryExemption = `!(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
+
 // buildGroupLimit renders one rate group's members into a TokenRateLimitPolicy
 // limit. Members share a rate set but may list it in different orders or with
 // duplicates, and List gives no ordering guarantee, so the rates are rendered
@@ -134,10 +140,7 @@ func buildGroupLimit(members []subInfo) map[string]any {
 		"rates": canonicalRates(members[0].rates),
 		"when": []any{
 			map[string]any{
-				// Exempt /v1/models endpoint from token rate limiting.
-				// This endpoint is used for model discovery/metadata and does not consume inference tokens.
-				// Users should be able to query model capabilities even when their token quota is exhausted.
-				"predicate": fmt.Sprintf(`%s && !request.path.endsWith("/v1/models")`, predicate),
+				"predicate": predicate + " && " + modelDiscoveryExemption,
 			},
 		},
 		"counters": []any{
