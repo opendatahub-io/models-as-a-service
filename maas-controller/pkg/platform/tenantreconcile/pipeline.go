@@ -38,6 +38,10 @@ type RunResult struct {
 	Warnings []string
 	// KuadrantDetectionWarning reports that Kuadrant auth on the gateway could not be verified.
 	KuadrantDetectionWarning string
+	// IPPEnvoyFilter is the tenant's payload-processing EnvoyFilter as the apply left it. Only
+	// results returned after ApplyRendered carry it; nil leaves the IPPResponseModesApplied
+	// condition as it is.
+	IPPEnvoyFilter *IPPEnvoyFilterState
 }
 
 // CheckDependencies verifies required CRDs (AuthConfig) are registered on the cluster.
@@ -129,18 +133,8 @@ func RunPlatformWithReader(
 	}
 
 	if !params.SkipIPP {
-		wasmPresent, warning, err := gatewayHasKuadrantWasmAuth(ctx, c, platformContext.GatewayRef.Namespace, platformContext.GatewayRef.Name)
-		if err != nil {
-			return nil, fmt.Errorf("detect gateway kuadrant wasm: %w", err)
-		}
-		if warning != "" {
-			log.Info(warning, "gateway", platformContext.GatewayRef.Namespace+"/"+platformContext.GatewayRef.Name)
-			params.KuadrantDetectionWarning = warning
-		}
-		params.PayloadProcessingRouterExtProcFallback = !wasmPresent
-		if params.PayloadProcessingRouterExtProcFallback {
-			log.Info("Kuadrant WASM auth not found on gateway; enabling ext_proc router fallback patches",
-				"gateway", platformContext.GatewayRef.Namespace+"/"+platformContext.GatewayRef.Name)
+		if err := resolvePayloadProcessingAnchors(ctx, log, c, platformContext.GatewayRef, &params); err != nil {
+			return nil, err
 		}
 	}
 
@@ -150,6 +144,23 @@ func RunPlatformWithReader(
 	}
 	if err := applyMaaSAPIPreserveEgressConfig(ctx, c, &params, mcfg, appNs, rendered); err != nil {
 		return nil, fmt.Errorf("resolve maas-api egress preserve-on-upgrade: %w", err)
+	}
+
+	var (
+		legacyEnvoyFilter *unstructured.Unstructured
+		ippResponseOff    bool
+		ippResponseReason string
+	)
+	if params.SkipIPP {
+		// Kept for a blocked migration, where the legacy IPP still serves the tenant.
+		legacyEnvoyFilter = renderedPayloadProcessingEnvoyFilter(rendered)
+	} else {
+		ippResponseOff, ippResponseReason, err = resolveIPPResponseOff(ctx, apiReader, rendered, params, configUID(mcfg), false)
+		if err != nil {
+			return nil, fmt.Errorf("resolve ipp response processing: %w", err)
+		}
+		params.IPPResponseOff = ippResponseOff
+		log.V(1).Info("Resolved ipp response processing", "off", ippResponseOff, "reason", ippResponseReason)
 	}
 
 	resources, err := PostRender(ctx, log, tenant, rendered, params)
@@ -181,9 +192,29 @@ func RunPlatformWithReader(
 			KuadrantDetectionWarning: params.KuadrantDetectionWarning,
 		}, nil
 	}
+	if switchOutcome.blockedReason != "" && legacyEnvoyFilter != nil {
+		ef, decision, err := renderEnvoyFilterWhileMigrationBlocked(ctx, log, c, apiReader, legacyEnvoyFilter, &params,
+			platformContext.GatewayRef, configUID(mcfg))
+		if err != nil {
+			return nil, err
+		}
+		if ef != nil {
+			ippResponseOff, ippResponseReason = decision.off, decision.reason
+			resources = append(resources, *ef)
+		}
+	}
+
+	ippEnvoyFilter := inspectIPPEnvoyFilter(ctx, log, apiReader, resources, params, ippResponseOff, ippResponseReason, configUID(mcfg))
 
 	if err := ApplyRendered(ctx, c, scheme, tenant, appNs, mcfg, resources); err != nil {
 		return nil, fmt.Errorf("apply: %w", err)
+	}
+	// applied builds the result of a reconcile that got past ApplyRendered.
+	applied := func(res RunResult) *RunResult {
+		res.Warnings = params.Warnings
+		res.KuadrantDetectionWarning = params.KuadrantDetectionWarning
+		res.IPPEnvoyFilter = ippEnvoyFilter
+		return &res
 	}
 
 	if err := cleanupLegacyMaaSAPIGatewayNetworkPolicy(ctx, c, appNs, mcfg.UID, log); err != nil {
@@ -210,8 +241,7 @@ func RunPlatformWithReader(
 		return nil, fmt.Errorf("deployment status: %w", err)
 	}
 	if !ready {
-		return &RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason), Warnings: params.Warnings,
-			KuadrantDetectionWarning: params.KuadrantDetectionWarning}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason)}), nil
 	}
 	// Shared EnvoyFilter shape check for both legacy IPP and praxis (AGC).
 	// Praxis tenants skip *applying* IPP resources (SkipIPP) but still wait on
@@ -222,14 +252,12 @@ func RunPlatformWithReader(
 		return nil, fmt.Errorf("payload-processing EnvoyFilter status: %w", err)
 	}
 	if !ready {
-		return &RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason), Warnings: params.Warnings,
-			KuadrantDetectionWarning: params.KuadrantDetectionWarning}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason)}), nil
 	}
 	if switchOutcome.blockedReason != "" {
-		return &RunResult{DeploymentPending: true, Detail: switchOutcome.blockedReason, Warnings: params.Warnings,
-			KuadrantDetectionWarning: params.KuadrantDetectionWarning}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: switchOutcome.blockedReason}), nil
 	}
-	return &RunResult{Warnings: params.Warnings, KuadrantDetectionWarning: params.KuadrantDetectionWarning}, nil
+	return applied(RunResult{}), nil
 }
 
 // resolveLokiReadEndpoint sets params.LokiReadEndpoint (and the token

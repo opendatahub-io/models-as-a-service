@@ -4618,3 +4618,64 @@ func TestReleaseTenantNamespaceRemovesGatewayLabels(t *testing.T) {
 	g.Expect(ns.Annotations).NotTo(HaveKey(gatewayLabelsAnnotation))
 	g.Expect(ns.Annotations).NotTo(HaveKey(aitenantNameAnnotation))
 }
+
+// status.consumerPortal is written by ai-gateway-controller. maas-controller's
+// whole-status update must keep the live value, not write back the copy read
+// at the start of its reconcile (absent, older than the latest write, or still
+// holding a portal that has since been torn down).
+func TestUpdateAITenantStatus_PreservesConsumerPortal(t *testing.T) {
+	portal := &maasv1alpha1.AITenantConsumerPortalStatus{
+		URL:      "https://maas.apps.example.com/maas-portal/",
+		AuthMode: "OpenShift",
+	}
+	older := &maasv1alpha1.AITenantConsumerPortalStatus{
+		URL:      "https://old.apps.example.com/maas-portal/",
+		AuthMode: "OIDC",
+	}
+	cases := map[string]struct {
+		livePortal, staleCopy *maasv1alpha1.AITenantConsumerPortalStatus
+	}{
+		"snapshot predates the first write": {livePortal: portal, staleCopy: nil},
+		"snapshot holds an older value":     {livePortal: portal, staleCopy: older},
+		// Teardown: ai-gateway-controller cleared the field after this
+		// reconcile read it; the stale copy must not resurrect the portal.
+		"portal removed since the snapshot": {livePortal: nil, staleCopy: portal},
+	}
+	for name, tc := range cases {
+		livePortal, staleCopy := tc.livePortal, tc.staleCopy
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			s := aitenantTestScheme(t)
+			live := &maasv1alpha1.AITenant{
+				ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace},
+				Status: maasv1alpha1.AITenantStatus{
+					Phase:          "Pending",
+					ConsumerPortal: livePortal.DeepCopy(),
+				},
+			}
+			cl := fake.NewClientBuilder().
+				WithScheme(s).
+				WithStatusSubresource(&maasv1alpha1.AITenant{}).
+				WithObjects(live).
+				Build()
+			r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl}
+
+			var inReconcile maasv1alpha1.AITenant
+			g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(live), &inReconcile)).To(Succeed())
+			inReconcile.Status.ConsumerPortal = staleCopy.DeepCopy()
+			snapshot := inReconcile.Status.DeepCopy()
+			inReconcile.Status.Phase = "Active"
+
+			g.Expect(r.updateAITenantStatus(context.Background(), &inReconcile, snapshot)).To(Succeed())
+
+			var got maasv1alpha1.AITenant
+			g.Expect(cl.Get(context.Background(), client.ObjectKeyFromObject(live), &got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal("Active"))
+			if livePortal == nil {
+				g.Expect(got.Status.ConsumerPortal).To(BeNil())
+			} else {
+				g.Expect(got.Status.ConsumerPortal).To(Equal(livePortal))
+			}
+		})
+	}
+}
