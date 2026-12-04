@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -42,6 +43,10 @@ type RunResult struct {
 	// results returned after ApplyRendered carry it; nil leaves the IPPResponseModesApplied
 	// condition as it is.
 	IPPEnvoyFilter *IPPEnvoyFilterState
+	// RetryAfter asks for the next reconcile no later than this, whether or not the tenant is
+	// pending: the IPP to Praxis handover runs on timers that no watched object ends. Zero
+	// leaves the pacing to the caller.
+	RetryAfter time.Duration
 }
 
 // CheckDependencies verifies required CRDs (AuthConfig) are registered on the cluster.
@@ -192,7 +197,7 @@ func RunPlatformWithReader(
 			KuadrantDetectionWarning: params.KuadrantDetectionWarning,
 		}, nil
 	}
-	if switchOutcome.blockedReason != "" && legacyEnvoyFilter != nil {
+	if (switchOutcome.blockedReason != "" || switchOutcome.keepLegacyEnvoyFilter) && legacyEnvoyFilter != nil {
 		ef, decision, err := renderEnvoyFilterWhileMigrationBlocked(ctx, log, c, apiReader, legacyEnvoyFilter, &params,
 			platformContext.GatewayRef, configUID(mcfg))
 		if err != nil {
@@ -214,6 +219,7 @@ func RunPlatformWithReader(
 		res.Warnings = params.Warnings
 		res.KuadrantDetectionWarning = params.KuadrantDetectionWarning
 		res.IPPEnvoyFilter = ippEnvoyFilter
+		res.RetryAfter = switchOutcome.retryAfter
 		return &res
 	}
 
@@ -241,7 +247,7 @@ func RunPlatformWithReader(
 		return nil, fmt.Errorf("deployment status: %w", err)
 	}
 	if !ready {
-		return applied(RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason)}), nil
+		return applied(RunResult{DeploymentPending: true, Detail: switchOutcome.pendingWith(detail)}), nil
 	}
 	// Shared EnvoyFilter shape check for both legacy IPP and praxis (AGC).
 	// Praxis tenants skip *applying* IPP resources (SkipIPP) but still wait on
@@ -252,10 +258,10 @@ func RunPlatformWithReader(
 		return nil, fmt.Errorf("payload-processing EnvoyFilter status: %w", err)
 	}
 	if !ready {
-		return applied(RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason)}), nil
+		return applied(RunResult{DeploymentPending: true, Detail: switchOutcome.pendingWith(detail)}), nil
 	}
-	if switchOutcome.blockedReason != "" {
-		return applied(RunResult{DeploymentPending: true, Detail: switchOutcome.blockedReason}), nil
+	if detail := switchOutcome.pendingWith(""); detail != "" {
+		return applied(RunResult{DeploymentPending: true, Detail: detail}), nil
 	}
 	return applied(RunResult{}), nil
 }
@@ -327,6 +333,26 @@ func resolveLokiReadEndpoint(ctx context.Context, c client.Client, appNs string,
 type payloadProcessingSwitchOutcome struct {
 	blockedReason string // plugins ConfigMap gate blocked; caller continues non-IPP apply
 	pendingDetail string // peer handshake wait; caller returns DeploymentPending immediately
+	// handoverDetail is what the IPP to Praxis handover still waits for. The caller applies the
+	// non-IPP resources and reports the tenant pending with it.
+	handoverDetail string
+	// keepLegacyEnvoyFilter means the legacy IPP serves the tenant for the handover, so the
+	// caller keeps its EnvoyFilter current, as it does while a migration is blocked.
+	keepLegacyEnvoyFilter bool
+	// retryAfter becomes RunResult.RetryAfter.
+	retryAfter time.Duration
+}
+
+// pendingWith returns why the tenant is pending: notReady, which may be empty, and what the
+// backend switch still waits for. Empty means the tenant is not pending.
+func (o payloadProcessingSwitchOutcome) pendingWith(notReady string) string {
+	if o.handoverDetail == "" {
+		return withMigrationBlockedDetail(notReady, o.blockedReason)
+	}
+	if notReady == "" {
+		return o.handoverDetail
+	}
+	return fmt.Sprintf("%s; %s", notReady, o.handoverDetail)
 }
 
 func withMigrationBlockedDetail(detail, blockedReason string) string {
@@ -343,6 +369,8 @@ func withMigrationBlockedDetail(detail, blockedReason string) string {
 // When the plugins ConfigMap gate blocks migration it records the annotation and
 // returns blockedReason without cleaning up, so the caller can still apply non-IPP
 // resources. A non-empty pendingDetail means the caller should return pending now.
+// A tenant the legacy IPP serves is not cleaned up in one pass: beginHandover and
+// continueHandover keep IPP until Praxis has taken the gateway over.
 func reconcilePayloadProcessingSwitch(
 	ctx context.Context,
 	c client.Client,
@@ -367,11 +395,20 @@ func reconcilePayloadProcessingSwitch(
 			if err := appendAcceptedAPITranslationMigrationRiskWarning(ctx, apiReader, tenant, params); err != nil {
 				return payloadProcessingSwitchOutcome{}, err
 			}
+			return continueHandover(ctx, c, apiReader, tenant, params, configUID(mcfg), log)
 		case PayloadProcessingStatusSteady:
 			if err := appendAcceptedAPITranslationMigrationRiskWarning(ctx, apiReader, tenant, params); err != nil {
 				return payloadProcessingSwitchOutcome{}, err
 			}
+			return continueHandover(ctx, c, apiReader, tenant, params, configUID(mcfg), log)
 		case "":
+			live, err := liveTenantAnnotations(ctx, apiReader, tenant)
+			if err != nil {
+				return payloadProcessingSwitchOutcome{}, err
+			}
+			if live[AnnotationPayloadProcessingStatus] != "" {
+				return staleTenantOutcome(), nil
+			}
 			gate, gateErr := evaluatePluginsConfigMapMigration(ctx, apiReader, *params, tenant)
 			if gateErr != nil {
 				return payloadProcessingSwitchOutcome{}, fmt.Errorf("evaluate plugins ConfigMap migration: %w", gateErr)
@@ -454,15 +491,7 @@ func reconcilePayloadProcessingSwitch(
 			if gate.Forced {
 				params.Warnings = append(params.Warnings, gate.Reason)
 			}
-			if err := cleanupIPPResources(ctx, c, *params, mcfg.UID, log); err != nil {
-				return payloadProcessingSwitchOutcome{}, fmt.Errorf("cleanup IPP resources: %w", err)
-			}
-			if err := setPayloadProcessingMigrationAnnotation(ctx, c, tenant, ""); err != nil {
-				return payloadProcessingSwitchOutcome{}, fmt.Errorf("clear payload-processing migration annotation: %w", err)
-			}
-			if err := markPayloadProcessingCleanupComplete(ctx, c, tenant); err != nil {
-				return payloadProcessingSwitchOutcome{}, fmt.Errorf("mark payload-processing cleanup complete: %w", err)
-			}
+			return handOverOrTearDown(ctx, c, apiReader, tenant, live, params, mcfg, log)
 		default:
 			// Any other value is a peer claim; do not overwrite it.
 		}
@@ -473,6 +502,10 @@ func reconcilePayloadProcessingSwitch(
 	//   absent            → apply
 	//   cleanup-complete  → CAS-claim to absent, then apply
 	//   any other value   → wait for peer switch-off
+	// A handover to Praxis that the switch back interrupted is over: IPP stays.
+	if err := endHandover(ctx, c, tenant); err != nil {
+		return payloadProcessingSwitchOutcome{}, err
+	}
 	ready, err := ensureLegacyMayDeploy(ctx, c, tenant)
 	if err != nil {
 		return payloadProcessingSwitchOutcome{}, fmt.Errorf("ensure legacy may deploy: %w", err)
@@ -684,9 +717,11 @@ func isPayloadProcessingCleanupComplete(tenant client.Object) bool {
 	return payloadProcessingStatus(tenant) == PayloadProcessingStatusCleanupComplete
 }
 
+// markPayloadProcessingCleanupComplete records that IPP is gone, which also ends any handover.
 func markPayloadProcessingCleanupComplete(ctx context.Context, c client.Client, tenant client.Object) error {
 	return patchTenantAnnotations(ctx, c, tenant, func(annotations map[string]string) {
 		annotations[AnnotationPayloadProcessingStatus] = PayloadProcessingStatusCleanupComplete
+		clearHandoverAnnotations(annotations)
 	})
 }
 
@@ -898,6 +933,16 @@ func cleanupIPPResources(ctx context.Context, c client.Client, params PlatformPa
 	return nil
 }
 
+// ippWriterPresentError reports an IPP Deployment or pod that still exists, so its route and
+// status writers may still run. It ends once the Deployment and its pods are gone.
+type ippWriterPresentError struct{ msg string }
+
+func (e *ippWriterPresentError) Error() string { return e.msg }
+
+func ippWriterPresent(format string, args ...any) error {
+	return &ippWriterPresentError{msg: fmt.Sprintf(format, args...)}
+}
+
 func ensureIPPWritersStopped(ctx context.Context, c client.Client, params PlatformParams, configUID types.UID) error {
 	// The pinned IPP entrypoint enables its ExternalModel reconciler unless
 	// DISABLE_EXTERNAL_MODEL_CONTROLLER=true. MaaS does not claim to observe
@@ -914,9 +959,9 @@ func ensureIPPWritersStopped(ctx context.Context, c client.Client, params Platfo
 		if err := c.Get(ctx, client.ObjectKey{Namespace: ref.namespace, Name: ref.name}, obj); err == nil {
 			if isMaaSOwnedIPPResource(obj, configUID) {
 				if obj.GetDeletionTimestamp() != nil {
-					return fmt.Errorf("IPP writer %s/%s is terminating; defer IPP-owned HTTPRoute cleanup", ref.namespace, ref.name)
+					return ippWriterPresent("IPP writer %s/%s is terminating; defer IPP-owned HTTPRoute cleanup", ref.namespace, ref.name)
 				}
-				return fmt.Errorf("IPP writer %s/%s is still present; defer IPP-owned HTTPRoute cleanup", ref.namespace, ref.name)
+				return ippWriterPresent("IPP writer %s/%s is still present; defer IPP-owned HTTPRoute cleanup", ref.namespace, ref.name)
 			}
 		} else if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("check IPP writer %s/%s: %w", ref.namespace, ref.name, err)
@@ -935,10 +980,10 @@ func ensureIPPWritersStopped(ctx context.Context, c client.Client, params Platfo
 			}
 			app := labels["app"]
 			if app == "" {
-				return fmt.Errorf("IPP writer pod %s/%s has ambiguous identity; defer IPP-owned HTTPRoute cleanup", pod.Namespace, pod.Name)
+				return ippWriterPresent("IPP writer pod %s/%s has ambiguous identity; defer IPP-owned HTTPRoute cleanup", pod.Namespace, pod.Name)
 			}
 			if app == PayloadProcessingName || app == PayloadPreProcessingName {
-				return fmt.Errorf("IPP writer pod %s/%s is still present; defer IPP-owned HTTPRoute cleanup", pod.Namespace, pod.Name)
+				return ippWriterPresent("IPP writer pod %s/%s is still present; defer IPP-owned HTTPRoute cleanup", pod.Namespace, pod.Name)
 			}
 		}
 	}

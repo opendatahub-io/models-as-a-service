@@ -206,7 +206,17 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	r.attemptLegacyCleanup(ctx, log)
 
 	// Set final status
-	return r.setFinalStatus(ctx, &tenant, storedIPP)
+	final, err := r.setFinalStatus(ctx, &tenant, storedIPP)
+	return requeueNoLaterThan(final, runRes.RetryAfter), err
+}
+
+// requeueNoLaterThan shortens the requeue to retryAfter when the platform run asked to come
+// back sooner; zero asks for nothing.
+func requeueNoLaterThan(result ctrl.Result, retryAfter time.Duration) ctrl.Result {
+	if retryAfter > 0 && (result.RequeueAfter == 0 || retryAfter < result.RequeueAfter) {
+		result.RequeueAfter = retryAfter
+	}
+	return result
 }
 
 func (r *TenantReconciler) handleDeletion(ctx context.Context, log logr.Logger, tenant *maasv1alpha1.MaasTenantConfig) (ctrl.Result, error) {
@@ -454,7 +464,7 @@ func (r *TenantReconciler) reconcilePlatform(
 			return nil, nil, err
 		}
 		r.recordIPPResponseModesTransition(tenant, storedIPP)
-		res := ctrl.Result{RequeueAfter: 20 * time.Second}
+		res := requeueNoLaterThan(ctrl.Result{RequeueAfter: 20 * time.Second}, runRes.RetryAfter)
 		return nil, &res, nil
 	}
 
