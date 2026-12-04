@@ -3257,6 +3257,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#aitenantconsumerportalstatus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AITenantConsumerPortalStatus
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3485,6 +3496,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#aitenantconsumerportalstatus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AITenantConsumerPortalStatus
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3567,6 +3589,18 @@
 <td>AITenantRBACConfig</td>
 <td>No</td>
 <td>Deprecated compatibility field. Accepted but ignored; create standard Kubernetes RoleBindings instead.</td>
+</tr>
+<tr>
+<td>guardrails</td>
+<td>[]GuardrailAttachment</td>
+<td>No</td>
+<td>Reusable AIGuardrail policies attached as the platform-admin baseline for this tenant (at most 64). They resolve in <code>status.tenantNamespace</code> and apply to every authorized request; lower scopes add to this baseline and cannot remove it.</td>
+</tr>
+<tr>
+<td>consumerPortal</td>
+<td>AITenantConsumerPortalConfig</td>
+<td>No</td>
+<td>Consumer portal toggle: <code>enabled</code> (unset means enabled). ai-gateway-controller deploys the portal auth proxy, routes and AuthPolicies; only the default AITenant serves the portal today. Users sign in with <code>spec.oidc</code> when set, otherwise with OpenShift OAuth (see <code>status.consumerPortal</code>).</td>
 </tr>
 </tbody>
 </table>
@@ -3655,6 +3689,33 @@ For <code>spec.oidc</code> field semantics, including audience and access-token-
 <td>[]Condition</td>
 <td>Latest observations.</td>
 </tr>
+<tr>
+<td>consumerPortal</td>
+<td>AITenantConsumerPortalStatus</td>
+<td>Where the tenant's consumer portal is served and how users sign in. Written by ai-gateway-controller while the portal is served; absent otherwise. Data only: the portal's readiness and the reason it is not served are on the <code>ConsumerPortalProxyReady</code> condition.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="aitenantconsumerportalstatus">AITenantConsumerPortalStatus</h3>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>url</td>
+<td>string</td>
+<td>Required. Public consumer portal URL (<code>https://</code>, at most 2048 characters), for example <code>https://maas.apps.example.com/maas-portal/</code>.</td>
+</tr>
+<tr>
+<td>authMode</td>
+<td>string</td>
+<td>Required. <code>OIDC</code> when users sign in with the tenant's <code>spec.oidc</code> provider; <code>OpenShift</code> when the tenant has no <code>spec.oidc</code> and users sign in with the cluster's OpenShift OAuth server.</td>
+</tr>
 </tbody>
 </table>
 <hr />
@@ -3706,7 +3767,7 @@ For <code>spec.oidc</code> field semantics, including audience and access-token-
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="November 9, 2026 09:02:55 UTC">November 9, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 4, 2026 08:44:56 UTC">December 4, 2026</span>
   </span>
 
     
