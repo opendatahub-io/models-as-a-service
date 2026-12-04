@@ -80,7 +80,7 @@ func (r *MaaSModelRefReconciler) withOpenShiftRouteFallback(
 
 	routeEndpoint, found, err := r.openShiftRouteEndpoint(ctx, log, gatewayName, gatewayNamespace)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", errOpenShiftRouteLookup, err)
+		return "", fmt.Errorf("%w: %w", errOpenShiftRouteLookup, err)
 	}
 	if !found {
 		setOpenShiftRouteLookupCondition(

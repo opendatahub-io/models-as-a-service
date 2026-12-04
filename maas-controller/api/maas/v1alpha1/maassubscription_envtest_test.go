@@ -47,15 +47,15 @@ var envTest *pkgtest.Client
 var _ = BeforeSuite(func(ctx SpecContext) {
 	envTest = pkgtest.Configure(
 		pkgtest.WithScheme(clientgoscheme.AddToScheme, maasv1alpha1.AddToScheme),
-		pkgtest.WithCRDs(filepath.Join(
-			pkgtest.ProjectRoot(),
-			"deployment", "base", "maas-controller", "crd", "bases",
-			"maas.opendatahub.io_maassubscriptions.yaml",
-		), filepath.Join(
-			pkgtest.ProjectRoot(),
-			"deployment", "base", "maas-controller", "crd", "bases",
-			"maas.opendatahub.io_maasauthpolicies.yaml",
-		)),
+		pkgtest.WithCRDs(
+			filepath.Join(pkgtest.ProjectRoot(), "deployment", "base", "maas-controller", "crd", "bases",
+				"maas.opendatahub.io_maassubscriptions.yaml"),
+			filepath.Join(pkgtest.ProjectRoot(), "deployment", "base", "maas-controller", "crd", "bases",
+				"maas.opendatahub.io_maasauthpolicies.yaml"),
+			// The AITenant status schema checks share this API server.
+			filepath.Join(pkgtest.ProjectRoot(), "deployment", "base", "maas-controller", "crd", "bases",
+				"maas.opendatahub.io_aitenants.yaml"),
+		),
 	).Start()
 	Expect(envTest.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "maas-subscription-organization"}})).To(Succeed())
 })

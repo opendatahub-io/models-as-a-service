@@ -297,7 +297,11 @@ func (c *flakyListClient) List(ctx context.Context, list client.ObjectList, opts
 }
 
 func (w *failingModelRefStatusWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
-	*w.updated = obj.DeepCopyObject().(client.Object)
+	updated, ok := obj.DeepCopyObject().(client.Object)
+	if !ok {
+		return fmt.Errorf("status update captured %T, want client.Object", obj)
+	}
+	*w.updated = updated
 	return w.err
 }
 
@@ -507,8 +511,12 @@ func TestMaaSModelRef_OpenShiftRouteLookupStatusFailurePreservesGovernedStatus(t
 		routeCondition.ObservedGeneration != model.Generation {
 		t.Fatalf("OpenShift Route lookup condition = %+v, want False/GetFailed", routeCondition)
 	}
+	recorder, ok := r.Recorder.(*events.FakeRecorder)
+	if !ok {
+		t.Fatalf("Recorder captured %T, want *events.FakeRecorder", r.Recorder)
+	}
 	select {
-	case event := <-r.Recorder.(*events.FakeRecorder).Events:
+	case event := <-recorder.Events:
 		t.Fatalf("Event emitted after failed status write: %q", event)
 	default:
 	}

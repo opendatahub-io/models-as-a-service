@@ -940,6 +940,7 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 			invalid = true
 		case maasv1alpha1.ReasonGovernanceParentInactive:
 			inactive = true
+		default:
 		}
 	}
 	for _, policy := range policies {
@@ -969,6 +970,7 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 			invalid = true
 		case maasv1alpha1.ReasonGovernanceParentInactive:
 			inactive = true
+		default:
 		}
 	}
 
@@ -1083,7 +1085,7 @@ func (r *MaaSModelRefReconciler) governanceTenantState(
 		if err != nil {
 			return "", fmt.Errorf("evaluate default AITenant: %w", err)
 		}
-		return governanceParentReason(tenant.DeletionTimestamp, string(tenant.Status.Phase)), nil
+		return governanceParentReason(tenant.DeletionTimestamp, tenant.Status.Phase), nil
 	}
 
 	var tenants maasv1alpha1.AITenantList
@@ -1095,7 +1097,7 @@ func (r *MaaSModelRefReconciler) governanceTenantState(
 		if tenant.Name != effectiveTenant {
 			continue
 		}
-		return governanceParentReason(tenant.DeletionTimestamp, string(tenant.Status.Phase)), nil
+		return governanceParentReason(tenant.DeletionTimestamp, tenant.Status.Phase), nil
 	}
 	return maasv1alpha1.ReasonGovernanceParentMissing, nil
 }

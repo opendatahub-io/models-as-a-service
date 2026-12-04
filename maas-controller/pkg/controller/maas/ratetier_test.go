@@ -493,7 +493,7 @@ func TestBuildGroupedLimits_UnlimitedNextToGroups(t *testing.T) {
 	ratedIDs := []string{idA, idB}
 	sort.Strings(ratedIDs)
 	wantGrouped := `(auth.identity.selected_subscription_id == "` + ratedIDs[0] + `" || ` +
-		`auth.identity.selected_subscription_id == "` + ratedIDs[1] + `") && !request.path.endsWith("/v1/models")`
+		`auth.identity.selected_subscription_id == "` + ratedIDs[1] + `") && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 	groupedWhen, _, _ := unstructured.NestedSlice(grouped, "when")
 	if got := predicateOf(t, groupedWhen); got != wantGrouped {
 		t.Errorf("rate group predicate = %q, want %q", got, wantGrouped)
@@ -508,7 +508,7 @@ func TestBuildGroupedLimits_UnlimitedNextToGroups(t *testing.T) {
 	freeIDs := []string{idY, idZ}
 	sort.Strings(freeIDs)
 	wantFree := `(auth.identity.selected_subscription_id == "` + freeIDs[0] + `" || ` +
-		`auth.identity.selected_subscription_id == "` + freeIDs[1] + `") && !request.path.endsWith("/v1/models")`
+		`auth.identity.selected_subscription_id == "` + freeIDs[1] + `") && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 	freeWhen, _, _ := unstructured.NestedSlice(free, "when")
 	if got := predicateOf(t, freeWhen); got != wantFree {
 		t.Errorf("unlimited predicate = %q, want %q", got, wantFree)
@@ -552,7 +552,7 @@ func TestBuildGroupedLimits_LegacyKeepsKeyCounters(t *testing.T) {
 	keys := []string{legacyA.modelScoped, legacyB.modelScoped}
 	sort.Strings(keys)
 	wantPred := `(auth.identity.selected_subscription_key == "` + keys[0] + `" || ` +
-		`auth.identity.selected_subscription_key == "` + keys[1] + `") && !request.path.endsWith("/v1/models")`
+		`auth.identity.selected_subscription_key == "` + keys[1] + `") && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 	when, _, _ := unstructured.NestedSlice(grouped, "when")
 	if got := predicateOf(t, when); got != wantPred {
 		t.Errorf("legacy predicate = %q, want %q", got, wantPred)
