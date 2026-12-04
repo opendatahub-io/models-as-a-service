@@ -190,10 +190,42 @@ spec:
                       maxLength: 63
                       minLength: 1
                       type: string
+                    requestRateLimits:
+                      description: |-
+                        RequestRateLimits defines request-count-based rate limits for this model.
+                        Required unless TokenRateLimits or Unlimited is set. Mutually exclusive with Unlimited.
+                      items:
+                        description: RequestRateLimit defines a request-count rate
+                          limit
+                        properties:
+                          limit:
+                            description: |-
+                              Limit is the maximum number of requests allowed within the window.
+                              Must be between 1 and 1,000,000,000 (1 billion).
+                            format: int64
+                            maximum: 1000000000
+                            minimum: 1
+                            type: integer
+                          window:
+                            description: |-
+                              Window is the time window for rate limiting (e.g., "1m", "1h", "24h").
+                              Allowed units: s (seconds), m (minutes), h (hours). Days (d) are not
+                              supported; use hours instead (e.g., "24h" for one day).
+                              The numeric part must be between 1 and 9999.
+                            maxLength: 5
+                            minLength: 2
+                            pattern: ^[1-9]\d{0,3}(s|m|h)$
+                            type: string
+                        required:
+                        - limit
+                        - window
+                        type: object
+                      minItems: 1
+                      type: array
                     tokenRateLimits:
                       description: |-
                         TokenRateLimits defines token-based rate limits for this model.
-                        Required unless Unlimited is true.
+                        Required unless RequestRateLimits or Unlimited is set.
                       items:
                         description: TokenRateLimit defines a token rate limit
                         properties:
@@ -223,18 +255,22 @@ spec:
                       type: array
                     unlimited:
                       description: |-
-                        Unlimited grants access to this model without a token budget.
-                        Token usage is still metered. Mutually exclusive with TokenRateLimits.
+                        Unlimited grants access to this model without any rate limit budget.
+                        Token usage is still metered. Mutually exclusive with TokenRateLimits and RequestRateLimits.
                       type: boolean
                   required:
                   - name
                   - namespace
                   type: object
                   x-kubernetes-validations:
-                  - message: tokenRateLimits is required unless unlimited is true
-                    rule: has(self.tokenRateLimits) || (has(self.unlimited) && self.unlimited)
+                  - message: one of tokenRateLimits, requestRateLimits, or unlimited=true
+                      is required
+                    rule: has(self.tokenRateLimits) || has(self.requestRateLimits)
+                      || (has(self.unlimited) && self.unlimited)
                   - message: tokenRateLimits must not be set when unlimited is true
                     rule: '!(has(self.unlimited) && self.unlimited && has(self.tokenRateLimits))'
+                  - message: requestRateLimits must not be set when unlimited is true
+                    rule: '!(has(self.unlimited) && self.unlimited && has(self.requestRateLimits))'
                 minItems: 1
                 type: array
               organization:
