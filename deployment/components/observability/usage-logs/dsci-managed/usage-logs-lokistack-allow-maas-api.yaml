@@ -16,6 +16,7 @@ spec:
         operator: In
         values:
           - data-science-usage-logs-lokistack
+          - usage
   policyTypes:
     - Ingress
   ingress:
@@ -28,6 +29,13 @@ spec:
               app.kubernetes.io/name: maas-api
               app.kubernetes.io/component: api
               app.kubernetes.io/part-of: models-as-a-service
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: usage-logs-collector
       ports:
         - protocol: TCP
           port: 8080
