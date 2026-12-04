@@ -4,7 +4,11 @@ metadata:
   name: payload-processing
   namespace: openshift-ingress
 spec:
-  replicas: 1
+  # Two replicas so outlier detection on the DestinationRule can eject an
+  # unreachable endpoint while the other keeps serving. Envoy skips an ejection
+  # that would exceed maxEjectionPercent, so with one replica nothing is ejected
+  # and a terminated pod keeps failing requests until kubelet removes it.
+  replicas: 2
   selector:
     matchLabels:
       app: payload-processing
