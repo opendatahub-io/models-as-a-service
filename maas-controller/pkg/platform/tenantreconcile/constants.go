@@ -96,6 +96,47 @@ const (
 	// PayloadProcessingStatusSteady means Praxis owns and serves the tenant pipeline.
 	PayloadProcessingStatusSteady = "steady"
 
+	// AnnotationPayloadProcessingHandover drives the make-before-break IPP to Praxis switch
+	// (RHAI-48850) on MaasTenantConfig. Only maas-controller writes it. The legacy IPP keeps
+	// serving until ai-gateway-controller has a Praxis ExtProc ready under standby names and
+	// has moved the gateway's EnvoyFilter to it:
+	//   - PayloadProcessingHandoverRequested: maas-controller asks for a Praxis standby and
+	//     keeps IPP and its EnvoyFilter as they are. ai-gateway-controller answers on
+	//     AnnotationPraxisStandby. Once the standby is ready, maas-controller removes the
+	//     IPP reader binding, which stops the IPP route and status writers but not its
+	//     ext_proc, and writes cleanup-complete. For the length of the handover that status
+	//     means "the IPP writers are stopped", not "IPP is gone". ai-gateway-controller
+	//     claims steady and replaces the EnvoyFilter in place.
+	//   - PayloadProcessingHandoverDraining: the EnvoyFilter is ai-gateway-controller's.
+	//     IPP runs for AnnotationPayloadProcessingHandoverDrain longer, then is deleted
+	//     and the handover annotations are removed.
+	//   - PayloadProcessingHandoverFallback: ai-gateway-controller did not answer, as a
+	//     release without the handover does not. IPP is deleted first, as before.
+	// Absent means no handover is in progress.
+	AnnotationPayloadProcessingHandover = "maas.opendatahub.io/payload-processing-handover"
+
+	PayloadProcessingHandoverRequested = "requested"
+	PayloadProcessingHandoverDraining  = "draining"
+	PayloadProcessingHandoverFallback  = "fallback"
+
+	// AnnotationPayloadProcessingHandoverTime is when the current handover phase began (RFC 3339,
+	// with the fraction of the second).
+	AnnotationPayloadProcessingHandoverTime = "maas.opendatahub.io/payload-processing-handover-time"
+
+	// AnnotationPayloadProcessingHandoverDrain overrides how long the replaced ExtProc keeps
+	// running after traffic has moved: a Go duration from 0s to 30m, 2m when absent. An
+	// administrator sets it; both controllers read it.
+	AnnotationPayloadProcessingHandoverDrain = "maas.opendatahub.io/payload-processing-handover-drain"
+
+	// AnnotationPraxisStandby is ai-gateway-controller's side of the handover, and the only
+	// value of it maas-controller acts on is the standby being ready. Absent while a handover
+	// is requested means ai-gateway-controller has not answered yet.
+	AnnotationPraxisStandby = "maas.opendatahub.io/praxis-standby"
+
+	// PraxisStandbyReady means the standby ExtProc is available and the gateway does not use
+	// it yet.
+	PraxisStandbyReady = "ready"
+
 	// AnnotationForcePayloadProcessingMigration is the operator opt-in that allows
 	// IPP→Praxis migration when the live payload-processing-plugins ConfigMap is
 	// non-standard (RHOAIENG-98846). Value must be "true".
