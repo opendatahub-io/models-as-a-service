@@ -256,8 +256,8 @@ class TestTenantModelInference:
         assert endpoint_url.port in (None, 443), (
             f"Expected endpoint port 443, got {endpoint_url.port!r}"
         )
-        assert endpoint_url.path == case_a["model_path"], (
-            f"Expected endpoint path {case_a['model_path']!r}, got {endpoint_url.path!r}"
+        assert endpoint_url.path in ("", "/"), (
+            f"Expected gateway base path, got {endpoint_url.path!r}"
         )
         assert endpoint_host == gateway_host, (
             f"Expected MaaSModelRef endpoint host {gateway_host!r}, got {endpoint_host!r}"
@@ -265,6 +265,11 @@ class TestTenantModelInference:
         assert not endpoint_host.endswith(".svc.cluster.local"), (
             "MaaSModelRef endpoint still uses the cluster-local Gateway address"
         )
+
+        api_key = _create_tenant_api_key(
+            gateway_url, case_a, name_prefix="e2e-route-endpoint"
+        )
+        _wait_for_chat_ok(case_a, endpoint.rstrip("/"), api_key)
 
     @pytest.mark.parametrize("tenant_index", [0, 1], ids=["tenant_a", "tenant_b"])
     def test_inference_succeeds_through_tenant_gateway(self, tenant_inference_cases, tenant_index):
