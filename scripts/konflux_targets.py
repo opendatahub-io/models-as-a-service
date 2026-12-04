@@ -31,7 +31,7 @@ except ImportError as exc:  # pragma: no cover - exercised by the workflow setup
 
 ROOT = Path(__file__).resolve().parent.parent
 TEKTON_DIR = ROOT / ".tekton"
-GO_TOOLSET_DIGEST = "sha256:1a755651ffe1a438f137418d183f18ebad527ec929206c17804f93490a97869e"
+GO_TOOLSET_DIGEST = "sha256:4053e919374d739ee6b0007e412d89256b0bd065e0bc690c2b3905bbaab6500e"
 
 EXPECTED_TARGETS: dict[str, dict[str, str]] = {
     "maas-api": {
