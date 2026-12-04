@@ -1010,6 +1010,31 @@ components:
                                 type: string
                             description: Model capabilities (from opendatahub.io/model-capabilities annotation)
                             example: ["text-generation", "image-text-inferencing"]
+                        supportedRateLimitTypes:
+                            type: array
+                            items:
+                                type: string
+                                enum: ["token", "request"]
+                            description: |
+                                Quota mechanisms this model's endpoint can enforce, derived from the
+                                opendatahub.io/model-capabilities annotation. Describes what the endpoint
+                                can enforce, not what the model can do.
+
+                                Semantics are an INTERSECTION over the declared capabilities: a mechanism
+                                is advertised only if every declared capability supports it. The result is
+                                therefore independent of the order capabilities appear in the annotation.
+
+                                - chat-completions            -> ["token", "request"]
+                                - embeddings                  -> ["token", "request"]
+                                - rerank                      -> ["request"]
+                                - image-* / audio-*           -> ["request"]
+                                - chat-completions + rerank   -> ["request"]  (intersection)
+                                - absent or unrecognised      -> ["request"]  (conservative default)
+
+                                "request" is supported by every capability, so this list is never empty.
+                                An empty list would mean "no advertised quota mechanism", which is a
+                                stronger statement than this derivation makes.
+                            example: ["token", "request"]
                 kind:
                     type: string
                     description: The model reference kind (e.g., "LLMInferenceService")
@@ -1038,6 +1063,8 @@ components:
                     description: A large language model optimized for chat use cases
                     genaiUseCase: chat
                     contextWindow: "4096"
+                    modelCapabilities: ["chat-completions"]
+                    supportedRateLimitTypes: ["token", "request"]
                 kind: LLMInferenceService
                 subscriptions:
                     - name: premium-subscription

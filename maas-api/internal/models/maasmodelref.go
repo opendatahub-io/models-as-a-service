@@ -116,6 +116,7 @@ func maasModelRefToModel(u *unstructured.Unstructured) *Model {
 			var caps []string
 			if err := json.Unmarshal([]byte(raw), &caps); err == nil {
 				d.ModelCapabilities = caps
+				d.SupportedRateLimitTypes = GetSupportedRateLimitTypes(caps)
 			}
 		}
 		if d.DisplayName != "" || d.Description != "" || d.GenAIUseCase != "" || d.ContextWindow != "" || len(d.ModelCapabilities) > 0 {
