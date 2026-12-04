@@ -296,6 +296,34 @@ func (c *flakyListClient) List(ctx context.Context, list client.ObjectList, opts
 	return c.Client.List(ctx, list, opts...)
 }
 
+type refreshingSubscriptionClient struct {
+	client.Client
+	subscriptionLists int
+}
+
+func (c *refreshingSubscriptionClient) List(
+	ctx context.Context,
+	list client.ObjectList,
+	opts ...client.ListOption,
+) error {
+	if _, ok := list.(*maasv1alpha1.MaaSSubscriptionList); !ok {
+		return c.Client.List(ctx, list, opts...)
+	}
+	c.subscriptionLists++
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if c.subscriptionLists != 1 {
+		return nil
+	}
+	subscription := &maasv1alpha1.MaaSSubscription{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "tenant-b", Name: "sub1"}, subscription); err != nil {
+		return err
+	}
+	subscription.Status.Phase = maasv1alpha1.PhaseActive
+	return c.Update(ctx, subscription)
+}
+
 func (w *failingModelRefStatusWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
 	updated, ok := obj.DeepCopyObject().(client.Object)
 	if !ok {
@@ -1312,7 +1340,7 @@ func TestMaaSModelRef_GovernancePairingMustMatchResolvedTenant(t *testing.T) {
 	model := newMaaSModelRef("governance-resolved-tenant", "default", kind, "backend")
 	model.Generation = 1
 	model.Finalizers = []string{maasModelFinalizer}
-	model.Spec.TenantRef = "tenant-b"
+	model.Status.ResolvedTenantRef = "tenant-b"
 	subscription := newMaaSSubscription("sub1", "tenant-a", "team-a", model.Name, 100)
 	subscription.Spec.ModelRefs[0].Namespace = model.Namespace
 	authPolicy := newMaaSAuthPolicy("auth1", "tenant-a", "team-a",
@@ -1336,6 +1364,128 @@ func TestMaaSModelRef_GovernancePairingMustMatchResolvedTenant(t *testing.T) {
 		metav1.ConditionFalse, string(maasv1alpha1.ReasonGovernanceTenantMismatch))
 }
 
+func TestMaaSModelRef_GovernanceExplicitTenantRefTakesPrecedence(t *testing.T) {
+	const kind = "_test_governance_explicit_tenant"
+	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
+		return &fakeHandler{
+			endpoint: "https://maas.apps.example.com/model", ready: true, routeLookupReady: true,
+		}
+	}
+	defer delete(backendHandlerFactories, kind)
+
+	model := newMaaSModelRef("governance-explicit-tenant", "default", kind, "backend")
+	model.Generation = 1
+	model.Finalizers = []string{maasModelFinalizer}
+	model.Spec.TenantRef = "tenant-b"
+	model.Status.ResolvedTenantRef = "tenant-a"
+	subscription := newMaaSSubscription("sub1", "tenant-b", "team-a", model.Name, 100)
+	subscription.Spec.ModelRefs[0].Namespace = model.Namespace
+	authPolicy := newMaaSAuthPolicy("auth1", "tenant-b", "team-a",
+		maasv1alpha1.ModelRef{Name: model.Name, Namespace: model.Namespace})
+	tenant := namedTestAITenant("tenant-b", "tenant-b")
+	r, client := newTestReconciler(model, subscription, authPolicy, tenant)
+	request := types.NamespacedName{Namespace: model.Namespace, Name: model.Name}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: request}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	updated := &maasv1alpha1.MaaSModelRef{}
+	if err := client.Get(context.Background(), request, updated); err != nil {
+		t.Fatalf("Get model: %v", err)
+	}
+	if updated.Status.Phase != "Ready" ||
+		updated.Status.Endpoint != "https://maas.apps.example.com/model" {
+		t.Fatalf("Status = (%q, %q), want Ready with endpoint",
+			updated.Status.Phase, updated.Status.Endpoint)
+	}
+	assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached,
+		metav1.ConditionTrue, "GovernancePaired")
+}
+
+func TestMaaSModelRef_GovernanceRefreshesSubscriptionsAfterPolicyRead(t *testing.T) {
+	const kind = "_test_governance_subscription_refresh"
+	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
+		return &fakeHandler{
+			endpoint: "https://maas.apps.example.com/model", ready: true, routeLookupReady: true,
+		}
+	}
+	defer delete(backendHandlerFactories, kind)
+
+	model := newMaaSModelRef("governance-subscription-refresh", "default", kind, "backend")
+	model.Generation = 1
+	model.Finalizers = []string{maasModelFinalizer}
+	model.Spec.TenantRef = "tenant-b"
+	subscription := newMaaSSubscription("sub1", "tenant-b", "team-a", model.Name, 100)
+	subscription.Spec.ModelRefs[0].Namespace = model.Namespace
+	subscription.Status.Phase = maasv1alpha1.PhasePending
+	authPolicy := newMaaSAuthPolicy("auth1", "tenant-b", "team-a",
+		maasv1alpha1.ModelRef{Name: model.Name, Namespace: model.Namespace})
+	tenant := namedTestAITenant("tenant-b", "tenant-b")
+	r, backingClient := newTestReconciler(model, subscription, authPolicy, tenant)
+	r.Client = &refreshingSubscriptionClient{Client: backingClient}
+	request := types.NamespacedName{Namespace: model.Namespace, Name: model.Name}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: request}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	updated := &maasv1alpha1.MaaSModelRef{}
+	if err := backingClient.Get(context.Background(), request, updated); err != nil {
+		t.Fatalf("Get model: %v", err)
+	}
+	if updated.Status.Phase != "Ready" ||
+		updated.Status.Endpoint != "https://maas.apps.example.com/model" {
+		t.Fatalf("Status = (%q, %q), want Ready with endpoint",
+			updated.Status.Phase, updated.Status.Endpoint)
+	}
+	assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached,
+		metav1.ConditionTrue, "GovernancePaired")
+}
+
+func TestMaaSModelRef_GovernanceRetainsDegradedParentPairing(t *testing.T) {
+	const kind = "_test_governance_degraded_parents"
+	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
+		return &fakeHandler{
+			endpoint: "https://maas.apps.example.com/model", ready: true, routeLookupReady: true,
+		}
+	}
+	defer delete(backendHandlerFactories, kind)
+
+	model := newMaaSModelRef("governance-degraded-parents", "default", kind, "backend")
+	model.Generation = 1
+	model.Finalizers = []string{maasModelFinalizer}
+	model.Spec.TenantRef = "tenant-b"
+	subscription := newMaaSSubscription("sub1", "tenant-b", "team-a", model.Name, 100)
+	subscription.Spec.ModelRefs[0].Namespace = model.Namespace
+	subscription.Spec.ModelRefs = append(subscription.Spec.ModelRefs, maasv1alpha1.ModelSubscriptionRef{
+		Name: "unavailable-model", Namespace: model.Namespace,
+	})
+	subscription.Status.Phase = maasv1alpha1.PhaseDegraded
+	authPolicy := newMaaSAuthPolicy("auth1", "tenant-b", "team-a",
+		maasv1alpha1.ModelRef{Name: model.Name, Namespace: model.Namespace})
+	authPolicy.Spec.ModelRefs = append(authPolicy.Spec.ModelRefs, maasv1alpha1.ModelRef{
+		Name: "unavailable-model", Namespace: model.Namespace,
+	})
+	authPolicy.Status.Phase = maasv1alpha1.PhaseDegraded
+	tenant := namedTestAITenant("tenant-b", "tenant-b")
+	r, client := newTestReconciler(model, subscription, authPolicy, tenant)
+	request := types.NamespacedName{Namespace: model.Namespace, Name: model.Name}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: request}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	updated := &maasv1alpha1.MaaSModelRef{}
+	if err := client.Get(context.Background(), request, updated); err != nil {
+		t.Fatalf("Get model: %v", err)
+	}
+	if updated.Status.Phase != "Ready" ||
+		updated.Status.Endpoint != "https://maas.apps.example.com/model" {
+		t.Fatalf("Status = (%q, %q), want Ready with endpoint",
+			updated.Status.Phase, updated.Status.Endpoint)
+	}
+	assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached,
+		metav1.ConditionTrue, "GovernancePaired")
+}
+
 func TestMaaSModelRef_GovernancePairingMatchesResolvedTenant(t *testing.T) {
 	const kind = "_test_governance_matching_resolved_tenant"
 	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
@@ -1348,7 +1498,7 @@ func TestMaaSModelRef_GovernancePairingMatchesResolvedTenant(t *testing.T) {
 	model := newMaaSModelRef("governance-matching-resolved-tenant", "default", kind, "backend")
 	model.Generation = 1
 	model.Finalizers = []string{maasModelFinalizer}
-	model.Spec.TenantRef = "tenant-b"
+	model.Status.ResolvedTenantRef = "tenant-b"
 	subscription := newMaaSSubscription("sub1", "tenant-b", "team-a", model.Name, 100)
 	subscription.Spec.ModelRefs[0].Namespace = model.Namespace
 	authPolicy := newMaaSAuthPolicy("auth1", "tenant-b", "team-a",
@@ -1790,7 +1940,14 @@ func TestMaaSModelRef_GovernanceRequiresDiscoveredTenantNamespace(t *testing.T) 
 			}},
 			wantReady: true,
 		},
-		{name: "unlabeled tenant namespace", wantReady: false},
+		{
+			name: "unlabeled tenant namespace",
+			namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "tenant-b",
+			}},
+			wantReady: false,
+		},
+		{name: "missing tenant namespace", wantReady: false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -905,6 +905,13 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		return governanceEvaluation{}, fmt.Errorf("evaluate MaaSAuthPolicies for model %s/%s: %w",
 			model.Namespace, model.Name, err)
 	}
+	if len(subscriptions) > 0 || len(policies) > 0 {
+		subscriptions, err = findAllSubscriptionsForModelIncludingDeleting(ctx, r.Client, model.Namespace, model.Name)
+		if err != nil {
+			return governanceEvaluation{}, fmt.Errorf("evaluate MaaSSubscriptions for model %s/%s: %w",
+				model.Namespace, model.Name, err)
+		}
+	}
 
 	tenantReason, err := r.governanceTenantState(ctx, model)
 	if err != nil {
@@ -927,8 +934,7 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		if !matchesTenant {
 			continue
 		}
-		if subscription.DeletionTimestamp.IsZero() &&
-			subscription.Status.Phase == maasv1alpha1.PhaseActive {
+		if governanceParentPairable(subscription.DeletionTimestamp, subscription.Status.Phase) {
 			subscriptionNamespaces[subscription.Namespace] = struct{}{}
 		}
 		switch governanceParentReason(subscription.DeletionTimestamp, string(subscription.Status.Phase)) {
@@ -951,13 +957,12 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		if !matchesTenant {
 			continue
 		}
-		if policy.DeletionTimestamp.IsZero() &&
-			policy.Status.Phase == maasv1alpha1.PhaseActive {
+		if governanceParentPairable(policy.DeletionTimestamp, policy.Status.Phase) {
 			if _, paired := subscriptionNamespaces[policy.Namespace]; paired {
 				return governanceEvaluation{
 					attached: true,
 					reason:   maasv1alpha1.ReasonGovernancePaired,
-					message:  "Active governance pairing found",
+					message:  "Active or degraded governance pairing found",
 				}, nil
 			}
 		}
@@ -1026,6 +1031,11 @@ func governanceParentReason(deletionTimestamp *metav1.Time, phase string) maasv1
 	default:
 		return maasv1alpha1.ReasonGovernanceParentInactive
 	}
+}
+
+func governanceParentPairable(deletionTimestamp *metav1.Time, phase maasv1alpha1.Phase) bool {
+	return deletionTimestamp.IsZero() &&
+		(phase == maasv1alpha1.PhaseActive || phase == maasv1alpha1.PhaseDegraded)
 }
 
 func governanceReasonMessage(reason maasv1alpha1.ConditionReason) string {
@@ -1189,7 +1199,7 @@ func (r *MaaSModelRefReconciler) setGovernanceCondition(
 	if governance.attached {
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = string(maasv1alpha1.ReasonGovernancePaired)
-		cond.Message = "Active governance pairing found"
+		cond.Message = "Active or degraded governance pairing found"
 	} else {
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = string(governance.reason)

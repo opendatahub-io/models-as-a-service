@@ -374,6 +374,12 @@ func TestOpenShiftRouteFallbackRejectsInsecureTLS(t *testing.T) {
 				route.Spec.TLS.InsecureEdgeTerminationPolicy = routv1.InsecureEdgeTerminationPolicyAllow
 			},
 		},
+		{
+			name: "passthrough termination",
+			mutate: func(route *routv1.Route) {
+				route.Spec.TLS.Termination = routv1.TLSTerminationPassthrough
+			},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -470,6 +476,37 @@ func TestOpenShiftRouteCacheHTTPFallsBackToLegacyHTTPSRoute(t *testing.T) {
 	}
 	if !found || endpoint.Protocol != "https" || endpoint.Host != "https.apps.example.com" {
 		t.Fatalf("openShiftRouteEndpoint = (%+v, %t), want https://https.apps.example.com", endpoint, found)
+	}
+}
+
+func TestOpenShiftRouteDirectFallbackIgnoresCachedServiceNames(t *testing.T) {
+	cacheService := newGatewayService("cache-gateway-service", "tenant-ingress", "tenant-gateway")
+	cacheRoute := newAdmittedRoute(
+		"tenant-gateway-route-http", "tenant-ingress", "http.apps.example.com", "cache-gateway-service", false)
+	cacheReader := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(cacheService, cacheRoute).
+		Build()
+
+	directRoute := newAdmittedRoute(
+		"tenant-gateway-route-https", "tenant-ingress", "https.apps.example.com", "cache-gateway-service", true)
+	directRoute.Labels = nil
+	apiReader := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(directRoute).
+		Build()
+
+	r := &MaaSModelRefReconciler{
+		gatewayResourceCache: cacheReader,
+		APIReader:            apiReader,
+	}
+	endpoint, found, err := r.openShiftRouteEndpoint(
+		context.Background(), zap.New(zap.UseDevMode(true)), "tenant-gateway", "tenant-ingress")
+	if err != nil {
+		t.Fatalf("openShiftRouteEndpoint: unexpected error: %v", err)
+	}
+	if found {
+		t.Fatalf("openShiftRouteEndpoint = (%+v, true), want not found without a direct Service", endpoint)
 	}
 }
 

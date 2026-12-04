@@ -131,9 +131,6 @@ func (r *MaaSModelRefReconciler) openShiftRouteEndpoint(
 			return openShiftRouteEndpoint{}, false, err
 		}
 		apiServiceNames := gatewayServiceNames(services, gatewayName)
-		for serviceName := range serviceNames {
-			apiServiceNames[serviceName] = struct{}{}
-		}
 		serviceNames = apiServiceNames
 
 		routes, err = r.listGatewayRoutes(ctx, gatewayNamespace, gatewayName, false)
@@ -286,17 +283,17 @@ func admittedHostOnlyRouteEndpoint(
 	return openShiftRouteEndpoint{Protocol: "https", Host: host}, true
 }
 
+// Reencrypt is the supported Route termination because the fallback cannot verify
+// that a passthrough Route host is covered by the Gateway certificate.
 func secureRouteTLS(route routv1.Route) bool {
 	if route.Spec.TLS == nil {
 		return false
 	}
-	if route.Spec.TLS.Termination != routv1.TLSTerminationReencrypt &&
-		route.Spec.TLS.Termination != routv1.TLSTerminationPassthrough {
+	if route.Spec.TLS.Termination != routv1.TLSTerminationReencrypt {
 		return false
 	}
 	return route.Spec.TLS.InsecureEdgeTerminationPolicy != routv1.InsecureEdgeTerminationPolicyAllow
 }
-
 func admittedRouteHost(route routv1.Route) string {
 	for _, ingress := range route.Status.Ingress {
 		if ingress.Host == "" {
