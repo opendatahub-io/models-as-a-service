@@ -707,7 +707,7 @@ func TestRunPlatformBlockedMigrationRendersEnvoyFilterOnlyOverLegacyIPP(t *testi
 			Operation:  metav1.ManagedFieldsOperationApply,
 			APIVersion: "networking.istio.io/v1alpha3",
 			FieldsType: "FieldsV1",
-			FieldsV1:   &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:priority":{}}}`)},
+			FieldsV1:   metav1.NewFieldsV1(`{"f:spec":{"f:priority":{}}}`),
 		}})
 		require.NoError(t, unstructured.SetNestedField(ef.Object, int64(77), "spec", "priority"))
 		return ef

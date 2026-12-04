@@ -231,7 +231,7 @@ The limit works as follows:
 - A request over the limit gets `429 Too Many Requests`. The response does not name the limit or the window; this page does.
 - Each tenant has its own limit, taken from the `MaasTenantConfig` in its namespace.
 
-The controller attaches the limit to every HTTPRoute that the tenant Gateway accepted and that has a path match for `/v1/batches` (`PathPrefix` or `Exact`) with no method or with method `POST`. The route batch-gateway creates is one. The limit is a RateLimitPolicy named `maas-batch-limit-<route name>-<suffix>` in the route's namespace; the suffix is derived from the tenant namespace, so all policies of one tenant end with the same one. A Gateway without such a route gets no policy. A route that serves only `/v1/files`, or whose `/v1/batches` match is for another method such as `GET`, is not limited. If a policy cannot be applied, the `MaasTenantConfig` reports `Degraded` with reason `BatchCreationLimitNotApplied`, or `MultipleWarnings` when it has another warning at the same time. In both cases the condition message contains `batch creation limit not applied` and the cause.
+The controller attaches the limit to every HTTPRoute that the tenant Gateway accepted and that has a path match for `/v1/batches` (`PathPrefix` or `Exact`) with no method or with method `POST`. The route batch-gateway creates is one. The limit is a RateLimitPolicy named `maas-batch-limit-<route name>-<suffix>` in the route's namespace; the suffix is derived from the tenant namespace, so all policies of one tenant end with the same one. A Gateway without such a route gets no policy. A route that serves only `/v1/files`, or whose `/v1/batches` match is for another method such as `GET`, is not limited. If a policy cannot be applied, the `MaasTenantConfig` reports `Degraded` with reason `BatchCreationLimitNotApplied`, or `MultipleWarnings` when it has another warning at the same time. In both cases the condition message contains `batch creation limit not applied` and the cause. The condition reports a policy the controller could not apply. It does not report a policy that Kuadrant accepted but does not enforce: for that, check the `ENFORCED` column below.
 
 To change the limit, set `spec.batch.creationRateLimit`. Do not edit the policy: the controller overwrites it.
 
@@ -249,7 +249,7 @@ Remove the block to return to the default. To list the policies with the route e
 kubectl get ratelimitpolicy -A -l app.kubernetes.io/component=batch-creation-limit -o wide
 ```
 
-Keep no other RateLimitPolicy on the batch route: with two on one route, only the more recently created one takes effect. For the same reason, tenants that need different limits need a batch route each: a route attached to the Gateways of two tenants gets one of the two limits.
+Keep no other RateLimitPolicy on the batch route: with two on one route, Kuadrant enforces only one of them. For the same reason, tenants that need different limits need a batch route each: a route attached to the Gateways of two tenants gets one of the two limits. While the two limits differ, both tenants report `Degraded` as described above, and the message names the route and the other tenant.
 
 ---
 

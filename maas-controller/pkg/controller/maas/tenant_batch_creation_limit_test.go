@@ -308,34 +308,103 @@ func TestEnsureBatchCreationLimitsOnRouteSharedByTenants(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 	redteamGateway := maasv1alpha1.TenantGatewayRef{Namespace: testTenantGatewayNamespace, Name: "redteam-gateway"}
+	redteamAITenant := &maasv1alpha1.AITenant{
+		ObjectMeta: metav1.ObjectMeta{Name: "redteam", Namespace: tenantreconcile.DefaultAITenantNamespace},
+		Status:     maasv1alpha1.AITenantStatus{GatewayRef: redteamGateway},
+	}
+	defaultTenant := batchTestTenant(nil)
 	redteam := batchTestTenant(&maasv1alpha1.BatchCreationRateLimit{Limit: 5, Window: "1m"})
-	redteam.Namespace = "ai-tenant-redteam"
+	redteam.Namespace = tenantreconcile.TenantNamespaceForAITenant("redteam", batchTestTenantNamespace)
 	redteam.Labels = map[string]string{tenantreconcile.LabelManagedByAITenant: "true", tenantreconcile.LabelTenantName: "redteam"}
 
 	route := batchGatewayRoute("batch-api", "shared")
 	route.Spec.ParentRefs = append(route.Spec.ParentRefs, gatewayParentRef(redteamGateway.Name))
 	setRouteAccepted(route, metav1.ConditionTrue)
-	cl := fake.NewClientBuilder().WithScheme(batchTestScheme(t)).WithObjects(route).Build()
-	r := &TenantReconciler{Client: cl, Scheme: cl.Scheme(), TenantNamespace: batchTestTenantNamespace}
+	cl := fake.NewClientBuilder().WithScheme(batchTestScheme(t)).
+		WithObjects(route, redteamAITenant, defaultTenant, redteam).WithStatusSubresource(redteamAITenant).Build()
+	r := &TenantReconciler{
+		Client: cl, Scheme: cl.Scheme(), TenantNamespace: batchTestTenantNamespace,
+		GatewayName: testTenantGatewayName, GatewayNamespace: testTenantGatewayNamespace,
+	}
 
-	// when
-	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), batchTestTenant(nil), batchTestGateway, batchTestConfig)).To(BeEmpty())
-	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), redteam, redteamGateway, batchTestConfig)).To(BeEmpty())
+	// when the two tenants set different limits
+	defaultWarning := r.ensureBatchCreationLimits(ctx, logr.Discard(), defaultTenant, batchTestGateway, batchTestConfig)
+	redteamWarning := r.ensureBatchCreationLimits(ctx, logr.Discard(), redteam, redteamGateway, batchTestConfig)
 
-	// then
+	// then each tenant names the route and the other tenant, and both keep their policy
+	g.Expect(defaultWarning).To(HavePrefix("batch creation limit not applied: HTTPRoute batch-api/shared is shared with tenant " + redteam.Namespace))
+	g.Expect(redteamWarning).To(HavePrefix("batch creation limit not applied: HTTPRoute batch-api/shared is shared with tenant " + batchTestTenantNamespace))
 	policies := batchLimitPolicies(g, cl)
 	g.Expect(policies).To(HaveLen(2))
-	for _, tenantNamespace := range []string{batchTestTenantNamespace, "ai-tenant-redteam"} {
+	for _, tenantNamespace := range []string{batchTestTenantNamespace, redteam.Namespace} {
 		name := batchCreationLimitPolicyName(tenantNamespace, "shared")
 		policy, found := policies[types.NamespacedName{Namespace: "batch-api", Name: name}]
 		g.Expect(found).To(BeTrue(), name)
 		g.Expect(policy.GetLabels()).To(HaveKeyWithValue(tenantreconcile.LabelTenantNamespace, tenantNamespace))
 	}
 
+	// when the tenants set the same limit, written in another unit
+	redteam.Spec.Batch.CreationRateLimit = &maasv1alpha1.BatchCreationRateLimit{Limit: defaultBatchCreationLimit, Window: "60s"}
+	g.Expect(cl.Update(ctx, redteam)).To(Succeed())
+
+	// then the shared route is no warning
+	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), defaultTenant, batchTestGateway, batchTestConfig)).To(BeEmpty())
+	g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), redteam, redteamGateway, batchTestConfig)).To(BeEmpty())
+	g.Expect(batchLimitPolicies(g, cl)).To(HaveLen(2))
+
 	// when one tenant goes, the other keeps its policy
 	g.Expect(r.deleteBatchCreationLimits(ctx, logr.Discard(), redteam, nil)).To(Succeed())
 	g.Expect(batchLimitPolicies(g, cl)).To(HaveKey(types.NamespacedName{Namespace: "batch-api", Name: batchPolicyName("shared")}))
 	g.Expect(batchLimitPolicies(g, cl)).To(HaveLen(1))
+}
+
+// A tenant whose Gateway did not accept the shared route, or that has no MaasTenantConfig,
+// attaches no policy to it, so its limit is no conflict.
+func TestEnsureBatchCreationLimitsIgnoresTenantsWithoutAPolicyOnTheRoute(t *testing.T) {
+	ctx := context.Background()
+	redteamGateway := maasv1alpha1.TenantGatewayRef{Namespace: testTenantGatewayNamespace, Name: "redteam-gateway"}
+	redteamAITenant := &maasv1alpha1.AITenant{
+		ObjectMeta: metav1.ObjectMeta{Name: "redteam", Namespace: tenantreconcile.DefaultAITenantNamespace},
+		Status:     maasv1alpha1.AITenantStatus{GatewayRef: redteamGateway},
+	}
+	redteam := batchTestTenant(&maasv1alpha1.BatchCreationRateLimit{Limit: 5, Window: "1m"})
+	redteam.Namespace = tenantreconcile.TenantNamespaceForAITenant("redteam", batchTestTenantNamespace)
+	sharedRoute := func() *gatewayapiv1.HTTPRoute {
+		route := batchGatewayRoute("batch-api", "shared")
+		route.Spec.ParentRefs = append(route.Spec.ParentRefs, gatewayParentRef(redteamGateway.Name))
+		setRouteAccepted(route, metav1.ConditionTrue)
+		return route
+	}
+	notAccepted := sharedRoute()
+	notAccepted.Status.Parents[1].Conditions[0].Status = metav1.ConditionFalse
+
+	for name, objects := range map[string][]client.Object{
+		"the other Gateway did not accept the route": {notAccepted, redteamAITenant, redteam},
+		"the other tenant has no MaasTenantConfig":   {sharedRoute(), redteamAITenant},
+	} {
+		g := NewWithT(t)
+		cl := fake.NewClientBuilder().WithScheme(batchTestScheme(t)).
+			WithObjects(objects...).WithStatusSubresource(redteamAITenant).Build()
+		r := &TenantReconciler{
+			Client: cl, Scheme: cl.Scheme(), TenantNamespace: batchTestTenantNamespace,
+			GatewayName: testTenantGatewayName, GatewayNamespace: testTenantGatewayNamespace,
+		}
+
+		g.Expect(r.ensureBatchCreationLimits(ctx, logr.Discard(), batchTestTenant(nil), batchTestGateway, batchTestConfig)).To(BeEmpty(), name)
+		g.Expect(batchLimitPolicies(g, cl)).To(HaveLen(1), name)
+	}
+}
+
+func TestSameBatchCreationRate(t *testing.T) {
+	g := NewWithT(t)
+	rate := func(limit int32, window string) maasv1alpha1.BatchCreationRateLimit {
+		return maasv1alpha1.BatchCreationRateLimit{Limit: limit, Window: window}
+	}
+	g.Expect(sameBatchCreationRate(rate(20, "1m"), rate(20, "1m"))).To(BeTrue())
+	g.Expect(sameBatchCreationRate(rate(20, "1m"), rate(20, "60s"))).To(BeTrue())
+	g.Expect(sameBatchCreationRate(rate(20, "24h"), rate(20, "1440m"))).To(BeTrue())
+	g.Expect(sameBatchCreationRate(rate(20, "1m"), rate(5, "1m"))).To(BeFalse())
+	g.Expect(sameBatchCreationRate(rate(20, "1m"), rate(20, "1h"))).To(BeFalse())
 }
 
 func TestBatchCreationLimitPolicyName(t *testing.T) {
@@ -436,4 +505,36 @@ func TestBatchRouteChanged(t *testing.T) {
 		Conditions:     []metav1.Condition{{Type: "kuadrant.io/RateLimitPolicyAffected", Status: metav1.ConditionTrue, Reason: "Accepted"}},
 	})
 	g.Expect(changed.Update(event.UpdateEvent{ObjectOld: batch, ObjectNew: affected})).To(BeFalse())
+}
+
+func TestBatchCreationRateChanged(t *testing.T) {
+	g := NewWithT(t)
+	p := batchCreationRateChanged()
+	unset := batchTestTenant(nil)
+	explicitDefault := batchTestTenant(&maasv1alpha1.BatchCreationRateLimit{Limit: defaultBatchCreationLimit, Window: "60s"})
+	raised := batchTestTenant(&maasv1alpha1.BatchCreationRateLimit{Limit: 100, Window: "1h"})
+
+	g.Expect(p.Create(event.CreateEvent{Object: unset})).To(BeTrue())
+	g.Expect(p.Delete(event.DeleteEvent{Object: unset})).To(BeTrue())
+	g.Expect(p.Update(event.UpdateEvent{ObjectOld: unset, ObjectNew: raised})).To(BeTrue())
+	g.Expect(p.Update(event.UpdateEvent{ObjectOld: raised, ObjectNew: unset})).To(BeTrue())
+	// The same rate, spelled out, and an update that leaves the limit alone change nothing.
+	g.Expect(p.Update(event.UpdateEvent{ObjectOld: unset, ObjectNew: explicitDefault})).To(BeFalse())
+	g.Expect(p.Update(event.UpdateEvent{ObjectOld: raised, ObjectNew: raised.DeepCopy()})).To(BeFalse())
+}
+
+func TestMapMaasTenantConfigToOthers(t *testing.T) {
+	g := NewWithT(t)
+	changed := batchTestTenant(nil)
+	redteam := batchTestTenant(nil)
+	redteam.Namespace = "ai-tenant-redteam"
+	blueteam := batchTestTenant(nil)
+	blueteam.Namespace = "ai-tenant-blueteam"
+	cl := fake.NewClientBuilder().WithScheme(batchTestScheme(t)).WithObjects(changed, redteam, blueteam).Build()
+	r := &TenantReconciler{Client: cl, TenantNamespace: batchTestTenantNamespace}
+
+	g.Expect(r.mapMaasTenantConfigToOthers(context.Background(), changed)).To(ConsistOf(
+		reconcile.Request{NamespacedName: client.ObjectKeyFromObject(redteam)},
+		reconcile.Request{NamespacedName: client.ObjectKeyFromObject(blueteam)},
+	))
 }

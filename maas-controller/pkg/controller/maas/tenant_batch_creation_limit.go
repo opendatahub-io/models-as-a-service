@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -84,6 +85,17 @@ func batchCreationRate(tenant *maasv1alpha1.MaasTenantConfig) maasv1alpha1.Batch
 	return maasv1alpha1.BatchCreationRateLimit{Limit: defaultBatchCreationLimit, Window: defaultBatchCreationWindow}
 }
 
+// sameBatchCreationRate reports whether two limits are the same rate. "60s" and "1m" are
+// one window.
+func sameBatchCreationRate(a, b maasv1alpha1.BatchCreationRateLimit) bool {
+	aWindow, aErr := time.ParseDuration(a.Window)
+	bWindow, bErr := time.ParseDuration(b.Window)
+	if aErr != nil || bErr != nil {
+		return a == b
+	}
+	return a.Limit == b.Limit && aWindow == bWindow
+}
+
 // isBatchRoute reports whether the route names /v1/batches in a path match, as an exact
 // path or as a prefix. A match without a path does not count, nor does a wider prefix:
 // every model route has a rule that matches on the X-Gateway-Model-Name header alone, and
@@ -125,7 +137,7 @@ func batchCreationLimitPolicyName(tenantNamespace, routeName string) string {
 
 // batchCreationLimitPolicy builds a tenant's RateLimitPolicy for one Batch API route. A
 // route attached to the Gateways of two tenants gets a policy from each, and Kuadrant
-// enforces one of them.
+// enforces one of them. ensureBatchCreationLimits warns when their limits differ.
 func batchCreationLimitPolicy(route *gatewayapiv1.HTTPRoute, tenantNamespace string, rate maasv1alpha1.BatchCreationRateLimit) unstructured.Unstructured {
 	policy := unstructured.Unstructured{Object: map[string]any{
 		"spec": map[string]any{
@@ -154,6 +166,34 @@ func batchCreationLimitPolicy(route *gatewayapiv1.HTTPRoute, tenantNamespace str
 	return policy
 }
 
+// tenantsWithAnotherLimit returns the namespaces of the other tenants whose Gateway
+// accepted the route and whose creation limit differs from rate. Each tenant attaches a
+// policy of its own to the route and Kuadrant enforces one policy per route, so one of
+// the limits is not in effect.
+func (r *TenantReconciler) tenantsWithAnotherLimit(
+	ctx context.Context,
+	tenant *maasv1alpha1.MaasTenantConfig,
+	route *gatewayapiv1.HTTPRoute,
+	rate maasv1alpha1.BatchCreationRateLimit,
+) []string {
+	var namespaces []string
+	for gateway := range acceptedRouteParents(route) {
+		for _, request := range r.maasTenantConfigsForGateway(ctx, gateway) {
+			if request.Namespace == tenant.Namespace || slices.Contains(namespaces, request.Namespace) {
+				continue
+			}
+			// A tenant without a MaasTenantConfig attaches no policy.
+			var other maasv1alpha1.MaasTenantConfig
+			if err := r.Get(ctx, request.NamespacedName, &other); err != nil || sameBatchCreationRate(batchCreationRate(&other), rate) {
+				continue
+			}
+			namespaces = append(namespaces, request.Namespace)
+		}
+	}
+	slices.Sort(namespaces)
+	return namespaces
+}
+
 // ensureBatchCreationLimits applies the tenant's creation limit to every Batch API route
 // the tenant Gateway accepted, and removes it from routes that stopped being one. Config
 // owns the policies, as it owns the rest of the tenant platform.
@@ -161,6 +201,9 @@ func batchCreationLimitPolicy(route *gatewayapiv1.HTTPRoute, tenantNamespace str
 // The routes live in namespaces the tenant does not control, so a failure does not stop
 // the tenant reconcile: it is logged and returned as a warning for the Degraded condition.
 // One route's failure does not keep the others from their policy.
+//
+// A route shared with a tenant that sets another limit keeps its policy, so creation stays
+// limited, and is reported in the same warning: only one of the two limits is enforced.
 func (r *TenantReconciler) ensureBatchCreationLimits(
 	ctx context.Context,
 	log logr.Logger,
@@ -169,6 +212,7 @@ func (r *TenantReconciler) ensureBatchCreationLimits(
 	mcfg *maasv1alpha1.Config,
 ) string {
 	var failures []error
+	var messages []string
 	var policies []unstructured.Unstructured
 	var routes gatewayapiv1.HTTPRouteList
 	if err := r.List(ctx, &routes); err != nil {
@@ -183,6 +227,12 @@ func (r *TenantReconciler) ensureBatchCreationLimits(
 		if !route.DeletionTimestamp.IsZero() || !isBatchRoute(route) || !acceptedRouteParents(route).Has(tenantGateway) {
 			continue
 		}
+		if others := r.tenantsWithAnotherLimit(ctx, tenant, route, rate); len(others) > 0 {
+			messages = append(messages, fmt.Sprintf(
+				"HTTPRoute %s/%s is shared with tenant %s, which sets another limit, and only one limit is enforced on a route: "+
+					"give each tenant a batch route of its own or the same limit",
+				route.Namespace, route.Name, strings.Join(others, ", ")))
+		}
 		policy := batchCreationLimitPolicy(route, tenant.Namespace, rate)
 		// A policy that could not be applied is still wanted, so it is not deleted below.
 		policies = append(policies, policy)
@@ -193,13 +243,14 @@ func (r *TenantReconciler) ensureBatchCreationLimits(
 	if err := r.deleteBatchCreationLimits(ctx, log, tenant, policies); err != nil {
 		failures = append(failures, err)
 	}
-	if len(failures) == 0 {
-		return ""
+	if len(failures) > 0 {
+		log.Error(errors.Join(failures...), "failed to reconcile batch creation limits")
 	}
-	log.Error(errors.Join(failures...), "failed to reconcile batch creation limits")
-	messages := make([]string, 0, len(failures))
 	for _, failure := range failures {
 		messages = append(messages, failure.Error())
+	}
+	if len(messages) == 0 {
+		return ""
 	}
 	return "batch creation limit not applied: " + strings.Join(messages, "; ")
 }
