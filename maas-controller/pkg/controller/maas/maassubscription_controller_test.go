@@ -18,8 +18,10 @@ package maas
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -40,6 +42,7 @@ import (
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
+	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
 
 type clientRejectingJobGets struct {
@@ -568,6 +571,456 @@ func TestMaaSSubscriptionReconciler_DuplicateReconciliation(t *testing.T) {
 		t.Errorf("redundant TokenRateLimitPolicy update: ResourceVersion changed from %s to %s; "+
 			"reconciling sub-b should not update the TokenRateLimitPolicy when content is identical to sub-a's reconciliation",
 			rvAfterA, rvAfterB)
+	}
+}
+
+// TestMaaSSubscriptionReconciler_SharedRouteModelRefsShareLimits verifies that
+// modelrefs resolving to the same HTTPRoute each get a TRLP carrying the limit
+// groups of every modelref on that route (RHAI-135613). Kuadrant enforces only
+// one TokenRateLimitPolicy per target (GEP-713 "None" merge, oldest wins), so
+// without shared content the subscriptions of every modelref but the enforced
+// policy's match no limit and fall to the gateway default-deny limit.
+func TestMaaSSubscriptionReconciler_SharedRouteModelRefsShareLimits(t *testing.T) {
+	const (
+		namespace   = "default"
+		llmisvcName = "shared-llm"
+	)
+	route := &gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-route", Namespace: namespace, Labels: map[string]string{
+			"app.kubernetes.io/name":      llmisvcName,
+			"app.kubernetes.io/component": "llminferenceservice-router",
+			"app.kubernetes.io/part-of":   "llminferenceservice",
+		}},
+	}
+	// Two per-tenant modelrefs for one shared LLMInferenceService: both
+	// resolve to the same route.
+	refA := newMaaSModelRefForLLMISvc("ref-a", namespace, llmisvcName)
+	refB := newMaaSModelRefForLLMISvc("ref-b", namespace, llmisvcName)
+	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
+	subB := newMaaSSubscription("sub-b", namespace, "team-b", "ref-b", 200)
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(route, refA, refB, subA, subB).
+		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}).
+		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
+		Build()
+
+	r := &MaaSSubscriptionReconciler{Client: c, APIReader: c, Scheme: scheme}
+	ctx := context.Background()
+
+	getTRLPLimits := func(t *testing.T, name string) (map[string]any, map[string]any) {
+		t.Helper()
+		trlp := &unstructured.Unstructured{}
+		trlp.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+		if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, trlp); err != nil {
+			t.Fatalf("Get TokenRateLimitPolicy %q: %v", name, err)
+		}
+		spec, ok := trlp.Object["spec"].(map[string]any)
+		if !ok {
+			t.Fatalf("TRLP %q has no spec: %v", name, trlp.Object)
+		}
+		limits, ok := spec["limits"].(map[string]any)
+		if !ok {
+			t.Fatalf("TRLP %q has no limits: %v", name, spec)
+		}
+		return limits, spec
+	}
+
+	assertCoversBothTenants := func(t *testing.T, name string, limits map[string]any) {
+		t.Helper()
+		// Two distinct rate sets (100/min and 200/min) must yield two limit
+		// groups, and every group's when predicates must cover both tenants'
+		// model-scoped identities.
+		if len(limits) != 2 {
+			t.Errorf("TRLP %q has %d limit groups, want 2 (one per distinct rate set)", name, len(limits))
+		}
+		raw, err := json.Marshal(limits)
+		if err != nil {
+			t.Fatalf("Marshal limits: %v", err)
+		}
+		for _, identity := range []string{
+			SubscriptionRateLimitID("default/sub-a@default/ref-a"),
+			SubscriptionRateLimitID("default/sub-b@default/ref-b"),
+		} {
+			if !strings.Contains(string(raw), identity) {
+				t.Errorf("TRLP %q limits do not cover identity %q: %s", name, identity, raw)
+			}
+		}
+	}
+
+	// Reconcile only sub-a: its TRLP must already cover sub-b, because every
+	// TRLP on a shared route is built from the subscriptions of all modelrefs
+	// resolving to the route, regardless of reconcile order.
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-a", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a: %v", err)
+	}
+	limitsA, specA := getTRLPLimits(t, "maas-trlp-ref-a")
+	assertCoversBothTenants(t, "maas-trlp-ref-a", limitsA)
+
+	// Reconcile sub-b: its TRLP must carry identical limits, so it does not
+	// matter which of the two policies Kuadrant enforces.
+	reqB := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-b", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqB); err != nil {
+		t.Fatalf("Reconcile sub-b: %v", err)
+	}
+	limitsB, specB := getTRLPLimits(t, "maas-trlp-ref-b")
+	assertCoversBothTenants(t, "maas-trlp-ref-b", limitsB)
+
+	if !reflect.DeepEqual(specA, specB) {
+		t.Errorf("TRLP specs differ between modelrefs sharing one route:\nref-a: %v\nref-b: %v", specA, specB)
+	}
+
+	// The subscriptions annotation must list only the subscriptions that
+	// directly reference the TRLP's own modelref. cleanupStaleTRLPs deletes a
+	// TRLP when a subscription listed in that annotation drops the modelref,
+	// so listing shared-route sibling contributors there makes every
+	// subscription delete its siblings' TRLPs and the recreating reconciles
+	// fight forever (each recreate re-triggers the sibling's cleanup).
+	assertTRLPAnnotation := func(t *testing.T, name, key, want string) {
+		t.Helper()
+		trlp := &unstructured.Unstructured{}
+		trlp.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+		if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, trlp); err != nil {
+			t.Fatalf("Get TokenRateLimitPolicy %q: %v", name, err)
+		}
+		if got := trlp.GetAnnotations()[key]; got != want {
+			t.Errorf("TRLP %q annotation %q = %q, want %q", name, key, got, want)
+		}
+	}
+	assertTRLPAnnotation(t, "maas-trlp-ref-a", "maas.opendatahub.io/subscriptions", "default/sub-a")
+	assertTRLPAnnotation(t, "maas-trlp-ref-b", "maas.opendatahub.io/subscriptions", "default/sub-b")
+	// The union contributor list is kept separately for observability.
+	assertTRLPAnnotation(t, "maas-trlp-ref-a", "maas.opendatahub.io/shared-route-subscriptions", "default/sub-a,default/sub-b")
+	assertTRLPAnnotation(t, "maas-trlp-ref-b", "maas.opendatahub.io/shared-route-subscriptions", "default/sub-a,default/sub-b")
+
+	// Regression for the reconcile fight: reconciling either subscription
+	// again must not delete the sibling's TRLP. Before the direct/sibling
+	// annotation split, each reconcile's stale cleanup found itself in the
+	// sibling TRLP's subscriptions annotation (written there by the union)
+	// and deleted it.
+	for _, req := range []ctrl.Request{reqA, reqB, reqA} {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %s: %v", req.Name, err)
+		}
+	}
+	for _, name := range []string{"maas-trlp-ref-a", "maas-trlp-ref-b"} {
+		getTRLPLimits(t, name) // fails the test if the TRLP was deleted
+	}
+}
+
+// TestMaaSSubscriptionReconciler_SharedRouteSiblingTRLPRebuiltOnSubscriptionChange
+// verifies that creating or deleting a subscription rebuilds the sibling
+// modelrefs' TokenRateLimitPolicies on a shared HTTPRoute, not only the
+// subscription's own modelref's policy (RHAI-135613). Kuadrant enforces only
+// one TRLP per route target (oldest wins), so the enforced policy may be a
+// sibling's; leaving it stale would keep the subscription's requests on the
+// gateway default-deny limit, or keep a deleted subscription's limits alive.
+func TestMaaSSubscriptionReconciler_SharedRouteSiblingTRLPRebuiltOnSubscriptionChange(t *testing.T) {
+	const (
+		namespace   = "default"
+		llmisvcName = "shared-llm"
+	)
+	route := &gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-route", Namespace: namespace, Labels: map[string]string{
+			"app.kubernetes.io/name":      llmisvcName,
+			"app.kubernetes.io/component": "llminferenceservice-router",
+			"app.kubernetes.io/part-of":   "llminferenceservice",
+		}},
+	}
+	refA := newMaaSModelRefForLLMISvc("ref-a", namespace, llmisvcName)
+	refB := newMaaSModelRefForLLMISvc("ref-b", namespace, llmisvcName)
+	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
+	subB := newMaaSSubscription("sub-b", namespace, "team-b", "ref-b", 200)
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(route, refA, refB, subA).
+		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}, &batcv1.Job{}).
+		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
+		Build()
+
+	r := &MaaSSubscriptionReconciler{Client: c, APIReader: c, Scheme: scheme, AppNamespace: "odh-ai-gateway-infra"}
+	ctx := context.Background()
+
+	trlpLimits := func(t *testing.T, name string) map[string]any {
+		t.Helper()
+		trlp := &unstructured.Unstructured{}
+		trlp.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+		if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, trlp); err != nil {
+			t.Fatalf("Get TokenRateLimitPolicy %q: %v", name, err)
+		}
+		limits, found, err := unstructured.NestedMap(trlp.Object, "spec", "limits")
+		if err != nil || !found {
+			t.Fatalf("TRLP %q has no limits: found=%v err=%v", name, found, err)
+		}
+		return limits
+	}
+	limitsJSON := func(t *testing.T, name string) string {
+		t.Helper()
+		raw, err := json.Marshal(trlpLimits(t, name))
+		if err != nil {
+			t.Fatalf("Marshal limits: %v", err)
+		}
+		return string(raw)
+	}
+	covers := func(t *testing.T, name string, identities ...string) {
+		t.Helper()
+		raw := limitsJSON(t, name)
+		for _, identity := range identities {
+			if !strings.Contains(raw, identity) {
+				t.Errorf("TRLP %q limits do not cover identity %q: %s", name, identity, raw)
+			}
+		}
+	}
+	excludes := func(t *testing.T, name, identity string) {
+		t.Helper()
+		if raw := limitsJSON(t, name); strings.Contains(raw, identity) {
+			t.Errorf("TRLP %q limits must not cover identity %q: %s", name, identity, raw)
+		}
+	}
+	idA := SubscriptionRateLimitID("default/sub-a@default/ref-a")
+	idB := SubscriptionRateLimitID("default/sub-b@default/ref-b")
+
+	// Only sub-a exists: its TRLP covers only itself.
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-a", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a: %v", err)
+	}
+	covers(t, "maas-trlp-ref-a", idA)
+	excludes(t, "maas-trlp-ref-a", idB)
+
+	// sub-b is created after sub-a's policy exists: reconciling sub-b must
+	// rebuild the sibling policy maas-trlp-ref-a (which Kuadrant may enforce
+	// as the older policy) so it covers sub-b too.
+	if err := c.Create(ctx, subB); err != nil {
+		t.Fatalf("Create sub-b: %v", err)
+	}
+	reqB := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-b", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqB); err != nil {
+		t.Fatalf("Reconcile sub-b: %v", err)
+	}
+	covers(t, "maas-trlp-ref-a", idA, idB)
+	covers(t, "maas-trlp-ref-b", idA, idB)
+
+	// Deleting sub-b must rebuild the sibling policy without sub-b's limits.
+	cleanupJobB := subscriptionAPIKeyRevocationJob(subB, "models-as-a-service", "", "odh-ai-gateway-infra")
+	cleanupJobB.Status.Conditions = []batcv1.JobCondition{{Type: batcv1.JobComplete, Status: corev1.ConditionTrue}}
+	if err := c.Create(ctx, cleanupJobB); err != nil {
+		t.Fatalf("Create cleanup job for sub-b: %v", err)
+	}
+	if err := c.Delete(ctx, subB); err != nil {
+		t.Fatalf("Delete sub-b: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, reqB); err != nil {
+		t.Fatalf("Reconcile sub-b deletion: %v", err)
+	}
+	covers(t, "maas-trlp-ref-a", idA)
+	excludes(t, "maas-trlp-ref-a", idB)
+	// sub-b's own TRLP has no remaining subscriptions and must be gone.
+	trlpB := &unstructured.Unstructured{}
+	trlpB.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-b", Namespace: namespace}, trlpB); !apierrors.IsNotFound(err) {
+		t.Errorf("TRLP maas-trlp-ref-b should be deleted after sub-b deletion, got err=%v", err)
+	}
+}
+
+// TestMaaSSubscriptionReconciler_SharedRouteSkipsSiblingTenantNotReady
+// verifies that a sibling tenant's own lifecycle state — its owning AITenant
+// has no gateway in status yet — does not fail this tenant's TRLP build. The
+// sibling's subscriptions are skipped instead, and its own reconciles converge
+// once the AITenant is ready.
+func TestMaaSSubscriptionReconciler_SharedRouteSkipsSiblingTenantNotReady(t *testing.T) {
+	const (
+		namespace    = "default"
+		tenantB      = "tenant-b"
+		aitenantNS   = "ai-tenants"
+		aitenantName = "tenant-b-ai"
+		llmisvcName  = "shared-llm"
+	)
+	route := &gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-route", Namespace: namespace, Labels: map[string]string{
+			"app.kubernetes.io/name":      llmisvcName,
+			"app.kubernetes.io/component": "llminferenceservice-router",
+			"app.kubernetes.io/part-of":   "llminferenceservice",
+		}},
+	}
+	refA := newMaaSModelRefForLLMISvc("ref-a", namespace, llmisvcName)
+	refB := newMaaSModelRefForLLMISvc("ref-b", namespace, llmisvcName)
+	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
+	// sub-b lives in tenant-b's namespace but references the modelref in the
+	// model namespace, as cross-tenant subscriptions do.
+	subB := newMaaSSubscription("sub-b", tenantB, "team-b", "ref-b", 200)
+	subB.Spec.ModelRefs[0].Namespace = namespace
+
+	tenantBNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantB, Labels: map[string]string{
+		tenantreconcile.LabelManagedByAITenant: "true",
+	}}}
+	// MaasTenantConfig is AITenant-managed, but the owning AITenant has no
+	// gateway in status yet (mid-onboarding).
+	tenantBConfig := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+			Namespace: tenantB,
+			Labels: map[string]string{
+				tenantreconcile.LabelManagedByAITenant: "true",
+				tenantreconcile.LabelTenantName:        tenantB,
+			},
+			Annotations: map[string]string{
+				tenantreconcile.AnnotationAITenantName:      aitenantName,
+				tenantreconcile.AnnotationAITenantNamespace: aitenantNS,
+			},
+		},
+	}
+	aitenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Name: aitenantName, Namespace: aitenantNS}}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(route, refA, refB, subA, subB, tenantBNS, tenantBConfig, aitenant).
+		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}, &maasv1alpha1.AITenant{}).
+		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
+		Build()
+
+	r := &MaaSSubscriptionReconciler{
+		Client:                          c,
+		APIReader:                       c,
+		Scheme:                          scheme,
+		DefaultTenantNamespace:          namespace,
+		TenantNamespaceDiscoveryEnabled: true,
+	}
+	ctx := context.Background()
+
+	// Reconciling sub-a must succeed despite sub-b's unresolvable tenant
+	// gateway, and TRLP-a must cover only sub-a.
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-a", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a must not fail on sibling tenant's unready gateway: %v", err)
+	}
+	trlpA := &unstructured.Unstructured{}
+	trlpA.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-a", Namespace: namespace}, trlpA); err != nil {
+		t.Fatalf("Get TokenRateLimitPolicy maas-trlp-ref-a: %v", err)
+	}
+	limits, found, err := unstructured.NestedMap(trlpA.Object, "spec", "limits")
+	if err != nil || !found {
+		t.Fatalf("TRLP maas-trlp-ref-a has no limits: found=%v err=%v", found, err)
+	}
+	raw, err := json.Marshal(limits)
+	if err != nil {
+		t.Fatalf("Marshal limits: %v", err)
+	}
+	if idB := SubscriptionRateLimitID(tenantB + "/sub-b@" + namespace + "/ref-b"); strings.Contains(string(raw), idB) {
+		t.Errorf("TRLP maas-trlp-ref-a must not cover sub-b while its tenant gateway is unresolved: %s", raw)
+	}
+	if idA := SubscriptionRateLimitID("default/sub-a@default/ref-a"); !strings.Contains(string(raw), idA) {
+		t.Errorf("TRLP maas-trlp-ref-a must cover sub-a: %s", raw)
+	}
+
+	// Once the sibling AITenant reports its gateway and the route references
+	// it, reconciling sub-a again must include sub-b in the union.
+	aitenant.Status.GatewayRef = maasv1alpha1.TenantGatewayRef{Name: "tenant-b-gw", Namespace: "openshift-ingress"}
+	if err := c.Status().Update(ctx, aitenant); err != nil {
+		t.Fatalf("Update AITenant gatewayRef: %v", err)
+	}
+	gwNS := gatewayapiv1.Namespace("openshift-ingress")
+	route.Spec.ParentRefs = []gatewayapiv1.ParentReference{{Name: "tenant-b-gw", Namespace: &gwNS}}
+	if err := c.Update(ctx, route); err != nil {
+		t.Fatalf("Update route parentRefs: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a after sibling AITenant ready: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-a", Namespace: namespace}, trlpA); err != nil {
+		t.Fatalf("Get TokenRateLimitPolicy maas-trlp-ref-a: %v", err)
+	}
+	limits, _, err = unstructured.NestedMap(trlpA.Object, "spec", "limits")
+	if err != nil {
+		t.Fatalf("NestedMap limits: %v", err)
+	}
+	raw, err = json.Marshal(limits)
+	if err != nil {
+		t.Fatalf("Marshal limits: %v", err)
+	}
+	if idB := SubscriptionRateLimitID(tenantB + "/sub-b@" + namespace + "/ref-b"); !strings.Contains(string(raw), idB) {
+		t.Errorf("TRLP maas-trlp-ref-a must cover sub-b once its tenant gateway resolves: %s", raw)
+	}
+}
+
+// TestMaaSSubscriptionReconciler_SharedRouteAnnotationOnlyWhenShared verifies
+// the union annotation is only written for actually-shared routes, so
+// single-modelref TRLPs stay byte-identical to pre-shared-route output, and
+// that it is removed again once the last sibling modelref leaves the route.
+func TestMaaSSubscriptionReconciler_SharedRouteAnnotationOnlyWhenShared(t *testing.T) {
+	const (
+		namespace   = "default"
+		llmisvcName = "shared-llm"
+	)
+	route := &gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-route", Namespace: namespace, Labels: map[string]string{
+			"app.kubernetes.io/name":      llmisvcName,
+			"app.kubernetes.io/component": "llminferenceservice-router",
+			"app.kubernetes.io/part-of":   "llminferenceservice",
+		}},
+	}
+	refA := newMaaSModelRefForLLMISvc("ref-a", namespace, llmisvcName)
+	refB := newMaaSModelRefForLLMISvc("ref-b", namespace, llmisvcName)
+	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
+	subB := newMaaSSubscription("sub-b", namespace, "team-b", "ref-b", 200)
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(route, refA, refB, subA, subB).
+		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}).
+		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
+		Build()
+
+	r := &MaaSSubscriptionReconciler{Client: c, APIReader: c, Scheme: scheme}
+	ctx := context.Background()
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-a", Namespace: namespace}}
+	reqB := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-b", Namespace: namespace}}
+	sharedKey := "maas.opendatahub.io/shared-route-subscriptions"
+
+	getTRLPAannotations := func(t *testing.T, name string) map[string]string {
+		t.Helper()
+		trlp := &unstructured.Unstructured{}
+		trlp.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+		if err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, trlp); err != nil {
+			t.Fatalf("Get TokenRateLimitPolicy %q: %v", name, err)
+		}
+		return trlp.GetAnnotations()
+	}
+
+	// Shared route: both TRLPs carry the union annotation.
+	for _, req := range []ctrl.Request{reqA, reqB} {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %s: %v", req.Name, err)
+		}
+	}
+	for _, name := range []string{"maas-trlp-ref-a", "maas-trlp-ref-b"} {
+		if got := getTRLPAannotations(t, name)[sharedKey]; got != "default/sub-a,default/sub-b" {
+			t.Errorf("TRLP %q annotation %q = %q, want union list", name, sharedKey, got)
+		}
+	}
+
+	// Remove the sibling modelref: after sub-a's next reconcile the union
+	// annotation must be dropped, not left stale by the add-only merge.
+	if err := c.Delete(ctx, refB); err != nil {
+		t.Fatalf("Delete ref-b: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a after sibling removal: %v", err)
+	}
+	annotations := getTRLPAannotations(t, "maas-trlp-ref-a")
+	if got, ok := annotations[sharedKey]; ok {
+		t.Errorf("TRLP maas-trlp-ref-a must drop %q after the last sibling leaves the route, got %q", sharedKey, got)
+	}
+	if got := annotations["maas.opendatahub.io/subscriptions"]; got != "default/sub-a" {
+		t.Errorf("TRLP maas-trlp-ref-a subscriptions annotation = %q, want default/sub-a", got)
 	}
 }
 
