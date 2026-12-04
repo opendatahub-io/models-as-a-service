@@ -2050,6 +2050,10 @@ func (r *AITenantReconciler) updateAITenantStatus(ctx context.Context, aitenant 
 			return err
 		}
 		liveConditions := live.Status.Conditions
+		// status.consumerPortal belongs to ai-gateway-controller: keep the
+		// live value instead of writing back the copy read at the start of
+		// this reconcile, which may predate its latest write.
+		desired.ConsumerPortal = live.Status.ConsumerPortal.DeepCopy()
 		live.Status = *desired
 		live.Status.Conditions = mergeAITenantConditions(desired.Conditions, liveConditions)
 		if err := r.Status().Update(ctx, live); err != nil {
