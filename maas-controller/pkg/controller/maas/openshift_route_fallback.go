@@ -73,12 +73,8 @@ func (r *MaaSModelRefReconciler) withOpenShiftRouteFallback(
 		return "", fmt.Errorf("parse model endpoint %q: %w", endpoint, err)
 	}
 	if !isClusterLocalHostname(parsed.Hostname()) {
-		setOpenShiftRouteLookupCondition(
-			model,
-			metav1.ConditionUnknown,
-			maasv1alpha1.ReasonUnknown,
-			"OpenShift Route fallback is not applicable: the model endpoint is not cluster-local",
-		)
+		markOpenShiftRouteLookupNotApplicable(
+			model, "OpenShift Route fallback is not applicable: the model endpoint is not cluster-local")
 		return endpoint, nil
 	}
 

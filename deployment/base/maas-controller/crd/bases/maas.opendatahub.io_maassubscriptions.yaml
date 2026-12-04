@@ -486,27 +486,9 @@ spec:
                       type: boolean
                     reason:
                       description: Reason is a machine-readable reason code
-                      enum:
-                      - Reconciled
-                      - ReconcileFailed
-                      - PartialFailure
-                      - Valid
-                      - NotFound
-                      - GetFailed
-                      - Accepted
-                      - AcceptedEnforced
-                      - NotAccepted
-                      - Enforced
-                      - NotEnforced
-                      - BackendNotReady
-                      - ConditionsNotFound
-                      - InvalidSpec
-                      - Unknown
-                      - NoPairingFound
-                      - GovernancePaired
-                      - GovernanceGap
-                      - RuntimeHealthy
-                      - RuntimeHealthFailure
+                      maxLength: 64
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
                       type: string
                   required:
                   - name
@@ -564,27 +546,9 @@ spec:
                       type: boolean
                     reason:
                       description: Reason is a machine-readable reason code
-                      enum:
-                      - Reconciled
-                      - ReconcileFailed
-                      - PartialFailure
-                      - Valid
-                      - NotFound
-                      - GetFailed
-                      - Accepted
-                      - AcceptedEnforced
-                      - NotAccepted
-                      - Enforced
-                      - NotEnforced
-                      - BackendNotReady
-                      - ConditionsNotFound
-                      - InvalidSpec
-                      - Unknown
-                      - NoPairingFound
-                      - GovernancePaired
-                      - GovernanceGap
-                      - RuntimeHealthy
-                      - RuntimeHealthFailure
+                      maxLength: 64
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
                       type: string
                   required:
                   - model

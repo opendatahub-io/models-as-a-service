@@ -57,6 +57,7 @@ import (
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/oteljson"
+	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
 
 // MaaSModelRefReconciler reconciles a MaaSModelRef object
@@ -142,6 +143,20 @@ func tenantAssociationIndexer(obj client.Object) []string {
 	return []string{tenantAssociationUnresolved}
 }
 
+const gatewayAssociationIndex = ".gatewayAssociation"
+const gatewayAssociationDefault = "_default_"
+
+func gatewayAssociationIndexer(obj client.Object) []string {
+	model, ok := obj.(*maasv1alpha1.MaaSModelRef)
+	if !ok {
+		return nil
+	}
+	if model.Status.HTTPRouteGatewayName != "" {
+		return []string{model.Status.HTTPRouteGatewayName}
+	}
+	return []string{gatewayAssociationDefault}
+}
+
 // backendNotReadyRequeueInterval is how often a model whose backend is not yet
 // ready is re-checked without an event.
 //
@@ -166,24 +181,173 @@ func requeueWhileBackendNotReady(runtimeReady bool) ctrl.Result {
 
 func (r *MaaSModelRefReconciler) preserveStatusOnOpenShiftRouteLookupFailure(
 	ctx context.Context,
+	log logr.Logger,
 	model *maasv1alpha1.MaaSModelRef,
 	statusSnapshot *maasv1alpha1.MaaSModelStatus,
 	lookupErr error,
+	runtimeReady bool,
+	notReadyReason maasv1alpha1.ConditionReason,
+	notReadyMessage string,
+	resolvedTenantRef string,
 	previousStatus metav1.ConditionStatus,
+	previousReason maasv1alpha1.ConditionReason,
 	previousStatusExisted bool,
+	runtimePreviousStatus metav1.ConditionStatus,
+	runtimePreviousReason maasv1alpha1.ConditionReason,
+	runtimePreviousStatusExisted bool,
 ) error {
+	routeIdentityChanged := !routeStatusCompatible(statusSnapshot, &model.Status) ||
+		(statusSnapshot.ResolvedTenantRef != "" && statusSnapshot.ResolvedTenantRef != resolvedTenantRef)
 	model.Status = *statusSnapshot.DeepCopy()
+	model.Status.ResolvedTenantRef = resolvedTenantRef
+	if routeIdentityChanged {
+		clearRouteStatus(model)
+	}
 	setOpenShiftRouteLookupCondition(
 		model,
 		metav1.ConditionFalse,
 		maasv1alpha1.ReasonGetFailed,
 		lookupErr.Error(),
 	)
-	r.emitOpenShiftRouteLookupEvent(model, previousStatus, previousStatusExisted)
-	if equality.Semantic.DeepEqual(*statusSnapshot, model.Status) {
+
+	governance, governanceErr := r.checkGovernanceAttachedReliably(ctx, model)
+	if governanceErr != nil {
+		logGovernanceEvaluationError(
+			log, governanceErr, "failed to evaluate governance during OpenShift Route lookup failure")
+		previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted :=
+			governanceConditionStatus(model)
+		apimeta.SetStatusCondition(&model.Status.Conditions, metav1.Condition{
+			Type:               maasv1alpha1.ConditionGovernanceAttached,
+			Status:             metav1.ConditionUnknown,
+			Reason:             string(maasv1alpha1.ReasonGetFailed),
+			Message:            "Governance evaluation failed: " + governanceErr.Error(),
+			ObservedGeneration: model.GetGeneration(),
+		})
+		if runtimeReady {
+			markRuntimeReady(model)
+		} else {
+			markRuntimeNotReady(model, notReadyReason, notReadyMessage)
+		}
+		model.Status.Endpoint = ""
+		if err := r.updateStatusWithReason(
+			ctx, model, "Pending", "Awaiting governance pairing; governance evaluation failed",
+			"GovernanceEvaluationFailed", statusSnapshot,
+		); err != nil {
+			return err
+		}
+		r.emitOpenShiftRouteLookupEvent(model, previousStatus, previousReason, previousStatusExisted)
+		r.emitGovernanceEvaluationFailedEvent(
+			model, governanceErr, previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted)
+		r.emitRuntimeTransitionEvent(
+			model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
 		return nil
 	}
-	return r.Status().Update(ctx, model)
+
+	previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted :=
+		governanceConditionStatus(model)
+	r.setGovernanceCondition(model, governance)
+	if model.Spec.EndpointOverride != "" {
+		model.Status.Endpoint = model.Spec.EndpointOverride
+	} else {
+		model.Status.Endpoint = ""
+	}
+	if runtimeReady {
+		markRuntimeReady(model)
+	} else {
+		markRuntimeNotReady(model, notReadyReason, notReadyMessage)
+	}
+
+	phase, message := deriveModelPhase(governance.attached, runtimeReady)
+	if phase == "Ready" && model.Status.Endpoint == "" {
+		phase = "Unhealthy"
+		message = "Backend is healthy but the model endpoint is unavailable"
+	}
+	if phase != "Ready" {
+		model.Status.Endpoint = ""
+	}
+	if err := r.updateStatus(ctx, model, phase, message, statusSnapshot); err != nil {
+		return err
+	}
+	r.emitOpenShiftRouteLookupEvent(model, previousStatus, previousReason, previousStatusExisted)
+	r.emitGovernanceTransitionEvent(
+		model, previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted)
+	r.emitRuntimeTransitionEvent(
+		model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+	return nil
+}
+
+func markOpenShiftRouteLookupNotEvaluated(model *maasv1alpha1.MaaSModelRef, message string) {
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if condition != nil &&
+		condition.Status == metav1.ConditionUnknown &&
+		condition.Reason == string(maasv1alpha1.ReasonNotApplicable) {
+		condition.ObservedGeneration = model.GetGeneration()
+		return
+	}
+	if condition != nil &&
+		condition.ObservedGeneration == model.GetGeneration() &&
+		condition.Status == metav1.ConditionUnknown &&
+		condition.Reason == string(maasv1alpha1.ReasonGetFailed) {
+		return
+	}
+
+	reason := maasv1alpha1.ReasonUnknown
+	if condition != nil &&
+		condition.ObservedGeneration == model.GetGeneration() &&
+		condition.Status == metav1.ConditionFalse &&
+		condition.Reason == string(maasv1alpha1.ReasonGetFailed) {
+		reason = maasv1alpha1.ReasonGetFailed
+		message = "OpenShift Route lookup previously failed; " + message
+	}
+	setOpenShiftRouteLookupCondition(
+		model,
+		metav1.ConditionUnknown,
+		reason,
+		message,
+	)
+}
+
+func markOpenShiftRouteLookupNotApplicable(model *maasv1alpha1.MaaSModelRef, message string) {
+	setOpenShiftRouteLookupCondition(
+		model,
+		metav1.ConditionUnknown,
+		maasv1alpha1.ReasonNotApplicable,
+		message,
+	)
+}
+
+func markOpenShiftRouteLookupEvaluationFailed(model *maasv1alpha1.MaaSModelRef, message string) {
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if condition != nil &&
+		condition.Status == metav1.ConditionUnknown &&
+		condition.Reason == string(maasv1alpha1.ReasonNotApplicable) {
+		condition.ObservedGeneration = model.GetGeneration()
+		return
+	}
+	setOpenShiftRouteLookupCondition(
+		model,
+		metav1.ConditionUnknown,
+		maasv1alpha1.ReasonGetFailed,
+		message,
+	)
+}
+
+func routeStatusCompatible(left, right *maasv1alpha1.MaaSModelStatus) bool {
+	return (left.HTTPRouteName == "" || left.HTTPRouteName == right.HTTPRouteName) &&
+		(left.HTTPRouteNamespace == "" || left.HTTPRouteNamespace == right.HTTPRouteNamespace) &&
+		(left.HTTPRouteGatewayName == "" || left.HTTPRouteGatewayName == right.HTTPRouteGatewayName) &&
+		(left.HTTPRouteGatewayNamespace == "" || left.HTTPRouteGatewayNamespace == right.HTTPRouteGatewayNamespace) &&
+		equality.Semantic.DeepEqual(left.HTTPRouteHostnames, right.HTTPRouteHostnames)
+}
+
+func openShiftRouteLookupNotEvaluatedForGeneration(model *maasv1alpha1.MaaSModelRef) bool {
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	return condition != nil &&
+		condition.Status == metav1.ConditionUnknown &&
+		condition.ObservedGeneration == model.GetGeneration()
 }
 
 func setOpenShiftRouteLookupCondition(
@@ -218,27 +382,194 @@ func openShiftRouteLookupStatus(
 	return condition.Status, true
 }
 
+func openShiftRouteLookupReason(model *maasv1alpha1.MaaSModelRef) maasv1alpha1.ConditionReason {
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if condition == nil {
+		return maasv1alpha1.ReasonUnknown
+	}
+	return maasv1alpha1.ConditionReason(condition.Reason)
+}
+
+func runtimeConditionStatus(
+	model *maasv1alpha1.MaaSModelRef,
+) (metav1.ConditionStatus, maasv1alpha1.ConditionReason, bool) {
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionRuntimeReady)
+	if condition == nil {
+		return metav1.ConditionUnknown, maasv1alpha1.ReasonUnknown, false
+	}
+	return condition.Status, maasv1alpha1.ConditionReason(condition.Reason), true
+}
+
 func (r *MaaSModelRefReconciler) emitOpenShiftRouteLookupEvent(
 	model *maasv1alpha1.MaaSModelRef,
 	previousStatus metav1.ConditionStatus,
+	previousReason maasv1alpha1.ConditionReason,
 	previousStatusExisted bool,
 ) {
 	current := apimeta.FindStatusCondition(
 		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	getFailedEstablished := current != nil &&
+		current.Status == metav1.ConditionUnknown &&
+		current.Reason == string(maasv1alpha1.ReasonGetFailed) &&
+		(!previousStatusExisted ||
+			previousStatus != metav1.ConditionUnknown ||
+			previousReason != maasv1alpha1.ReasonGetFailed)
 	if r.Recorder == nil || current == nil ||
-		previousStatusExisted && current.Status == previousStatus {
+		previousStatusExisted && current.Status == previousStatus && !getFailedEstablished {
 		return
 	}
 	if current.Status == metav1.ConditionFalse {
+		if previousStatusExisted &&
+			(previousStatus == metav1.ConditionFalse ||
+				(previousStatus == metav1.ConditionUnknown &&
+					previousReason == maasv1alpha1.ReasonGetFailed &&
+					current.Reason == string(maasv1alpha1.ReasonGetFailed))) {
+			return
+		}
 		r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "OpenShiftRouteLookupFailed",
 			"Reconcile", "%s", current.Message)
 		return
 	}
+	if current.Status == metav1.ConditionUnknown &&
+		current.Reason == string(maasv1alpha1.ReasonGetFailed) {
+		if previousStatusExisted &&
+			previousStatus == metav1.ConditionUnknown &&
+			previousReason == maasv1alpha1.ReasonGetFailed {
+			return
+		}
+		r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "OpenShiftRouteLookupFailed",
+			"Reconcile", "%s", current.Message)
+		return
+	}
+	if current.Status == metav1.ConditionUnknown &&
+		previousStatusExisted &&
+		previousStatus == metav1.ConditionTrue &&
+		current.Reason == string(maasv1alpha1.ReasonGetFailed) {
+		r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "OpenShiftRouteLookupFailed",
+			"Reconcile", "%s", current.Message)
+	}
 	if current.Status == metav1.ConditionTrue &&
-		previousStatusExisted && previousStatus == metav1.ConditionFalse {
+		previousStatusExisted &&
+		(previousStatus == metav1.ConditionFalse ||
+			previousStatus == metav1.ConditionUnknown && previousReason == maasv1alpha1.ReasonGetFailed) {
 		r.Recorder.Eventf(model, nil, corev1.EventTypeNormal, "OpenShiftRouteLookupRecovered",
 			"Reconcile", "OpenShift Route lookup recovered")
 	}
+}
+
+func (r *MaaSModelRefReconciler) emitRuntimeTransitionEvent(
+	model *maasv1alpha1.MaaSModelRef,
+	previousStatus metav1.ConditionStatus,
+	previousReason maasv1alpha1.ConditionReason,
+	previousStatusExisted bool,
+) {
+	current := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionRuntimeReady)
+	if r.Recorder == nil || current == nil {
+		return
+	}
+	currentReason := maasv1alpha1.ConditionReason(current.Reason)
+	if !previousStatusExisted {
+		if current.Status == metav1.ConditionFalse &&
+			currentReason == maasv1alpha1.ReasonNotAccepted {
+			r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "RuntimeReadyDegraded",
+				"Reconcile", "%s", current.Message)
+		}
+		return
+	}
+	if previousStatusExisted &&
+		current.Status == previousStatus &&
+		currentReason == previousReason {
+		return
+	}
+	if current.Status == metav1.ConditionTrue {
+		if previousStatus != metav1.ConditionTrue {
+			r.Recorder.Eventf(model, nil, corev1.EventTypeNormal, "RuntimeReadyRecovered",
+				"Reconcile", "Backend runtime readiness recovered")
+		}
+		return
+	}
+	if previousStatus == metav1.ConditionTrue ||
+		(currentReason != maasv1alpha1.ReasonUnknown &&
+			currentReason != maasv1alpha1.ReasonNotApplicable &&
+			previousReason != currentReason) {
+		r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "RuntimeReadyDegraded",
+			"Reconcile", "%s", current.Message)
+	}
+}
+
+func (r *MaaSModelRefReconciler) emitGovernanceEvaluationFailedEvent(
+	model *maasv1alpha1.MaaSModelRef,
+	governanceErr error,
+	previousStatus metav1.ConditionStatus,
+	previousReason maasv1alpha1.ConditionReason,
+	previousStatusExisted bool,
+) {
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached)
+	if r.Recorder == nil || condition == nil || condition.Status != metav1.ConditionUnknown ||
+		condition.Reason != string(maasv1alpha1.ReasonGetFailed) {
+		return
+	}
+	if previousStatusExisted && previousStatus == metav1.ConditionUnknown &&
+		previousReason == maasv1alpha1.ReasonGetFailed {
+		return
+	}
+	r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "GovernanceEvaluationFailed",
+		"Reconcile", "%s", condition.Message)
+}
+
+func (r *MaaSModelRefReconciler) emitGovernanceTransitionEvent(
+	model *maasv1alpha1.MaaSModelRef,
+	previousStatus metav1.ConditionStatus,
+	previousReason maasv1alpha1.ConditionReason,
+	previousStatusExisted bool,
+) {
+	if r.Recorder == nil || !previousStatusExisted {
+		return
+	}
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached)
+	if condition == nil {
+		return
+	}
+	if previousStatusExisted &&
+		condition.Status == previousStatus &&
+		maasv1alpha1.ConditionReason(condition.Reason) == previousReason {
+		return
+	}
+	switch {
+	case previousStatus == metav1.ConditionUnknown &&
+		previousReason == maasv1alpha1.ReasonGetFailed &&
+		condition.Status != metav1.ConditionUnknown:
+		r.Recorder.Eventf(model, nil, corev1.EventTypeNormal, "GovernanceEvaluationRecovered",
+			"Reconcile", "%s", "Governance evaluation completed")
+	case condition.Status == metav1.ConditionTrue:
+		r.Recorder.Eventf(model, nil, corev1.EventTypeNormal, "GovernanceAttached",
+			"Reconcile", "%s", "Governance pairing found")
+	case condition.Status == metav1.ConditionFalse:
+		r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "GovernanceDetached",
+			"Reconcile", "%s", condition.Message)
+	case previousStatus == metav1.ConditionTrue && condition.Status == metav1.ConditionUnknown:
+		r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "GovernanceNotEvaluated",
+			"Reconcile", "%s", condition.Message)
+	case condition.Status == metav1.ConditionUnknown && condition.Reason == string(maasv1alpha1.ReasonGetFailed):
+		r.Recorder.Eventf(model, nil, corev1.EventTypeWarning, "GovernanceNotEvaluated",
+			"Reconcile", "%s", condition.Message)
+	}
+}
+
+func governanceConditionStatus(
+	model *maasv1alpha1.MaaSModelRef,
+) (metav1.ConditionStatus, maasv1alpha1.ConditionReason, bool) {
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached)
+	if condition == nil {
+		return metav1.ConditionUnknown, maasv1alpha1.ReasonUnknown, false
+	}
+	return condition.Status, maasv1alpha1.ConditionReason(condition.Reason), true
 }
 
 // Reconcile is part of the main kubernetes reconciliation loop
@@ -277,67 +608,178 @@ func (r *MaaSModelRefReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	statusSnapshot := model.Status.DeepCopy()
 
+	routeLookupPreviousStatus, routeLookupStatusExisted := openShiftRouteLookupStatus(model)
+	routeLookupPreviousReason := openShiftRouteLookupReason(model)
+	runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted := runtimeConditionStatus(model)
+	governancePreviousStatus, governancePreviousReason, governancePreviousStatusExisted := governanceConditionStatus(model)
+
 	kind := model.Spec.ModelRef.Kind
 	handler := GetBackendHandler(kind, r)
 	if handler == nil {
 		log.Error(nil, "unknown modelRef kind", "kind", kind)
-		return ctrl.Result{}, r.updateStatus(ctx, model, "Failed", fmt.Sprintf("unknown kind: %s", kind), statusSnapshot)
+		clearRouteStatus(model)
+		model.Status.ResolvedModelAlias = ""
+		r.checkModelIdentityConflict(ctx, log, model)
+		markOpenShiftRouteLookupNotEvaluated(
+			model, "OpenShift Route lookup was not evaluated: the backend kind is unknown")
+		markRuntimeNotEvaluated(model, "Runtime readiness was not evaluated: the backend kind is unknown")
+		markGovernanceNotEvaluated(model, "Governance attachment was not evaluated: the backend kind is unknown")
+		if statusErr := r.updateStatusWithReason(
+			ctx, model, "Failed", fmt.Sprintf("unknown kind: %s", kind), "Unsupported", statusSnapshot,
+		); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		r.emitOpenShiftRouteLookupEvent(
+			model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+		r.emitRuntimeTransitionEvent(
+			model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+		r.emitGovernanceTransitionEvent(
+			model, governancePreviousStatus, governancePreviousReason, governancePreviousStatusExisted)
+		return ctrl.Result{}, nil
 	}
 
 	if err := handler.ReconcileRoute(ctx, log, model); err != nil {
+		model.Status.Endpoint = ""
+		markOpenShiftRouteLookupNotEvaluated(
+			model,
+			"OpenShift Route lookup was not evaluated: HTTPRoute reconciliation failed",
+		)
+		markRuntimeNotEvaluated(model, "Runtime readiness was not evaluated: HTTPRoute reconciliation failed")
+		markGovernanceNotEvaluated(model, "Governance attachment was not evaluated: HTTPRoute reconciliation failed")
 		if errors.Is(err, ErrKindNotImplemented) {
-			return ctrl.Result{}, r.updateStatusWithReason(ctx, model, "Failed", fmt.Sprintf("kind not implemented: %s", kind), "Unsupported", statusSnapshot)
+			markOpenShiftRouteLookupEvaluationFailed(
+				model, "OpenShift Route lookup was not evaluated: kind is not implemented")
+			if statusErr := r.updateStatusWithReason(ctx, model, "Failed", fmt.Sprintf("kind not implemented: %s", kind), "Unsupported", statusSnapshot); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
+			r.emitOpenShiftRouteLookupEvent(
+				model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+			r.emitRuntimeTransitionEvent(
+				model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+			r.emitGovernanceTransitionEvent(
+				model, governancePreviousStatus, governancePreviousReason, governancePreviousStatusExisted)
+			return ctrl.Result{}, nil
 		}
 		if errors.Is(err, ErrHTTPRouteNotFound) {
 			// HTTPRoute doesn't exist yet — normal during startup. The HTTPRoute
 			// watch re-enqueues this model when the route is created.
 			model.Status.Endpoint = ""
-			return ctrl.Result{}, r.updateStatus(ctx, model, "Pending", "Waiting for HTTPRoute to be created", statusSnapshot)
+			if statusErr := r.updateStatus(
+				ctx, model, "Pending", "Waiting for HTTPRoute to be created", statusSnapshot,
+			); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
+			r.emitOpenShiftRouteLookupEvent(
+				model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+			r.emitRuntimeTransitionEvent(
+				model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+			r.emitGovernanceTransitionEvent(
+				model, governancePreviousStatus, governancePreviousReason, governancePreviousStatusExisted)
+			return ctrl.Result{}, nil
 		}
 		if errors.Is(err, ErrTenantResolutionPending) {
 			model.Status.Endpoint = ""
-			return ctrl.Result{}, r.updateStatus(ctx, model, "Pending", "Waiting for tenant resolution: "+err.Error(), statusSnapshot)
+			if statusErr := r.updateStatus(
+				ctx, model, "Pending", "Waiting for tenant resolution: "+err.Error(), statusSnapshot,
+			); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
+			r.emitOpenShiftRouteLookupEvent(
+				model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+			r.emitRuntimeTransitionEvent(
+				model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+			r.emitGovernanceTransitionEvent(
+				model, governancePreviousStatus, governancePreviousReason, governancePreviousStatusExisted)
+			return ctrl.Result{}, err
 		}
 		log.Error(err, "failed to reconcile HTTPRoute")
+		markOpenShiftRouteLookupEvaluationFailed(
+			model, "OpenShift Route lookup was not evaluated: HTTPRoute reconciliation failed")
 		if statusErr := r.updateStatus(ctx, model, "Failed", fmt.Sprintf("Failed to reconcile HTTPRoute: %v", err), statusSnapshot); statusErr != nil {
-			log.Error(statusErr, "failed to persist reconcile failure")
+			return ctrl.Result{}, statusErr
 		}
+		r.emitOpenShiftRouteLookupEvent(
+			model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+		r.emitRuntimeTransitionEvent(
+			model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+		r.emitGovernanceTransitionEvent(
+			model, governancePreviousStatus, governancePreviousReason, governancePreviousStatusExisted)
 		return ctrl.Result{}, err
 	}
 
-	routeLookupPreviousStatus, routeLookupStatusExisted := openShiftRouteLookupStatus(model)
-	setOpenShiftRouteLookupCondition(
-		model,
-		metav1.ConditionUnknown,
-		maasv1alpha1.ReasonUnknown,
-		"OpenShift Route lookup has not been evaluated",
-	)
+	resolvedTenantRef := model.Status.ResolvedTenantRef
 	endpoint, runtimeReady, err := handler.Status(ctx, log, model)
 	if err != nil {
+		if !errors.Is(err, errOpenShiftRouteLookup) &&
+			!openShiftRouteLookupNotEvaluatedForGeneration(model) {
+			markOpenShiftRouteLookupNotEvaluated(
+				model,
+				"OpenShift Route lookup was not evaluated: backend status failed",
+			)
+		}
+		if runtimeReady {
+			markRuntimeReady(model)
+		} else {
+			markRuntimeNotEvaluated(model, "Runtime readiness is not available: backend status failed")
+		}
+		model.Status.Endpoint = ""
+		markGovernanceNotEvaluated(model, "Governance attachment was not evaluated: backend status failed")
 		if errors.Is(err, ErrKindNotImplemented) {
+			markOpenShiftRouteLookupEvaluationFailed(
+				model, "OpenShift Route lookup was not evaluated: kind is not implemented")
 			model.Status.Endpoint = ""
 			model.Status.Phase = "Failed"
-			return ctrl.Result{}, r.updateStatusWithReason(ctx, model, "Failed", fmt.Sprintf("kind not implemented: %s", kind), "Unsupported", statusSnapshot)
+			if statusErr := r.updateStatusWithReason(ctx, model, "Failed", fmt.Sprintf("kind not implemented: %s", kind), "Unsupported", statusSnapshot); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
+			r.emitOpenShiftRouteLookupEvent(
+				model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+			r.emitRuntimeTransitionEvent(
+				model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+			r.emitGovernanceTransitionEvent(
+				model, governancePreviousStatus, governancePreviousReason, governancePreviousStatusExisted)
+			return ctrl.Result{}, err
 		}
 		if errors.Is(err, errOpenShiftRouteLookup) {
-			log.Error(err, "OpenShift Route lookup failed; keeping last model status")
+			log.Error(err, "OpenShift Route lookup failed; marking the model endpoint unavailable")
+			var notReadyReason maasv1alpha1.ConditionReason
+			var notReadyMessage string
+			if !runtimeReady {
+				notReadyReason, notReadyMessage = handler.NotReadyReason()
+			}
 			if statusErr := r.preserveStatusOnOpenShiftRouteLookupFailure(
-				ctx, model, statusSnapshot, err,
-				routeLookupPreviousStatus, routeLookupStatusExisted,
+				ctx, log, model, statusSnapshot, err,
+				runtimeReady, notReadyReason, notReadyMessage,
+				resolvedTenantRef,
+				routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted,
+				runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted,
 			); statusErr != nil {
 				return ctrl.Result{}, statusErr
 			}
 			return ctrl.Result{}, err
 		}
-		log.Error(err, "failed to update model status")
+		log.Error(err, "failed to evaluate backend status")
 		model.Status.Endpoint = ""
 		model.Status.Phase = "Failed"
-		if statusErr := r.updateStatus(ctx, model, "Failed", fmt.Sprintf("Failed to update model status: %v", err), statusSnapshot); statusErr != nil {
-			log.Error(statusErr, "failed to persist reconcile failure")
+		if statusErr := r.updateStatus(ctx, model, "Failed", fmt.Sprintf("Failed to evaluate backend status: %v", err), statusSnapshot); statusErr != nil {
+			return ctrl.Result{}, statusErr
 		}
+		r.emitOpenShiftRouteLookupEvent(
+			model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+		r.emitRuntimeTransitionEvent(
+			model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+		r.emitGovernanceTransitionEvent(
+			model, governancePreviousStatus, governancePreviousReason, governancePreviousStatusExisted)
 		return ctrl.Result{}, err
 	}
-	r.emitOpenShiftRouteLookupEvent(model, routeLookupPreviousStatus, routeLookupStatusExisted)
+	if !runtimeReady {
+		if !openShiftRouteLookupNotEvaluatedForGeneration(model) {
+			markOpenShiftRouteLookupNotEvaluated(
+				model,
+				"OpenShift Route lookup was not evaluated: backend is not ready",
+			)
+		}
+	}
 	if model.Spec.EndpointOverride != "" {
 		model.Status.Endpoint = model.Spec.EndpointOverride
 	} else {
@@ -354,8 +796,42 @@ func (r *MaaSModelRefReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		model.Status.ResolvedModelAlias = alias
 	}
 
-	governed := r.checkGovernanceAttached(ctx, model)
-	r.setGovernanceCondition(model, governed)
+	governance, governanceErr := r.checkGovernanceAttachedReliably(ctx, model)
+	if governanceErr != nil {
+		logGovernanceEvaluationError(log, governanceErr, "failed to evaluate governance")
+		previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted :=
+			governanceConditionStatus(model)
+		apimeta.SetStatusCondition(&model.Status.Conditions, metav1.Condition{
+			Type:               maasv1alpha1.ConditionGovernanceAttached,
+			Status:             metav1.ConditionUnknown,
+			Reason:             string(maasv1alpha1.ReasonGetFailed),
+			Message:            "Governance evaluation failed: " + governanceErr.Error(),
+			ObservedGeneration: model.GetGeneration(),
+		})
+		model.Status.Endpoint = ""
+		if runtimeReady {
+			markRuntimeReady(model)
+		} else {
+			reason, message := handler.NotReadyReason()
+			markRuntimeNotReady(model, reason, message)
+		}
+		if err := r.updateStatusWithReason(
+			ctx, model, "Pending", "Awaiting governance pairing; governance evaluation failed",
+			"GovernanceEvaluationFailed", statusSnapshot,
+		); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.emitOpenShiftRouteLookupEvent(
+			model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+		r.emitGovernanceEvaluationFailedEvent(
+			model, governanceErr, previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted)
+		r.emitRuntimeTransitionEvent(
+			model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
+		return ctrl.Result{}, governanceErr
+	}
+	previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted :=
+		governanceConditionStatus(model)
+	r.setGovernanceCondition(model, governance)
 	if runtimeReady {
 		markRuntimeReady(model)
 	} else {
@@ -364,13 +840,19 @@ func (r *MaaSModelRefReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	r.checkModelIdentityConflict(ctx, log, model)
 
-	phase, message := deriveModelPhase(governed, runtimeReady)
+	phase, message := deriveModelPhase(governance.attached, runtimeReady)
 	if phase != "Ready" {
 		model.Status.Endpoint = ""
 	}
 	if err := r.updateStatus(ctx, model, phase, message, statusSnapshot); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.emitOpenShiftRouteLookupEvent(
+		model, routeLookupPreviousStatus, routeLookupPreviousReason, routeLookupStatusExisted)
+	r.emitGovernanceTransitionEvent(
+		model, previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted)
+	r.emitRuntimeTransitionEvent(
+		model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
 	return requeueWhileBackendNotReady(runtimeReady), nil
 }
 
@@ -384,6 +866,290 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttached(ctx context.Context, mo
 	}
 	ap := r.findAnyAuthPolicyForModel(ctx, model.Namespace, model.Name)
 	return ap != nil
+}
+
+type governanceEvaluation struct {
+	attached bool
+	reason   maasv1alpha1.ConditionReason
+	message  string
+}
+
+type namespaceScopedError struct {
+	namespace string
+	err       error
+}
+
+func (e *namespaceScopedError) Error() string { return "evaluate tenant namespace for governance" }
+func (e *namespaceScopedError) Unwrap() error { return e.err }
+
+func logGovernanceEvaluationError(log logr.Logger, err error, message string) {
+	var namespaceErr *namespaceScopedError
+	if errors.As(err, &namespaceErr) {
+		log.Error(namespaceErr.err, message, "namespace", namespaceErr.namespace)
+		return
+	}
+	log.Error(err, message)
+}
+
+func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
+	ctx context.Context,
+	model *maasv1alpha1.MaaSModelRef,
+) (governanceEvaluation, error) {
+	subscriptions, err := findAllSubscriptionsForModelIncludingDeleting(ctx, r.Client, model.Namespace, model.Name)
+	if err != nil {
+		return governanceEvaluation{}, fmt.Errorf("evaluate MaaSSubscriptions for model %s/%s: %w",
+			model.Namespace, model.Name, err)
+	}
+	policies, err := findAllAuthPoliciesForModelIncludingDeleting(ctx, r.Client, model.Namespace, model.Name)
+	if err != nil {
+		return governanceEvaluation{}, fmt.Errorf("evaluate MaaSAuthPolicies for model %s/%s: %w",
+			model.Namespace, model.Name, err)
+	}
+
+	tenantReason, err := r.governanceTenantState(ctx, model)
+	if err != nil {
+		return governanceEvaluation{}, err
+	}
+	if tenantReason != "" {
+		return governanceEvaluation{
+			reason:  tenantReason,
+			message: governanceTenantReasonMessage(tenantReason),
+		}, nil
+	}
+
+	subscriptionNamespaces := make(map[string]struct{})
+	var terminating, failed, invalid, inactive bool
+	for _, subscription := range subscriptions {
+		matchesTenant, err := r.governanceNamespaceMatchesModelTenant(ctx, subscription.Namespace, model)
+		if err != nil {
+			return governanceEvaluation{}, err
+		}
+		if !matchesTenant {
+			continue
+		}
+		if subscription.DeletionTimestamp.IsZero() &&
+			subscription.Status.Phase == maasv1alpha1.PhaseActive {
+			subscriptionNamespaces[subscription.Namespace] = struct{}{}
+		}
+		switch governanceParentReason(subscription.DeletionTimestamp, string(subscription.Status.Phase)) {
+		case maasv1alpha1.ReasonGovernanceParentTerminating:
+			terminating = true
+		case maasv1alpha1.ReasonGovernanceParentFailed:
+			failed = true
+		case maasv1alpha1.ReasonInvalidSpec:
+			invalid = true
+		case maasv1alpha1.ReasonGovernanceParentInactive:
+			inactive = true
+		}
+	}
+	for _, policy := range policies {
+		matchesTenant, err := r.governanceNamespaceMatchesModelTenant(ctx, policy.Namespace, model)
+		if err != nil {
+			return governanceEvaluation{}, err
+		}
+		if !matchesTenant {
+			continue
+		}
+		if policy.DeletionTimestamp.IsZero() &&
+			policy.Status.Phase == maasv1alpha1.PhaseActive {
+			if _, paired := subscriptionNamespaces[policy.Namespace]; paired {
+				return governanceEvaluation{
+					attached: true,
+					reason:   maasv1alpha1.ReasonGovernancePaired,
+					message:  "Active governance pairing found",
+				}, nil
+			}
+		}
+		switch governanceParentReason(policy.DeletionTimestamp, string(policy.Status.Phase)) {
+		case maasv1alpha1.ReasonGovernanceParentTerminating:
+			terminating = true
+		case maasv1alpha1.ReasonGovernanceParentFailed:
+			failed = true
+		case maasv1alpha1.ReasonInvalidSpec:
+			invalid = true
+		case maasv1alpha1.ReasonGovernanceParentInactive:
+			inactive = true
+		}
+	}
+
+	if terminating {
+		return governanceEvaluation{
+			reason:  maasv1alpha1.ReasonGovernanceParentTerminating,
+			message: governanceReasonMessage(maasv1alpha1.ReasonGovernanceParentTerminating),
+		}, nil
+	}
+	if invalid {
+		return governanceEvaluation{
+			reason:  maasv1alpha1.ReasonInvalidSpec,
+			message: governanceReasonMessage(maasv1alpha1.ReasonInvalidSpec),
+		}, nil
+	}
+	if failed {
+		return governanceEvaluation{
+			reason:  maasv1alpha1.ReasonGovernanceParentFailed,
+			message: governanceReasonMessage(maasv1alpha1.ReasonGovernanceParentFailed),
+		}, nil
+	}
+	if inactive {
+		return governanceEvaluation{
+			reason:  maasv1alpha1.ReasonGovernanceParentInactive,
+			message: governanceReasonMessage(maasv1alpha1.ReasonGovernanceParentInactive),
+		}, nil
+	}
+	if len(subscriptions) == 0 || len(policies) == 0 {
+		return governanceEvaluation{
+			reason:  maasv1alpha1.ReasonGovernanceParentMissing,
+			message: governanceMissingParentMessage(len(subscriptions) == 0, len(policies) == 0),
+		}, nil
+	}
+	return governanceEvaluation{
+		reason:  maasv1alpha1.ReasonGovernanceTenantMismatch,
+		message: governanceReasonMessage(maasv1alpha1.ReasonGovernanceTenantMismatch),
+	}, nil
+}
+
+func governanceParentReason(deletionTimestamp *metav1.Time, phase string) maasv1alpha1.ConditionReason {
+	if deletionTimestamp != nil && !deletionTimestamp.IsZero() {
+		return maasv1alpha1.ReasonGovernanceParentTerminating
+	}
+	switch phase {
+	case "Terminating":
+		return maasv1alpha1.ReasonGovernanceParentTerminating
+	case string(maasv1alpha1.PhaseFailed):
+		return maasv1alpha1.ReasonGovernanceParentFailed
+	case string(maasv1alpha1.PhaseInvalid):
+		return maasv1alpha1.ReasonInvalidSpec
+	case string(maasv1alpha1.PhaseActive):
+		return ""
+	default:
+		return maasv1alpha1.ReasonGovernanceParentInactive
+	}
+}
+
+func governanceReasonMessage(reason maasv1alpha1.ConditionReason) string {
+	switch reason {
+	case maasv1alpha1.ReasonGovernanceParentMissing:
+		return "No governance parent found"
+	case maasv1alpha1.ReasonGovernanceParentTerminating:
+		return "Governance parent is terminating"
+	case maasv1alpha1.ReasonGovernanceParentFailed:
+		return "Governance parent is failed"
+	case maasv1alpha1.ReasonInvalidSpec:
+		return "Governance parent is invalid"
+	case maasv1alpha1.ReasonGovernanceParentInactive:
+		return "Governance parent is inactive"
+	case maasv1alpha1.ReasonGovernanceTenantMismatch:
+		return "Governance parent does not match the model tenant"
+	default:
+		return "No active governance pairing found"
+	}
+}
+
+func governanceMissingParentMessage(missingSubscription, missingPolicy bool) string {
+	switch {
+	case missingSubscription && missingPolicy:
+		return "No MaaSSubscription or MaaSAuthPolicy found"
+	case missingSubscription:
+		return "No MaaSSubscription found"
+	default:
+		return "No MaaSAuthPolicy found"
+	}
+}
+
+func governanceTenantReasonMessage(reason maasv1alpha1.ConditionReason) string {
+	if reason == maasv1alpha1.ReasonGovernanceParentMissing {
+		return "No AITenant found"
+	}
+	return governanceReasonMessage(reason)
+}
+
+func (r *MaaSModelRefReconciler) governanceTenantState(
+	ctx context.Context,
+	model *maasv1alpha1.MaaSModelRef,
+) (maasv1alpha1.ConditionReason, error) {
+	effectiveTenant := model.Status.ResolvedTenantRef
+	if model.Spec.TenantRef != "" {
+		effectiveTenant = model.Spec.TenantRef
+	}
+	if effectiveTenant == "" || effectiveTenant == tenantreconcile.DefaultAITenantName {
+		var tenant maasv1alpha1.AITenant
+		err := r.Get(ctx, client.ObjectKey{
+			Name:      tenantreconcile.DefaultAITenantName,
+			Namespace: r.AITenantNamespace,
+		}, &tenant)
+		if apierrors.IsNotFound(err) {
+			return maasv1alpha1.ReasonGovernanceParentMissing, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("evaluate default AITenant: %w", err)
+		}
+		return governanceParentReason(tenant.DeletionTimestamp, string(tenant.Status.Phase)), nil
+	}
+
+	var tenants maasv1alpha1.AITenantList
+	if err := r.List(ctx, &tenants, client.InNamespace(r.AITenantNamespace)); err != nil {
+		return "", fmt.Errorf(
+			"evaluate AITenants for governance tenant %s: %w", effectiveTenant, err)
+	}
+	for _, tenant := range tenants.Items {
+		if tenant.Name != effectiveTenant {
+			continue
+		}
+		return governanceParentReason(tenant.DeletionTimestamp, string(tenant.Status.Phase)), nil
+	}
+	return maasv1alpha1.ReasonGovernanceParentMissing, nil
+}
+
+func (r *MaaSModelRefReconciler) governanceNamespaceMatchesModelTenant(
+	ctx context.Context,
+	namespace string,
+	model *maasv1alpha1.MaaSModelRef,
+) (bool, error) {
+	allowed, err := tenantNamespaceAllowed(
+		ctx, r.Client, namespace, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
+	if err != nil {
+		return false, &namespaceScopedError{
+			namespace: namespace,
+			err:       fmt.Errorf("evaluate tenant namespace for governance: %w", err),
+		}
+	}
+	if !allowed {
+		return false, nil
+	}
+
+	effectiveTenant := model.Status.ResolvedTenantRef
+	if model.Spec.TenantRef != "" {
+		effectiveTenant = model.Spec.TenantRef
+	}
+	if effectiveTenant == "" {
+		if r.DefaultTenantNamespace == "" {
+			return true, nil
+		}
+		return namespace == r.DefaultTenantNamespace, nil
+	}
+	if effectiveTenant == tenantreconcile.DefaultAITenantName {
+		if r.DefaultTenantNamespace == "" {
+			return true, nil
+		}
+		return namespace == r.DefaultTenantNamespace, nil
+	}
+
+	var tenants maasv1alpha1.AITenantList
+	if err := r.List(ctx, &tenants, client.InNamespace(r.AITenantNamespace)); err != nil {
+		return false, fmt.Errorf(
+			"evaluate AITenants for governance namespace %s: %w", namespace, err)
+	}
+	for _, tenant := range tenants.Items {
+		if !tenant.DeletionTimestamp.IsZero() ||
+			tenant.Status.Phase != "Active" ||
+			tenant.Status.TenantNamespace == "" {
+			continue
+		}
+		if tenant.Name == effectiveTenant {
+			return tenant.Status.TenantNamespace == namespace, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *MaaSModelRefReconciler) findAnySubscriptionForModel(ctx context.Context, modelNamespace, modelName string) *maasv1alpha1.MaaSSubscription {
@@ -410,25 +1176,22 @@ func (r *MaaSModelRefReconciler) findAnyAuthPolicyForModel(ctx context.Context, 
 	return &policies[0]
 }
 
-func (r *MaaSModelRefReconciler) setGovernanceCondition(model *maasv1alpha1.MaaSModelRef, governed bool) {
+func (r *MaaSModelRefReconciler) setGovernanceCondition(
+	model *maasv1alpha1.MaaSModelRef,
+	governance governanceEvaluation,
+) {
 	cond := metav1.Condition{
 		Type:               maasv1alpha1.ConditionGovernanceAttached,
 		ObservedGeneration: model.GetGeneration(),
 	}
-	if governed {
+	if governance.attached {
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = string(maasv1alpha1.ReasonGovernancePaired)
 		cond.Message = "Active governance pairing found"
 	} else {
-		prev := apimeta.FindStatusCondition(model.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached)
 		cond.Status = metav1.ConditionFalse
-		if prev != nil && prev.Status == metav1.ConditionTrue {
-			cond.Reason = string(maasv1alpha1.ReasonGovernanceGap)
-			cond.Message = "Governance pairing lost"
-		} else {
-			cond.Reason = string(maasv1alpha1.ReasonNoPairingFound)
-			cond.Message = "No active subscription and auth policy pairing found"
-		}
+		cond.Reason = string(governance.reason)
+		cond.Message = governance.message
 	}
 	apimeta.SetStatusCondition(&model.Status.Conditions, cond)
 }
@@ -445,6 +1208,20 @@ func markRuntimeNotReady(model *maasv1alpha1.MaaSModelRef, reason maasv1alpha1.C
 		reason, message = maasv1alpha1.ReasonRuntimeHealthFailure, "Backend is not ready"
 	}
 	setRuntimeReadyCondition(model, metav1.ConditionFalse, reason, message)
+}
+
+func markRuntimeNotEvaluated(model *maasv1alpha1.MaaSModelRef, message string) {
+	setRuntimeReadyCondition(model, metav1.ConditionUnknown, maasv1alpha1.ReasonUnknown, message)
+}
+
+func markGovernanceNotEvaluated(model *maasv1alpha1.MaaSModelRef, message string) {
+	apimeta.SetStatusCondition(&model.Status.Conditions, metav1.Condition{
+		Type:               maasv1alpha1.ConditionGovernanceAttached,
+		Status:             metav1.ConditionUnknown,
+		Reason:             string(maasv1alpha1.ReasonUnknown),
+		Message:            message,
+		ObservedGeneration: model.GetGeneration(),
+	})
 }
 
 func setRuntimeReadyCondition(model *maasv1alpha1.MaaSModelRef, status metav1.ConditionStatus, reason maasv1alpha1.ConditionReason, message string) {
@@ -555,7 +1332,7 @@ func (r *MaaSModelRefReconciler) updateStatusWithReason(ctx context.Context, mod
 		} else if phase == "Invalid" {
 			condReason = "InvalidSpec"
 		} else {
-			condReason = "BackendNotReady"
+			condReason = nonReadyReason(model, phase)
 		}
 	}
 
@@ -579,8 +1356,21 @@ func (r *MaaSModelRefReconciler) updateStatusWithReason(ctx context.Context, mod
 	return nil
 }
 
+func nonReadyReason(model *maasv1alpha1.MaaSModelRef, phase string) string {
+	if phase != "Pending" {
+		return "BackendNotReady"
+	}
+	runtime := apimeta.FindStatusCondition(model.Status.Conditions, maasv1alpha1.ConditionRuntimeReady)
+	governance := apimeta.FindStatusCondition(model.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached)
+	if runtime != nil && runtime.Status == metav1.ConditionTrue &&
+		governance != nil && governance.Status == metav1.ConditionFalse && governance.Reason != "" {
+		return governance.Reason
+	}
+	return "BackendNotReady"
+}
+
 // llmisvcReadyChangedPredicate passes Create/Delete events and Update events
-// where the LLMInferenceService's Ready condition status changed.
+// where fields consumed by MaaSModelRef reconciliation change.
 type llmisvcReadyChangedPredicate struct {
 	predicate.Funcs
 }
@@ -594,7 +1384,9 @@ func (llmisvcReadyChangedPredicate) Update(e event.UpdateEvent) bool {
 	if !ok {
 		return true
 	}
-	return llmisvcReadyStatus(oldObj) != llmisvcReadyStatus(newObj)
+	return llmisvcReadyStatus(oldObj) != llmisvcReadyStatus(newObj) ||
+		!equality.Semantic.DeepEqual(oldObj.Status.URL, newObj.Status.URL) ||
+		!equality.Semantic.DeepEqual(oldObj.Status.Addresses, newObj.Status.Addresses)
 }
 
 func llmisvcReadyStatus(obj *kservev1alpha2.LLMInferenceService) string {
@@ -821,6 +1613,9 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(ctx, &maasv1alpha1.MaaSModelRef{}, tenantAssociationIndex, tenantAssociationIndexer); err != nil {
 		return fmt.Errorf("failed to create field index %s: %w", tenantAssociationIndex, err)
 	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &maasv1alpha1.MaaSModelRef{}, gatewayAssociationIndex, gatewayAssociationIndexer); err != nil {
+		return fmt.Errorf("failed to create field index %s: %w", gatewayAssociationIndex, err)
+	}
 
 	gatewayResourceCache, gatewayResourceCacheErr := r.setupGatewayResourceCache(mgr)
 	if gatewayResourceCacheErr != nil {
@@ -840,6 +1635,11 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&gatewayapiv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(
 			r.mapHTTPRouteToMaaSModelRefs,
 		), builder.WithPredicates(httpRouteChangedForModelRef())).
+		// Watch Gateways because endpoint fallback consumes listener hostnames
+		// and status addresses even when the HTTPRoute itself is unchanged.
+		Watches(&gatewayapiv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(
+			r.mapGatewayToMaaSModelRefs,
+		), builder.WithPredicates(gatewayChangedForModelRef())).
 		// Watch sibling MaaSModelRefs so model-identity-conflict detection stays
 		// current: a newly created/deleted sibling, or one whose resolved alias
 		// or resolved tenant changed, can introduce or resolve a conflict for
@@ -901,17 +1701,61 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		b = b.WatchesRawSource(r.ippExternalModelSource(mgr))
 	}
 
+	if r.TenantNamespaceDiscoveryEnabled {
+		b = b.Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(
+			r.mapNamespaceToMaaSModelRefs,
+		), builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: tenantNamespaceDiscoveryLabelChanged,
+		}))
+	}
+
 	c, err := b.
 		// Watch MaaSSubscriptions so we re-reconcile when governance state changes
 		// (spec, status/phase, or deletion). No predicate filter — the reconciler's
 		// equality.Semantic.DeepEqual check gates unnecessary status writes.
-		Watches(&maasv1alpha1.MaaSSubscription{}, handler.EnqueueRequestsFromMapFunc(
-			r.mapMaaSSubscriptionToMaaSModelRefs,
-		)).
+		Watches(&maasv1alpha1.MaaSSubscription{}, &handler.Funcs{
+			CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				if sub, ok := e.Object.(*maasv1alpha1.MaaSSubscription); ok {
+					r.enqueueMaaSSubscriptionRequests(ctx, sub, q)
+				}
+			},
+			UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				oldSub, okOld := e.ObjectOld.(*maasv1alpha1.MaaSSubscription)
+				newSub, okNew := e.ObjectNew.(*maasv1alpha1.MaaSSubscription)
+				if okOld && okNew {
+					r.enqueueMaaSSubscriptionUpdateRequests(ctx, oldSub, newSub, q)
+				}
+			},
+			DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				if sub, ok := e.Object.(*maasv1alpha1.MaaSSubscription); ok {
+					r.enqueueMaaSSubscriptionRequests(ctx, sub, q)
+				}
+			},
+		}, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: maaSSubscriptionGovernanceChanged,
+		})).
 		// Watch MaaSAuthPolicies so we re-reconcile when governance state changes.
-		Watches(&maasv1alpha1.MaaSAuthPolicy{}, handler.EnqueueRequestsFromMapFunc(
-			r.mapMaaSAuthPolicyToMaaSModelRefs,
-		)).
+		Watches(&maasv1alpha1.MaaSAuthPolicy{}, &handler.Funcs{
+			CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				if policy, ok := e.Object.(*maasv1alpha1.MaaSAuthPolicy); ok {
+					r.enqueueMaaSAuthPolicyRequests(ctx, policy, q)
+				}
+			},
+			UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				oldPolicy, okOld := e.ObjectOld.(*maasv1alpha1.MaaSAuthPolicy)
+				newPolicy, okNew := e.ObjectNew.(*maasv1alpha1.MaaSAuthPolicy)
+				if okOld && okNew {
+					r.enqueueMaaSAuthPolicyUpdateRequests(ctx, oldPolicy, newPolicy, q)
+				}
+			},
+			DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				if policy, ok := e.Object.(*maasv1alpha1.MaaSAuthPolicy); ok {
+					r.enqueueMaaSAuthPolicyRequests(ctx, policy, q)
+				}
+			},
+		}, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: maaSAuthPolicyGovernanceChanged,
+		})).
 		// Watch AITenants so models without explicit spec.tenantRef are
 		// re-reconciled when a tenant is created, updated, or deleted —
 		// enabling auto-resolution of tenantRef from HTTPRoute gateway.
@@ -956,16 +1800,18 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // httpRouteChangedForModelRef drops HTTPRoute status writes that MaaSModelRef reconcile
-// does not read: Kuadrant policy-affected conditions, and gateway rewrites of ResolvedRefs,
+// does not read: Kuadrant policy-affected conditions, and gateway rewrites of
 // observedGeneration or lastTransitionTime. The reconcile reads the route name, labels
 // (llmisvc route lookup), spec.parentRefs and spec.hostnames, and for ExternalModel
-// the set of parents reporting Accepted=True and the reason and message of gateways
-// rejecting the route.
+// the set of parents that are ready to serve traffic plus the reason and message of
+// gateways rejecting the route.
 func httpRouteChangedForModelRef() predicate.Predicate { //nolint:ireturn // builder.WithPredicates takes predicate.Predicate.
 	return predicate.Or(
 		predicate.GenerationChangedPredicate{},
 		predicate.LabelChangedPredicate{},
 		predicate.Funcs{UpdateFunc: uidChanged},
+		predicate.Funcs{UpdateFunc: routeServingParentsChanged},
+		predicate.Funcs{UpdateFunc: routeServingConditionGenerationsChanged},
 		predicate.Funcs{UpdateFunc: routeAcceptedParentsChanged},
 		predicate.Funcs{UpdateFunc: routeRejectionsChanged},
 	)
@@ -978,6 +1824,80 @@ func routeAcceptedParentsChanged(e event.UpdateEvent) bool {
 		return true
 	}
 	return !acceptedRouteParents(oldRoute).Equal(acceptedRouteParents(newRoute))
+}
+
+func routeServingParentsChanged(e event.UpdateEvent) bool {
+	oldRoute, okOld := e.ObjectOld.(*gatewayapiv1.HTTPRoute)
+	newRoute, okNew := e.ObjectNew.(*gatewayapiv1.HTTPRoute)
+	if !okOld || !okNew {
+		return true
+	}
+	return !servingRouteParents(oldRoute).Equal(servingRouteParents(newRoute))
+}
+
+type routeConditionStateKey struct {
+	gateway  types.NamespacedName
+	condType string
+}
+
+type routeConditionState struct {
+	Status             metav1.ConditionStatus
+	Reason             string
+	Message            string
+	ObservedGeneration int64
+}
+
+func routeServingConditionGenerationsChanged(e event.UpdateEvent) bool {
+	oldRoute, okOld := e.ObjectOld.(*gatewayapiv1.HTTPRoute)
+	newRoute, okNew := e.ObjectNew.(*gatewayapiv1.HTTPRoute)
+	if !okOld || !okNew {
+		return true
+	}
+	oldStates := routeServingConditionStates(oldRoute)
+	newStates := routeServingConditionStates(newRoute)
+	for key, state := range newStates {
+		if state.Status == metav1.ConditionUnknown &&
+			key.condType == string(gatewayapiv1.RouteConditionAccepted) {
+			if _, existed := oldStates[key]; !existed {
+				delete(newStates, key)
+			}
+		}
+	}
+	return !maps.Equal(oldStates, newStates)
+}
+
+func routeServingConditionStates(route *gatewayapiv1.HTTPRoute) map[routeConditionStateKey]routeConditionState {
+	states := make(map[routeConditionStateKey]routeConditionState)
+	for _, parent := range route.Status.Parents {
+		gateway := routeParentGateway(route, parent.ParentRef)
+		accepted := apimeta.FindStatusCondition(
+			parent.Conditions, string(gatewayapiv1.RouteConditionAccepted))
+		parentAccepted := accepted != nil && accepted.Status == metav1.ConditionTrue
+		for _, condition := range parent.Conditions {
+			switch condition.Type {
+			case string(gatewayapiv1.RouteConditionAccepted),
+				string(gatewayapiv1.RouteConditionResolvedRefs),
+				routeConditionProgrammed:
+				if condition.Type == string(gatewayapiv1.RouteConditionAccepted) &&
+					condition.Status == metav1.ConditionFalse {
+					continue
+				}
+				if !parentAccepted && condition.Type != string(gatewayapiv1.RouteConditionAccepted) {
+					continue
+				}
+				state := routeConditionState{
+					Status:             condition.Status,
+					ObservedGeneration: condition.ObservedGeneration,
+				}
+				if condition.Status != metav1.ConditionTrue {
+					state.Reason = condition.Reason
+					state.Message = condition.Message
+				}
+				states[routeConditionStateKey{gateway: gateway, condType: condition.Type}] = state
+			}
+		}
+	}
+	return states
 }
 
 func routeRejectionsChanged(e event.UpdateEvent) bool {
@@ -1091,6 +2011,20 @@ func gatewayServiceSelectorChanged(e event.TypedUpdateEvent[*corev1.Service]) bo
 	return !equality.Semantic.DeepEqual(e.ObjectOld.Spec.Selector, e.ObjectNew.Spec.Selector)
 }
 
+func gatewayChangedForModelRef() predicate.Predicate { //nolint:ireturn // builder.WithPredicates takes predicate.Predicate.
+	return predicate.Funcs{UpdateFunc: gatewayConsumedFieldsChanged}
+}
+
+func gatewayConsumedFieldsChanged(e event.UpdateEvent) bool {
+	oldGateway, okOld := e.ObjectOld.(*gatewayapiv1.Gateway)
+	newGateway, okNew := e.ObjectNew.(*gatewayapiv1.Gateway)
+	if !okOld || !okNew {
+		return true
+	}
+	return !equality.Semantic.DeepEqual(oldGateway.Spec.Listeners, newGateway.Spec.Listeners) ||
+		!equality.Semantic.DeepEqual(oldGateway.Status.Addresses, newGateway.Status.Addresses)
+}
+
 func gatewayResourceHandler[T client.Object](r *MaaSModelRefReconciler) handler.TypedFuncs[T, reconcile.Request] {
 	return handler.TypedFuncs[T, reconcile.Request]{
 		CreateFunc: func(ctx context.Context, e event.TypedCreateEvent[T], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
@@ -1146,27 +2080,103 @@ func (r *MaaSModelRefReconciler) mapGatewayResourceToMaaSModelRefs(
 		return nil
 	}
 
-	var models maasv1alpha1.MaaSModelRefList
-	if err := r.List(ctx, &models); err != nil {
+	models, err := r.listGatewayAssociatedModels(ctx, gatewayName, obj.GetNamespace())
+	if err != nil {
 		oteljson.FromContext(ctx).Error(err, "failed to list MaaSModelRefs for Gateway resource",
 			"gatewayName", gatewayName, "gatewayNamespace", obj.GetNamespace())
-		return nil
 	}
 
 	requests := make([]reconcile.Request, 0)
-	for i := range models.Items {
-		model := &models.Items[i]
+	for _, model := range models {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: model.Name, Namespace: model.Namespace},
+		})
+	}
+	return requests
+}
+
+func (r *MaaSModelRefReconciler) listGatewayAssociatedModels(
+	ctx context.Context,
+	gatewayName string,
+	gatewayNamespace string,
+) ([]maasv1alpha1.MaaSModelRef, error) {
+	keys := []string{gatewayName}
+	if gatewayName == r.gatewayName() {
+		keys = append(keys, gatewayAssociationDefault)
+	}
+
+	var cached maasv1alpha1.MaaSModelRefList
+	var listErr error
+	for _, key := range keys {
+		var models maasv1alpha1.MaaSModelRefList
+		if err := r.List(ctx, &models, client.MatchingFields{gatewayAssociationIndex: key}); err != nil {
+			listErr = fmt.Errorf("list MaaSModelRefs by Gateway association %q: %w", key, err)
+			continue
+		}
+		cached.Items = append(cached.Items, models.Items...)
+	}
+	if listErr == nil {
+		return gatewayModelsMatching(cached, gatewayName, gatewayNamespace, r.gatewayName(), r.gatewayNamespace()), nil
+	}
+
+	if r.APIReader != nil {
+		var direct maasv1alpha1.MaaSModelRefList
+		directErr := r.APIReader.List(ctx, &direct)
+		if directErr == nil {
+			return gatewayModelsMatching(direct, gatewayName, gatewayNamespace, r.gatewayName(), r.gatewayNamespace()), nil
+		}
+		listErr = errors.Join(listErr, fmt.Errorf(
+			"list MaaSModelRefs directly for Gateway %s/%s: %w", gatewayNamespace, gatewayName, directErr))
+	}
+
+	matching := gatewayModelsMatching(cached, gatewayName, gatewayNamespace, r.gatewayName(), r.gatewayNamespace())
+	if len(matching) > 0 {
+		return matching, listErr
+	}
+	return nil, listErr
+}
+
+func gatewayModelsMatching(
+	models maasv1alpha1.MaaSModelRefList,
+	gatewayName string,
+	gatewayNamespace string,
+	defaultGatewayName string,
+	defaultGatewayNamespace string,
+) []maasv1alpha1.MaaSModelRef {
+	matching := make([]maasv1alpha1.MaaSModelRef, 0, len(models.Items))
+	for _, model := range models.Items {
 		modelGatewayName := model.Status.HTTPRouteGatewayName
 		modelGatewayNamespace := model.Status.HTTPRouteGatewayNamespace
 		if modelGatewayName == "" {
-			modelGatewayName = r.gatewayName()
-			modelGatewayNamespace = r.gatewayNamespace()
+			modelGatewayName = defaultGatewayName
+			modelGatewayNamespace = defaultGatewayNamespace
 		}
-		if modelGatewayName == gatewayName && modelGatewayNamespace == obj.GetNamespace() {
-			requests = append(requests, reconcile.Request{
-				NamespacedName: types.NamespacedName{Name: model.Name, Namespace: model.Namespace},
-			})
+		if modelGatewayName == gatewayName && modelGatewayNamespace == gatewayNamespace {
+			matching = append(matching, model)
 		}
+	}
+	return matching
+}
+
+func (r *MaaSModelRefReconciler) mapGatewayToMaaSModelRefs(
+	ctx context.Context,
+	obj client.Object,
+) []reconcile.Request {
+	gateway, ok := obj.(*gatewayapiv1.Gateway)
+	if !ok {
+		return nil
+	}
+	models, err := r.listGatewayAssociatedModels(ctx, gateway.Name, gateway.Namespace)
+	if err != nil {
+		oteljson.FromContext(ctx).Error(err, "failed to list MaaSModelRefs for Gateway",
+			"gatewayName", gateway.Name, "gatewayNamespace", gateway.Namespace)
+	}
+
+	requests := make([]reconcile.Request, 0)
+	for _, model := range models {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: model.Name, Namespace: model.Namespace},
+		})
 	}
 	return requests
 }
@@ -1179,7 +2189,18 @@ func (r *MaaSModelRefReconciler) mapHTTPRouteToMaaSModelRefs(ctx context.Context
 	}
 	var models maasv1alpha1.MaaSModelRefList
 	if err := r.List(ctx, &models, client.InNamespace(route.Namespace)); err != nil {
-		return nil
+		oteljson.FromContext(ctx).Error(err, "failed to list MaaSModelRefs for HTTPRoute; trying direct API fallback",
+			"routeName", route.Name, "routeNamespace", route.Namespace)
+		if r.APIReader == nil {
+			return nil
+		}
+		var direct maasv1alpha1.MaaSModelRefList
+		if err := r.APIReader.List(ctx, &direct, client.InNamespace(route.Namespace)); err != nil {
+			oteljson.FromContext(ctx).Error(err, "direct API fallback failed to list MaaSModelRefs for HTTPRoute",
+				"routeName", route.Name, "routeNamespace", route.Namespace)
+			return nil
+		}
+		models = direct
 	}
 	var requests []reconcile.Request
 	for _, m := range models.Items {
@@ -1235,12 +2256,45 @@ func (r *MaaSModelRefReconciler) mapMaaSSubscriptionToMaaSModelRefs(ctx context.
 	if !ok {
 		return nil
 	}
-	if !isTenantNamespace(ctx, r.Client, sub.Namespace, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled) {
+	return r.mapMaaSSubscriptionUpdateToMaaSModelRefs(ctx, nil, sub)
+}
+
+func (r *MaaSModelRefReconciler) governanceEventNamespaceAllowed(ctx context.Context, namespace string) bool {
+	allowed, err := tenantNamespaceAllowed(
+		ctx, r.Client, namespace, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
+	if err != nil {
+		oteljson.FromContext(ctx).Error(
+			err, "failed to check governance event namespace; enqueueing referenced models", "namespace", namespace)
+		return true
+	}
+	return allowed
+}
+
+func (r *MaaSModelRefReconciler) mapMaaSSubscriptionUpdateToMaaSModelRefs(
+	ctx context.Context,
+	oldSub *maasv1alpha1.MaaSSubscription,
+	newSub *maasv1alpha1.MaaSSubscription,
+) []reconcile.Request {
+	if newSub == nil {
 		return nil
 	}
+	if !r.governanceEventNamespaceAllowed(ctx, newSub.Namespace) {
+		return nil
+	}
+
 	seen := make(map[types.NamespacedName]struct{})
 	var requests []reconcile.Request
-	for _, ref := range sub.Spec.ModelRefs {
+	if oldSub != nil {
+		for _, ref := range oldSub.Spec.ModelRefs {
+			key := types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			requests = append(requests, reconcile.Request{NamespacedName: key})
+		}
+	}
+	for _, ref := range newSub.Spec.ModelRefs {
 		key := types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}
 		if _, exists := seen[key]; exists {
 			continue
@@ -1251,6 +2305,27 @@ func (r *MaaSModelRefReconciler) mapMaaSSubscriptionToMaaSModelRefs(ctx context.
 	return requests
 }
 
+func (r *MaaSModelRefReconciler) enqueueMaaSSubscriptionRequests(
+	ctx context.Context,
+	sub *maasv1alpha1.MaaSSubscription,
+	q workqueue.TypedRateLimitingInterface[reconcile.Request],
+) {
+	for _, request := range r.mapMaaSSubscriptionUpdateToMaaSModelRefs(ctx, nil, sub) {
+		q.Add(request)
+	}
+}
+
+func (r *MaaSModelRefReconciler) enqueueMaaSSubscriptionUpdateRequests(
+	ctx context.Context,
+	oldSub *maasv1alpha1.MaaSSubscription,
+	newSub *maasv1alpha1.MaaSSubscription,
+	q workqueue.TypedRateLimitingInterface[reconcile.Request],
+) {
+	for _, request := range r.mapMaaSSubscriptionUpdateToMaaSModelRefs(ctx, oldSub, newSub) {
+		q.Add(request)
+	}
+}
+
 // mapMaaSAuthPolicyToMaaSModelRefs returns reconcile requests for all MaaSModelRefs
 // referenced by the given MaaSAuthPolicy.
 func (r *MaaSModelRefReconciler) mapMaaSAuthPolicyToMaaSModelRefs(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -1258,12 +2333,34 @@ func (r *MaaSModelRefReconciler) mapMaaSAuthPolicyToMaaSModelRefs(ctx context.Co
 	if !ok {
 		return nil
 	}
-	if !isTenantNamespace(ctx, r.Client, policy.Namespace, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled) {
+	return r.mapMaaSAuthPolicyUpdateToMaaSModelRefs(ctx, nil, policy)
+}
+
+func (r *MaaSModelRefReconciler) mapMaaSAuthPolicyUpdateToMaaSModelRefs(
+	ctx context.Context,
+	oldPolicy *maasv1alpha1.MaaSAuthPolicy,
+	newPolicy *maasv1alpha1.MaaSAuthPolicy,
+) []reconcile.Request {
+	if newPolicy == nil {
 		return nil
 	}
+	if !r.governanceEventNamespaceAllowed(ctx, newPolicy.Namespace) {
+		return nil
+	}
+
 	seen := make(map[types.NamespacedName]struct{})
 	var requests []reconcile.Request
-	for _, ref := range policy.Spec.ModelRefs {
+	if oldPolicy != nil {
+		for _, ref := range oldPolicy.Spec.ModelRefs {
+			key := types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			requests = append(requests, reconcile.Request{NamespacedName: key})
+		}
+	}
+	for _, ref := range newPolicy.Spec.ModelRefs {
 		key := types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}
 		if _, exists := seen[key]; exists {
 			continue
@@ -1272,6 +2369,137 @@ func (r *MaaSModelRefReconciler) mapMaaSAuthPolicyToMaaSModelRefs(ctx context.Co
 		requests = append(requests, reconcile.Request{NamespacedName: key})
 	}
 	return requests
+}
+
+func (r *MaaSModelRefReconciler) enqueueMaaSAuthPolicyRequests(
+	ctx context.Context,
+	policy *maasv1alpha1.MaaSAuthPolicy,
+	q workqueue.TypedRateLimitingInterface[reconcile.Request],
+) {
+	for _, request := range r.mapMaaSAuthPolicyUpdateToMaaSModelRefs(ctx, nil, policy) {
+		q.Add(request)
+	}
+}
+
+func (r *MaaSModelRefReconciler) enqueueMaaSAuthPolicyUpdateRequests(
+	ctx context.Context,
+	oldPolicy *maasv1alpha1.MaaSAuthPolicy,
+	newPolicy *maasv1alpha1.MaaSAuthPolicy,
+	q workqueue.TypedRateLimitingInterface[reconcile.Request],
+) {
+	for _, request := range r.mapMaaSAuthPolicyUpdateToMaaSModelRefs(ctx, oldPolicy, newPolicy) {
+		q.Add(request)
+	}
+}
+
+func (r *MaaSModelRefReconciler) mapNamespaceToMaaSModelRefs(ctx context.Context, obj client.Object) []reconcile.Request {
+	if !r.TenantNamespaceDiscoveryEnabled {
+		return nil
+	}
+	namespace := obj.GetName()
+	if namespace == "" {
+		return nil
+	}
+
+	seen := make(map[types.NamespacedName]struct{})
+	requests := make([]reconcile.Request, 0)
+	appendReference := func(name, referenceNamespace string) {
+		key := types.NamespacedName{Name: name, Namespace: referenceNamespace}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		requests = append(requests, reconcile.Request{NamespacedName: key})
+	}
+
+	subscriptions, subscriptionErr := r.listMaaSSubscriptionsInNamespace(ctx, namespace)
+	if subscriptionErr != nil {
+		oteljson.FromContext(ctx).Error(
+			subscriptionErr, "failed to list MaaSSubscriptions for namespace label change", "namespace", namespace)
+	}
+	for _, subscription := range subscriptions {
+		for _, reference := range subscription.Spec.ModelRefs {
+			appendReference(reference.Name, reference.Namespace)
+		}
+	}
+
+	policies, policyErr := r.listMaaSAuthPoliciesInNamespace(ctx, namespace)
+	if policyErr != nil {
+		oteljson.FromContext(ctx).Error(
+			policyErr, "failed to list MaaSAuthPolicies for namespace label change", "namespace", namespace)
+	}
+	for _, policy := range policies {
+		for _, reference := range policy.Spec.ModelRefs {
+			appendReference(reference.Name, reference.Namespace)
+		}
+	}
+	return requests
+}
+
+func (r *MaaSModelRefReconciler) listMaaSSubscriptionsInNamespace(
+	ctx context.Context,
+	namespace string,
+) ([]maasv1alpha1.MaaSSubscription, error) {
+	var subscriptions maasv1alpha1.MaaSSubscriptionList
+	if err := r.List(ctx, &subscriptions, client.InNamespace(namespace)); err != nil {
+		if r.APIReader == nil {
+			return nil, err
+		}
+		var direct maasv1alpha1.MaaSSubscriptionList
+		if err := r.APIReader.List(ctx, &direct, client.InNamespace(namespace)); err != nil {
+			return nil, err
+		}
+		return direct.Items, nil
+	}
+	return subscriptions.Items, nil
+}
+
+func (r *MaaSModelRefReconciler) listMaaSAuthPoliciesInNamespace(
+	ctx context.Context,
+	namespace string,
+) ([]maasv1alpha1.MaaSAuthPolicy, error) {
+	var policies maasv1alpha1.MaaSAuthPolicyList
+	if err := r.List(ctx, &policies, client.InNamespace(namespace)); err != nil {
+		if r.APIReader == nil {
+			return nil, err
+		}
+		var direct maasv1alpha1.MaaSAuthPolicyList
+		if err := r.APIReader.List(ctx, &direct, client.InNamespace(namespace)); err != nil {
+			return nil, err
+		}
+		return direct.Items, nil
+	}
+	return policies.Items, nil
+}
+
+func tenantNamespaceDiscoveryLabelChanged(e event.UpdateEvent) bool {
+	if e.ObjectOld == nil || e.ObjectNew == nil {
+		return true
+	}
+	return namespaceHasTenantDiscoveryLabel(e.ObjectOld.GetLabels()) !=
+		namespaceHasTenantDiscoveryLabel(e.ObjectNew.GetLabels())
+}
+
+func maaSSubscriptionGovernanceChanged(e event.UpdateEvent) bool {
+	oldSub, okOld := e.ObjectOld.(*maasv1alpha1.MaaSSubscription)
+	newSub, okNew := e.ObjectNew.(*maasv1alpha1.MaaSSubscription)
+	if !okOld || !okNew {
+		return true
+	}
+	return !equality.Semantic.DeepEqual(oldSub.Spec.ModelRefs, newSub.Spec.ModelRefs) ||
+		!equality.Semantic.DeepEqual(oldSub.DeletionTimestamp, newSub.DeletionTimestamp) ||
+		oldSub.Status.Phase != newSub.Status.Phase
+}
+
+func maaSAuthPolicyGovernanceChanged(e event.UpdateEvent) bool {
+	oldPolicy, okOld := e.ObjectOld.(*maasv1alpha1.MaaSAuthPolicy)
+	newPolicy, okNew := e.ObjectNew.(*maasv1alpha1.MaaSAuthPolicy)
+	if !okOld || !okNew {
+		return true
+	}
+	return !equality.Semantic.DeepEqual(oldPolicy.Spec.ModelRefs, newPolicy.Spec.ModelRefs) ||
+		!equality.Semantic.DeepEqual(oldPolicy.DeletionTimestamp, newPolicy.DeletionTimestamp) ||
+		oldPolicy.Status.Phase != newPolicy.Status.Phase
 }
 
 // mapAITenantToMaaSModelRefs returns reconcile requests for MaaSModelRefs that

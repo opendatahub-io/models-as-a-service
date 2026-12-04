@@ -97,6 +97,100 @@ func TestLLMISvcStatusFallsBackToOpenShiftRoute(t *testing.T) {
 	}
 }
 
+func TestLLMISvcStatusMarksRouteLookupUnknownWhenNotReady(t *testing.T) {
+	model := newMaaSModelRefForLLMISvc("test-model", "default", "test-llmisvc")
+	model.Status.HTTPRouteGatewayName = "tenant-gateway"
+	model.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	model.Status.Conditions = []metav1.Condition{{
+		Type:   maasv1alpha1.ConditionOpenShiftRouteLookupReady,
+		Status: metav1.ConditionTrue, Reason: "Reconciled", ObservedGeneration: 1,
+	}}
+	llmisvc := newLLMISvc("test-llmisvc", "default")
+
+	r, _ := newTestReconcilerWithMapper(model, llmisvc)
+	handler := &llmisvcHandler{r: r}
+
+	endpoint, ready, err := handler.Status(context.Background(), zap.New(zap.UseDevMode(true)), model)
+	if err != nil {
+		t.Fatalf("Status: unexpected error: %v", err)
+	}
+	if ready || endpoint != "" {
+		t.Fatalf("Status = (%q, %t), want empty endpoint and not ready", endpoint, ready)
+	}
+	routeCondition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
+		!strings.Contains(routeCondition.Message, "LLMInferenceService is not ready") {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown with backend reason", routeCondition)
+	}
+}
+
+func TestLLMISvcStatusPreservesGetFailedAcrossRepeatedNotReadyCalls(t *testing.T) {
+	model := newMaaSModelRefForLLMISvc("test-model", "default", "test-llmisvc")
+	model.Generation = 1
+	model.Status.HTTPRouteGatewayName = "tenant-gateway"
+	model.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	model.Status.Conditions = []metav1.Condition{{
+		Type:   maasv1alpha1.ConditionOpenShiftRouteLookupReady,
+		Status: metav1.ConditionFalse, Reason: string(maasv1alpha1.ReasonGetFailed),
+		Message: "OpenShift Route lookup failed", ObservedGeneration: 1,
+	}}
+	llmisvc := newLLMISvc("test-llmisvc", "default")
+
+	r, client := newTestReconcilerWithMapper(
+		model,
+		llmisvc,
+		newGatewayWithStatusAddress("tenant-gateway", "tenant-ingress", "tenant-gateway.tenant-ingress.svc.cluster.local"),
+		newGatewayService("tenant-gateway-service", "tenant-ingress", "tenant-gateway"),
+		newAdmittedRoute("tenant-gateway-route", "tenant-ingress", "maas.apps.example.com", "tenant-gateway-service", true),
+	)
+	handler := &llmisvcHandler{r: r}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		endpoint, ready, err := handler.Status(context.Background(), zap.New(zap.UseDevMode(true)), model)
+		if err != nil {
+			t.Fatalf("Status attempt %d: unexpected error: %v", attempt, err)
+		}
+		if ready || endpoint != "" {
+			t.Fatalf("Status attempt %d = (%q, %t), want empty endpoint and not ready", attempt, endpoint, ready)
+		}
+		routeCondition := apimeta.FindStatusCondition(
+			model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+		if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
+			routeCondition.Reason != string(maasv1alpha1.ReasonGetFailed) {
+			t.Fatalf("OpenShift Route lookup condition after attempt %d = %+v, want Unknown/GetFailed",
+				attempt, routeCondition)
+		}
+		if !strings.Contains(routeCondition.Message, "OpenShift Route lookup previously failed") {
+			t.Fatalf("OpenShift Route lookup message after attempt %d = %q, want retained failure context",
+				attempt, routeCondition.Message)
+		}
+	}
+
+	readyLLMISvc := newReadyLLMISvc("test-llmisvc", "default", []duckv1.Addressable{{
+		Name: strPtr("gateway-external"),
+		URL:  mustParseURL("http://tenant-gateway.tenant-ingress.svc.cluster.local/test-model"),
+	}})
+	readyLLMISvc.Status.Conditions = duckv1.Conditions{{Type: "Ready", Status: "True"}}
+	readyLLMISvc.ResourceVersion = llmisvc.ResourceVersion
+	if err := client.Update(context.Background(), readyLLMISvc); err != nil {
+		t.Fatalf("Update ready LLMInferenceService: %v", err)
+	}
+
+	endpoint, ready, err := handler.Status(context.Background(), zap.New(zap.UseDevMode(true)), model)
+	if err != nil {
+		t.Fatalf("Status after recovery: unexpected error: %v", err)
+	}
+	if !ready || endpoint != "https://maas.apps.example.com/test-model" {
+		t.Fatalf("Status after recovery = (%q, %t), want recovered endpoint", endpoint, ready)
+	}
+	routeCondition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionTrue {
+		t.Fatalf("OpenShift Route lookup condition after recovery = %+v, want True", routeCondition)
+	}
+}
+
 func TestLLMISvcGetModelEndpointKeepsClusterLocalHTTPRouteHostname(t *testing.T) {
 	model := newMaaSModelRefForLLMISvc("test-model", "default", "test-llmisvc")
 	model.Status.HTTPRouteGatewayName = "tenant-gateway"
@@ -117,6 +211,12 @@ func TestLLMISvcGetModelEndpointKeepsClusterLocalHTTPRouteHostname(t *testing.T)
 	}
 	if endpoint != "https://tenant-gateway.tenant-ingress.svc.cluster.local/test-model" {
 		t.Errorf("GetModelEndpoint = %q, want %q", endpoint, "https://tenant-gateway.tenant-ingress.svc.cluster.local/test-model")
+	}
+	routeCondition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
+		!strings.Contains(routeCondition.Message, "HTTPRoute hostname is used directly") {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown with direct-hostname reason", routeCondition)
 	}
 }
 
@@ -142,6 +242,34 @@ func TestExternalModelGetModelEndpointFallsBackToOpenShiftRoute(t *testing.T) {
 	}
 }
 
+func TestExternalModelStatusRuntimeNotReadyOnEndpointFailure(t *testing.T) {
+	model := newExternalModel("shared", "default", "", "")
+	model.Status.HTTPRouteName = "model-route"
+	model.Status.HTTPRouteGatewayName = "tenant-gateway"
+	model.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	model.Status.Conditions = []metav1.Condition{{
+		Type:   maasv1alpha1.ConditionOpenShiftRouteLookupReady,
+		Status: metav1.ConditionTrue, Reason: "Reconciled", ObservedGeneration: 1,
+	}}
+
+	r, _ := newTestReconcilerWithMapper(model)
+	handler := &externalModelHandler{r: r}
+
+	endpoint, ready, err := handler.Status(context.Background(), zap.New(zap.UseDevMode(true)), model)
+	if err == nil {
+		t.Fatal("Status error = nil, want Gateway lookup error")
+	}
+	if ready || endpoint != "" {
+		t.Fatalf("Status = (%q, %t), want empty endpoint with ready=false", endpoint, ready)
+	}
+	routeCondition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
+		!strings.Contains(routeCondition.Message, "Gateway is unavailable") {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown with Gateway reason", routeCondition)
+	}
+}
+
 func TestExternalModelGetModelEndpointKeepsClusterLocalHTTPRouteHostname(t *testing.T) {
 	model := newExternalModel("shared", "default", "", "")
 	model.Status.HTTPRouteGatewayName = "tenant-gateway"
@@ -162,6 +290,12 @@ func TestExternalModelGetModelEndpointKeepsClusterLocalHTTPRouteHostname(t *test
 	}
 	if endpoint != "https://tenant-gateway.tenant-ingress.svc.cluster.local" {
 		t.Errorf("GetModelEndpoint = %q, want %q", endpoint, "https://tenant-gateway.tenant-ingress.svc.cluster.local")
+	}
+	routeCondition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
+		!strings.Contains(routeCondition.Message, "HTTPRoute hostname is used directly") {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown with direct-hostname reason", routeCondition)
 	}
 }
 
@@ -207,8 +341,8 @@ func TestOpenShiftRouteFallbackKeepsValidNonClusterLocalEndpointWithoutRouteLook
 	routeCondition := apimeta.FindStatusCondition(
 		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
 	if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
-		routeCondition.Reason != string(maasv1alpha1.ReasonUnknown) {
-		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown/Unknown", routeCondition)
+		routeCondition.Reason != string(maasv1alpha1.ReasonNotApplicable) {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown/NotApplicable", routeCondition)
 	}
 }
 
@@ -395,6 +529,86 @@ func TestGatewayResourceLabelChangeMapsBothGateways(t *testing.T) {
 		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "gateway-b-model"}}: {},
 	}
 	assertRequestSet(t, requests, want)
+}
+
+func TestGatewayEventMapsOnlyModelsUsingGateway(t *testing.T) {
+	matchingModel := newMaaSModelRefForLLMISvc("matching-model", "default", "matching-provider")
+	matchingModel.Status.HTTPRouteGatewayName = "tenant-gateway"
+	matchingModel.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	defaultModel := newMaaSModelRefForLLMISvc("default-model", "default", "default-provider")
+	otherModel := newMaaSModelRefForLLMISvc("other-model", "default", "other-provider")
+	otherModel.Status.HTTPRouteGatewayName = "other-gateway"
+	otherModel.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	sameNameOtherNamespaceModel := newMaaSModelRefForLLMISvc("same-name-other-namespace-model", "default", "same-name-provider")
+	sameNameOtherNamespaceModel.Status.HTTPRouteGatewayName = "tenant-gateway"
+	sameNameOtherNamespaceModel.Status.HTTPRouteGatewayNamespace = "other-ingress"
+
+	r, _ := newTestReconcilerWithMapper(matchingModel, defaultModel, otherModel, sameNameOtherNamespaceModel)
+	r.GatewayName = "tenant-gateway"
+	r.GatewayNamespace = "tenant-ingress"
+	gateway := newGatewayWithStatusAddress("tenant-gateway", "tenant-ingress", "tenant-gateway.tenant-ingress.svc.cluster.local")
+
+	requests := r.mapGatewayToMaaSModelRefs(context.Background(), gateway)
+	want := map[reconcile.Request]struct{}{
+		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "matching-model"}}: {},
+		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "default-model"}}:  {},
+	}
+	assertRequestSet(t, requests, want)
+}
+
+func TestGatewayEventFallsBackToAPIWhenCacheListFails(t *testing.T) {
+	matchingModel := newMaaSModelRefForLLMISvc("matching-model", "default", "matching-provider")
+	matchingModel.Status.HTTPRouteGatewayName = "tenant-gateway"
+	matchingModel.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+	defaultModel := newMaaSModelRefForLLMISvc("default-model", "default", "default-provider")
+	otherModel := newMaaSModelRefForLLMISvc("other-model", "default", "other-provider")
+	otherModel.Status.HTTPRouteGatewayName = "other-gateway"
+	otherModel.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+
+	r, backing := newTestReconcilerWithMapper(matchingModel, defaultModel, otherModel)
+	r.GatewayName = "tenant-gateway"
+	r.GatewayNamespace = "tenant-ingress"
+	r.Client = &failingListClient{Client: backing, err: errors.New("cache list failed")}
+	r.APIReader = backing
+	gateway := newGatewayWithStatusAddress("tenant-gateway", "tenant-ingress", "tenant-gateway.tenant-ingress.svc.cluster.local")
+
+	requests := r.mapGatewayToMaaSModelRefs(context.Background(), gateway)
+	want := map[reconcile.Request]struct{}{
+		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "matching-model"}}: {},
+		{NamespacedName: types.NamespacedName{Namespace: "default", Name: "default-model"}}:  {},
+	}
+	assertRequestSet(t, requests, want)
+}
+
+func TestGatewayChangedForModelRef(t *testing.T) {
+	gateway := newGatewayWithStatusAddress("tenant-gateway", "tenant-ingress", "gateway.example.com")
+	identical := gateway.DeepCopy()
+	if gatewayChangedForModelRef().Update(event.UpdateEvent{ObjectOld: gateway, ObjectNew: identical}) {
+		t.Fatal("gatewayChangedForModelRef().Update() = true for identical Gateway")
+	}
+
+	hostname := gatewayapiv1.Hostname("changed.example.com")
+	listenerChanged := gateway.DeepCopy()
+	listenerChanged.Spec.Listeners = []gatewayapiv1.Listener{{
+		Name: "https", Hostname: &hostname,
+	}}
+	if !gatewayChangedForModelRef().Update(event.UpdateEvent{ObjectOld: gateway, ObjectNew: listenerChanged}) {
+		t.Fatal("gatewayChangedForModelRef().Update() = false for listener change")
+	}
+
+	addressChanged := gateway.DeepCopy()
+	addressChanged.Status.Addresses[0].Value = "changed.example.com"
+	if !gatewayChangedForModelRef().Update(event.UpdateEvent{ObjectOld: gateway, ObjectNew: addressChanged}) {
+		t.Fatal("gatewayChangedForModelRef().Update() = false for status address change")
+	}
+
+	conditionChanged := gateway.DeepCopy()
+	conditionChanged.Status.Conditions = []metav1.Condition{{
+		Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted",
+	}}
+	if gatewayChangedForModelRef().Update(event.UpdateEvent{ObjectOld: gateway, ObjectNew: conditionChanged}) {
+		t.Fatal("gatewayChangedForModelRef().Update() = true for unrelated status condition change")
+	}
 }
 
 func assertRequestSet(
@@ -624,9 +838,22 @@ func TestReadyModelEndpointRefreshesAfterOpenShiftRouteChanges(t *testing.T) {
 		routeCondition.Reason != string(maasv1alpha1.ReasonReconciled) {
 		t.Fatalf("OpenShift Route lookup condition (Route host changed) = %+v, want True/Reconciled", routeCondition)
 	}
+	previousRouteCondition := *routeCondition
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("Reconcile (unchanged Route): %v", err)
+	}
+	if err := client.Get(ctx, request.NamespacedName, currentModel); err != nil {
+		t.Fatalf("Get model (unchanged Route): %v", err)
+	}
+	routeCondition = apimeta.FindStatusCondition(
+		currentModel.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || *routeCondition != previousRouteCondition {
+		t.Fatalf("OpenShift Route lookup condition (unchanged Route) = %+v, want unchanged %+v",
+			routeCondition, previousRouteCondition)
+	}
 }
 
-func TestOpenShiftRouteLookupFailurePreservesStatusAndSignalsRecovery(t *testing.T) {
+func TestOpenShiftRouteLookupFailureSignalsRecovery(t *testing.T) {
 	ctx := t.Context()
 	model := newMaaSModelRefForLLMISvc("ready-model", "default", "ready-provider")
 	model.Generation = 1
@@ -640,6 +867,13 @@ func TestOpenShiftRouteLookupFailurePreservesStatusAndSignalsRecovery(t *testing
 		{Type: maasv1alpha1.ConditionGovernanceAttached, Status: metav1.ConditionTrue, Reason: "GovernancePaired", ObservedGeneration: 1},
 	}
 	wantConditions := append([]metav1.Condition(nil), model.Status.Conditions...)
+	wantConditions[0].Status = metav1.ConditionFalse
+	wantConditions[0].Reason = "BackendNotReady"
+	wantConditions[0].Message = "Backend is healthy but the model endpoint is unavailable"
+	wantConditions[1].Status = metav1.ConditionTrue
+	wantConditions[1].Reason = string(maasv1alpha1.ReasonRuntimeHealthy)
+	wantConditions[1].Message = "Backend is healthy"
+	wantConditions[2].Message = "Active governance pairing found"
 	llmisvc := newReadyLLMISvc("ready-provider", "default", []duckv1.Addressable{{
 		Name: strPtr("gateway-external"),
 		URL:  mustParseURL("https://maas-default-gateway.openshift-ingress.svc.cluster.local"),
@@ -682,15 +916,12 @@ func TestOpenShiftRouteLookupFailurePreservesStatusAndSignalsRecovery(t *testing
 	if err := client.Get(ctx, request.NamespacedName, currentModel); err != nil {
 		t.Fatalf("Get model: %v", err)
 	}
-	if currentModel.Status.Phase != "Ready" || currentModel.Status.Endpoint != model.Status.Endpoint {
-		t.Fatalf("Status = (%q, %q), want last Ready status preserved",
+	if currentModel.Status.Phase != "Unhealthy" || currentModel.Status.Endpoint != "" {
+		t.Fatalf("Status = (%q, %q), want Unhealthy with endpoint cleared",
 			currentModel.Status.Phase, currentModel.Status.Endpoint)
 	}
 	for _, want := range wantConditions {
-		got := apimeta.FindStatusCondition(currentModel.Status.Conditions, want.Type)
-		if got == nil || *got != want {
-			t.Fatalf("Condition %s = %+v, want %+v", want.Type, got, want)
-		}
+		assertCondition(t, currentModel.Status.Conditions, want.Type, want.Status, want.Reason)
 	}
 	routeCondition := apimeta.FindStatusCondition(
 		currentModel.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
@@ -702,6 +933,9 @@ func TestOpenShiftRouteLookupFailurePreservesStatusAndSignalsRecovery(t *testing
 	}
 	if event := nextEvent(); !strings.Contains(event, "OpenShiftRouteLookupFailed") {
 		t.Fatalf("Event = %q, want OpenShiftRouteLookupFailed", event)
+	}
+	if event := nextEvent(); event != "" {
+		t.Fatalf("Unexpected runtime degradation event = %q", event)
 	}
 
 	if _, err := reconciler.Reconcile(ctx, request); !errors.Is(err, errOpenShiftRouteLookup) {
@@ -755,6 +989,9 @@ func TestOpenShiftRouteLookupFailurePreservesStatusAndSignalsRecovery(t *testing
 	if event := nextEvent(); !strings.Contains(event, "OpenShiftRouteLookupRecovered") {
 		t.Fatalf("Event after recovery = %q, want OpenShiftRouteLookupRecovered", event)
 	}
+	if event := nextEvent(); event != "" {
+		t.Fatalf("Unexpected runtime recovery event = %q", event)
+	}
 
 	reconciler.gatewayResourceCache = errorReader{}
 	if _, err := reconciler.Reconcile(ctx, request); !errors.Is(err, errOpenShiftRouteLookup) {
@@ -772,6 +1009,18 @@ func TestOpenShiftRouteLookupFailurePreservesStatusAndSignalsRecovery(t *testing
 	if event := nextEvent(); !strings.Contains(event, "OpenShiftRouteLookupFailed") {
 		t.Fatalf("Event after degradation = %q, want OpenShiftRouteLookupFailed", event)
 	}
+	if event := nextEvent(); event != "" {
+		t.Fatalf("Unexpected runtime degradation event = %q", event)
+	}
+}
+
+func containsEvent(events []string, substring string) bool {
+	for _, event := range events {
+		if strings.Contains(event, substring) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestStripOpenShiftRouteSecretsKeepsTLSProtocol(t *testing.T) {
@@ -804,6 +1053,32 @@ func TestStripOpenShiftRouteSecretsKeepsTLSProtocol(t *testing.T) {
 	}
 	if len(strippedRoute.Annotations) != 0 {
 		t.Fatalf("stripOpenShiftRouteSecrets retained annotations: %v", strippedRoute.Annotations)
+	}
+}
+
+func TestOpenShiftRouteLookupNotApplicableDoesNotEmitFailureEvent(t *testing.T) {
+	model := newMaaSModelRef("route-not-applicable", "default", "LLMInferenceService", "backend")
+	model.Generation = 1
+	setOpenShiftRouteLookupCondition(
+		model, metav1.ConditionTrue, maasv1alpha1.ReasonReconciled, "")
+	recorder := eventrecorder.NewFakeRecorder(1)
+	reconciler := &MaaSModelRefReconciler{Recorder: recorder}
+
+	markOpenShiftRouteLookupNotApplicable(
+		model, "OpenShift Route lookup is not applicable: the HTTPRoute hostname is used directly")
+	reconciler.emitOpenShiftRouteLookupEvent(
+		model, metav1.ConditionTrue, maasv1alpha1.ReasonReconciled, true)
+
+	condition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if condition == nil || condition.Status != metav1.ConditionUnknown ||
+		condition.Reason != string(maasv1alpha1.ReasonNotApplicable) {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown/NotApplicable", condition)
+	}
+	select {
+	case event := <-recorder.Events:
+		t.Fatalf("Event = %q, want no OpenShiftRouteLookupFailed event", event)
+	default:
 	}
 }
 

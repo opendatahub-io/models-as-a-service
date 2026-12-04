@@ -18,6 +18,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/go-logr/logr"
 	kservev1alpha2 "github.com/kserve/kserve/pkg/apis/serving/v1alpha2"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -34,6 +36,11 @@ import (
 // llmisvcHandler implements BackendHandler for kind "llmisvc" (LLMInferenceService).
 type llmisvcHandler struct {
 	r *MaaSModelRefReconciler
+
+	// notReadyReason and notReadyMessage carry the gateway's rejection from
+	// ReconcileRoute to the RuntimeReady condition.
+	notReadyReason  maasv1alpha1.ConditionReason
+	notReadyMessage string
 }
 
 func (h *llmisvcHandler) ReconcileRoute(ctx context.Context, log logr.Logger, model *maasv1alpha1.MaaSModelRef) error {
@@ -55,6 +62,7 @@ func (h *llmisvcHandler) validateLLMISvcHTTPRoute(ctx context.Context, log logr.
 	}
 	if len(routeList.Items) == 0 {
 		log.V(1).Info("HTTPRoute not found for LLMInferenceService, will retry when created", "llmisvcName", model.Spec.ModelRef.Name, "namespace", routeNS)
+		clearRouteStatus(model)
 		return fmt.Errorf("%w: for LLMInferenceService %s in namespace %s", ErrHTTPRouteNotFound, model.Spec.ModelRef.Name, routeNS)
 	}
 	route := &routeList.Items[0]
@@ -95,21 +103,60 @@ func (h *llmisvcHandler) validateLLMISvcHTTPRoute(ctx context.Context, log logr.
 	for _, hostname := range route.Spec.Hostnames {
 		hostnames = append(hostnames, string(hostname))
 	}
+	if !gatewayFound {
+		clearRouteStatus(model)
+		return fmt.Errorf("HTTPRoute %s/%s does not reference gateway (expected: %s/%s, found: %s/%s). The LLMInferenceService must be configured to use %s/%s",
+			routeNS, routeName, expectedGatewayNamespace, expectedGatewayName, gatewayNamespace, gatewayName, expectedGatewayNamespace, expectedGatewayName)
+	}
+	gatewayKey := types.NamespacedName{Name: expectedGatewayName, Namespace: expectedGatewayNamespace}
+	if !servingRouteParents(route).Has(gatewayKey) {
+		notServingMessage := "acceptance or route resolution is pending"
+		for _, parent := range route.Status.Parents {
+			if routeParentGateway(route, parent.ParentRef) == gatewayKey {
+				notServingMessage = routeParentNotServingMessage(parent, route.Generation)
+				break
+			}
+		}
+		message := fmt.Sprintf("Gateway %s/%s has not made HTTPRoute %s/%s ready; %s",
+			expectedGatewayNamespace, expectedGatewayName, routeNS, routeName, notServingMessage)
+		reason := maasv1alpha1.ReasonBackendNotReady
+		rejection, rejected := routeRejections(route)[gatewayKey]
+		if rejected {
+			reason = maasv1alpha1.ReasonNotAccepted
+			message = fmt.Sprintf("Gateway %s/%s has not accepted HTTPRoute %s/%s (%s)",
+				expectedGatewayNamespace, expectedGatewayName, routeNS, routeName, rejection.Reason)
+			if rejection.Message != "" {
+				message += ": " + rejection.Message
+			}
+		}
+		h.notReadyReason = reason
+		h.notReadyMessage = truncateConditionMessage(message)
+		model.Status.HTTPRouteName = routeName
+		model.Status.HTTPRouteNamespace = routeNS
+		model.Status.HTTPRouteGatewayName = ""
+		model.Status.HTTPRouteGatewayNamespace = ""
+		model.Status.HTTPRouteHostnames = nil
+		rejectionLog := log.V(1).WithValues(
+			"routeName", routeName, "routeNamespace", routeNS, "model", model.Name,
+			"gateway", fmt.Sprintf("%s/%s", expectedGatewayNamespace, expectedGatewayName))
+		if rejected {
+			rejectionLog = rejectionLog.WithValues(
+				"gatewayReason", rejection.Reason, "gatewayMessage", rejection.Message)
+		}
+		rejectionLog.Info("HTTPRoute references the expected gateway but the gateway has not made it ready")
+		return nil
+	}
+	h.notReadyReason = ""
+	h.notReadyMessage = ""
+
 	model.Status.HTTPRouteName = routeName
 	model.Status.HTTPRouteNamespace = routeNS
 	model.Status.HTTPRouteGatewayName = gatewayName
 	model.Status.HTTPRouteGatewayNamespace = gatewayNamespace
 	model.Status.HTTPRouteHostnames = hostnames
-	if !gatewayFound {
-		log.Error(nil, "HTTPRoute does not reference configured gateway",
-			"routeName", routeName, "routeNamespace", routeNS,
-			"expectedGateway", fmt.Sprintf("%s/%s", expectedGatewayNamespace, expectedGatewayName),
-			"foundGateway", fmt.Sprintf("%s/%s", gatewayNamespace, gatewayName))
-		return fmt.Errorf("HTTPRoute %s/%s does not reference gateway (expected: %s/%s, found: %s/%s). The LLMInferenceService must be configured to use %s/%s",
-			routeNS, routeName, expectedGatewayNamespace, expectedGatewayName, gatewayNamespace, gatewayName, expectedGatewayNamespace, expectedGatewayName)
-	}
 	log.Info("HTTPRoute validated for LLMInferenceService",
-		"routeName", routeName, "namespace", routeNS, "llmisvcName", model.Spec.ModelRef.Name,
+		"routeName", routeName, "routeNamespace", routeNS, "model", model.Name,
+		"llmisvcName", model.Spec.ModelRef.Name,
 		"gateway", fmt.Sprintf("%s/%s", gatewayNamespace, gatewayName), "hostnames", hostnames)
 	return nil
 }
@@ -119,6 +166,8 @@ func (h *llmisvcHandler) Status(ctx context.Context, log logr.Logger, model *maa
 	llmisvc := &kservev1alpha2.LLMInferenceService{}
 	key := client.ObjectKey{Name: model.Spec.ModelRef.Name, Namespace: llmisvcNS}
 	if err := h.r.Get(ctx, key, llmisvc); err != nil {
+		markOpenShiftRouteLookupNotEvaluated(
+			model, "OpenShift Route lookup was not evaluated: LLMInferenceService is unavailable")
 		if apierrors.IsNotFound(err) {
 			return "", false, fmt.Errorf("LLMInferenceService %s not found in namespace %s", model.Spec.ModelRef.Name, llmisvcNS)
 		}
@@ -131,12 +180,22 @@ func (h *llmisvcHandler) Status(ctx context.Context, log logr.Logger, model *maa
 		}
 	}
 	if !ready {
+		markOpenShiftRouteLookupNotEvaluated(
+			model, "OpenShift Route lookup was not evaluated: LLMInferenceService is not ready")
+		return "", false, nil
+	}
+	if h.notReadyReason != "" {
 		return "", false, nil
 	}
 	endpoint = h.getEndpointFromLLMISvc(llmisvc, model.Status.HTTPRouteHostnames)
 	if endpoint == "" {
 		endpoint, err = h.GetModelEndpoint(ctx, log, model)
 		if err != nil {
+			if errors.Is(err, errOpenShiftRouteLookup) {
+				h.notReadyReason = maasv1alpha1.ReasonGetFailed
+				h.notReadyMessage = truncateConditionMessage("OpenShift Route lookup failed: " + err.Error())
+				return "", true, err
+			}
 			return "", false, err
 		}
 	} else {
@@ -148,15 +207,19 @@ func (h *llmisvcHandler) Status(ctx context.Context, log logr.Logger, model *maa
 		}
 		endpoint, err = h.r.withOpenShiftRouteFallback(ctx, log, model, endpoint, gatewayName, gatewayNS)
 		if err != nil {
+			h.notReadyReason = maasv1alpha1.ReasonGetFailed
+			h.notReadyMessage = truncateConditionMessage("OpenShift Route lookup failed: " + err.Error())
+			if errors.Is(err, errOpenShiftRouteLookup) {
+				return "", true, err
+			}
 			return "", false, err
 		}
 	}
 	return endpoint, true, nil
 }
 
-// NotReadyReason keeps the generic RuntimeReady reason and message.
 func (h *llmisvcHandler) NotReadyReason() (maasv1alpha1.ConditionReason, string) {
-	return "", ""
+	return h.notReadyReason, h.notReadyMessage
 }
 
 // GetModelEndpoint returns the model endpoint URL using gateway/HTTPRoute hostname and path.
@@ -172,12 +235,16 @@ func (h *llmisvcHandler) GetModelEndpoint(ctx context.Context, log logr.Logger, 
 
 	if len(model.Status.HTTPRouteHostnames) > 0 {
 		hostname := model.Status.HTTPRouteHostnames[0]
+		markOpenShiftRouteLookupNotApplicable(
+			model, "OpenShift Route lookup is not applicable: the HTTPRoute hostname is used directly")
 		return fmt.Sprintf("https://%s/%s", hostname, model.Name), nil
 	}
 
 	gateway := &gatewayapiv1.Gateway{}
 	key := client.ObjectKey{Name: gatewayName, Namespace: gatewayNS}
 	if err := h.r.Get(ctx, key, gateway); err != nil {
+		markOpenShiftRouteLookupNotEvaluated(
+			model, "OpenShift Route lookup was not evaluated: the Gateway is unavailable")
 		return "", fmt.Errorf("failed to get gateway %s/%s: %w", gatewayNS, gatewayName, err)
 	}
 	if len(gateway.Spec.Listeners) > 0 {
@@ -200,6 +267,8 @@ func (h *llmisvcHandler) GetModelEndpoint(ctx context.Context, log logr.Logger, 
 			ctx, log, model, fmt.Sprintf("https://%s/%s", gateway.Status.Addresses[0].Value, model.Name),
 			gatewayName, gatewayNS)
 	}
+	markOpenShiftRouteLookupNotEvaluated(
+		model, "OpenShift Route lookup was not evaluated: the Gateway has no hostname or addresses")
 	return "", fmt.Errorf("unable to determine endpoint: gateway %s/%s has no hostname or addresses", gatewayNS, gatewayName)
 }
 

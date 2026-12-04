@@ -83,12 +83,96 @@ func newHTTPRouteWithGateway(name, ns, gatewayName, gatewayNS string) *gatewayap
 						},
 						Conditions: []metav1.Condition{
 							{Type: string(gatewayapiv1.RouteConditionAccepted), Status: metav1.ConditionTrue},
+							{Type: string(gatewayapiv1.RouteConditionResolvedRefs), Status: metav1.ConditionTrue},
 							{Type: routeConditionProgrammed, Status: metav1.ConditionTrue},
 						},
 					},
 				},
 			},
 		},
+	}
+}
+
+func TestServingRouteParentsRejectsStaleConditions(t *testing.T) {
+	route := newHTTPRouteWithGateway("stale-route", "default", testGatewayName, testGatewayNamespace)
+	route.Generation = 2
+	for i := range route.Status.Parents[0].Conditions {
+		route.Status.Parents[0].Conditions[i].ObservedGeneration = 1
+	}
+	gateway := types.NamespacedName{Name: testGatewayName, Namespace: testGatewayNamespace}
+	if servingRouteParents(route).Has(gateway) {
+		t.Fatal("servingRouteParents accepted conditions observed for the previous route generation")
+	}
+
+	for i := range route.Status.Parents[0].Conditions {
+		route.Status.Parents[0].Conditions[i].ObservedGeneration = route.Generation
+	}
+	if !servingRouteParents(route).Has(gateway) {
+		t.Fatal("servingRouteParents rejected conditions observed for the current route generation")
+	}
+}
+
+func TestRouteParentNotServingMessageIncludesGatewayDetails(t *testing.T) {
+	gateway := types.NamespacedName{Name: testGatewayName, Namespace: testGatewayNamespace}
+	parent := func(conditions ...metav1.Condition) gatewayapiv1.RouteParentStatus {
+		return gatewayapiv1.RouteParentStatus{
+			ParentRef: gatewayapiv1.ParentReference{
+				Name:      gatewayapiv1.ObjectName(gateway.Name),
+				Namespace: (*gatewayapiv1.Namespace)(&gateway.Namespace),
+			},
+			Conditions: conditions,
+		}
+	}
+	condition := func(condType string, status metav1.ConditionStatus, reason, message string) metav1.Condition {
+		return metav1.Condition{Type: condType, Status: status, Reason: reason, Message: message}
+	}
+
+	tests := []struct {
+		name   string
+		parent gatewayapiv1.RouteParentStatus
+		want   string
+	}{
+		{
+			name: "pending acceptance",
+			parent: parent(condition(
+				string(gatewayapiv1.RouteConditionAccepted), metav1.ConditionUnknown,
+				string(gatewayapiv1.RouteReasonPending), "Waiting for controller")),
+			want: "acceptance is unknown (Pending: Waiting for controller)",
+		},
+		{
+			name: "unresolved references",
+			parent: parent(
+				condition(string(gatewayapiv1.RouteConditionAccepted), metav1.ConditionTrue, "Accepted", ""),
+				condition(string(gatewayapiv1.RouteConditionResolvedRefs), metav1.ConditionFalse,
+					string(gatewayapiv1.RouteReasonBackendNotFound), "service missing")),
+			want: "route reference resolution is false (BackendNotFound: service missing)",
+		},
+		{
+			name: "not programmed",
+			parent: parent(
+				condition(string(gatewayapiv1.RouteConditionAccepted), metav1.ConditionTrue, "Accepted", ""),
+				condition(string(gatewayapiv1.RouteConditionResolvedRefs), metav1.ConditionTrue, "ResolvedRefs", ""),
+				condition(routeConditionProgrammed, metav1.ConditionFalse, "Programmed", "controller pending")),
+			want: "route programming is false (Programmed: controller pending)",
+		},
+		{
+			name: "stale acceptance",
+			parent: parent(condition(
+				string(gatewayapiv1.RouteConditionAccepted), metav1.ConditionTrue, "Accepted", "")),
+			want: "acceptance status is stale (observed generation 1, current generation 2)",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			route := newHTTPRouteWithGateway("detail-route", "default", gateway.Name, gateway.Namespace)
+			route.Generation = 2
+			if test.name == "stale acceptance" {
+				test.parent.Conditions[0].ObservedGeneration = 1
+			}
+			if got := routeParentNotServingMessage(test.parent, route.Generation); got != test.want {
+				t.Fatalf("routeParentNotServingMessage() = %q, want %q", got, test.want)
+			}
+		})
 	}
 }
 
@@ -267,6 +351,83 @@ func TestExternalModel_Status_NotReadyWhenGatewayNotAccepted(t *testing.T) {
 	if ready {
 		t.Error("Status: ready = true, want false (gateway not yet accepted)")
 	}
+	routeCondition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
+		routeCondition.Reason != string(maasv1alpha1.ReasonUnknown) {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown/Unknown", routeCondition)
+	}
+}
+
+func TestExternalModel_Status_RuntimeNotReadyWhenEndpointLookupFails(t *testing.T) {
+	model := newExternalModel("gpt-4o", "default", "openai", "api.openai.com")
+	model.Status.HTTPRouteName = "gpt-4o"
+	model.Status.HTTPRouteGatewayName = "tenant-gateway"
+	model.Status.HTTPRouteGatewayNamespace = "tenant-ingress"
+
+	r, _ := newTestReconciler(model)
+	handler := &externalModelHandler{r: r}
+
+	_, ready, err := handler.Status(context.Background(), zap.New(zap.UseDevMode(true)), model)
+	if err == nil {
+		t.Fatal("Status: expected an error when the Gateway is unavailable")
+	}
+	if ready {
+		t.Error("Status: ready = true, want false because the serving endpoint is unavailable")
+	}
+}
+
+func TestExternalModel_StatusStaysRuntimeReadyWhenRouteLookupFails(t *testing.T) {
+	gateway := newGatewayWithHostname("tenant-gateway", "tenant-ingress", "gateway.tenant-ingress.svc")
+	model := newExternalModel("gpt-4o", "default", "openai", "api.openai.com")
+	model.Status.HTTPRouteName = "gpt-4o"
+	model.Status.HTTPRouteGatewayName = gateway.Name
+	model.Status.HTTPRouteGatewayNamespace = gateway.Namespace
+
+	r, _ := newTestReconciler(model, gateway)
+	r.gatewayResourceCache = errorReader{err: errors.New("route cache unavailable")}
+	handler := &externalModelHandler{r: r}
+
+	endpoint, ready, err := handler.Status(context.Background(), zap.New(zap.UseDevMode(true)), model)
+	if !errors.Is(err, errOpenShiftRouteLookup) {
+		t.Fatalf("Status error = %v, want OpenShift Route lookup failure", err)
+	}
+	if !ready {
+		t.Fatal("Status ready = false, want true because the HTTPRoute is serving")
+	}
+	if endpoint != "" {
+		t.Errorf("Status endpoint = %q, want empty", endpoint)
+	}
+}
+
+func TestExternalModel_StatusGatewayWithoutAddressMarksRouteLookupUnknown(t *testing.T) {
+	gateway := &gatewayapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{
+		Name: "tenant-gateway", Namespace: "tenant-ingress",
+	}}
+	model := newExternalModel("gpt-4o", "default", "openai", "api.openai.com")
+	model.Status.HTTPRouteName = "gpt-4o"
+	model.Status.HTTPRouteGatewayName = gateway.Name
+	model.Status.HTTPRouteGatewayNamespace = gateway.Namespace
+	setOpenShiftRouteLookupCondition(
+		model, metav1.ConditionTrue, maasv1alpha1.ReasonReconciled, "")
+
+	r, _ := newTestReconciler(model, gateway)
+	handler := &externalModelHandler{r: r}
+
+	endpoint, ready, err := handler.Status(context.Background(), zap.New(zap.UseDevMode(true)), model)
+	if err == nil || !strings.Contains(err.Error(), "no hostname or addresses") {
+		t.Fatalf("Status error = %v, want Gateway no-address failure", err)
+	}
+	if ready || endpoint != "" {
+		t.Fatalf("Status = (%q, %v), want empty endpoint and not ready", endpoint, ready)
+	}
+	routeCondition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
+		routeCondition.Reason != string(maasv1alpha1.ReasonUnknown) ||
+		routeCondition.Message != "OpenShift Route lookup was not evaluated: the Gateway has no hostname or addresses" {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown/Unknown with no Gateway address", routeCondition)
+	}
 }
 
 func TestExternalModel_Status_NotReady(t *testing.T) {
@@ -282,6 +443,12 @@ func TestExternalModel_Status_NotReady(t *testing.T) {
 	}
 	if ready {
 		t.Error("Status: ready = true, want false")
+	}
+	routeCondition := apimeta.FindStatusCondition(
+		model.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady)
+	if routeCondition == nil || routeCondition.Status != metav1.ConditionUnknown ||
+		routeCondition.Reason != string(maasv1alpha1.ReasonUnknown) {
+		t.Fatalf("OpenShift Route lookup condition = %+v, want Unknown/Unknown", routeCondition)
 	}
 }
 
@@ -315,7 +482,7 @@ func TestExternalModel_ReadyFollowsRouteAccepted(t *testing.T) {
 	if got.Status.Phase != "Unhealthy" {
 		t.Errorf("Phase before route accepted = %q, want Unhealthy", got.Status.Phase)
 	}
-	assertCondition(t, got.Status.Conditions, maasv1alpha1.ConditionRuntimeReady, metav1.ConditionFalse, string(maasv1alpha1.ReasonRuntimeHealthFailure))
+	assertCondition(t, got.Status.Conditions, maasv1alpha1.ConditionRuntimeReady, metav1.ConditionFalse, string(maasv1alpha1.ReasonBackendNotReady))
 
 	current := &gatewayapiv1.HTTPRoute{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(route), current); err != nil {
@@ -432,6 +599,7 @@ func newInferenceExternalModelCR(name, ns, providerRef string) *unstructured.Uns
 // newTestReconcilerWithMapper is newTestReconciler with a REST mapper that knows the
 // inference ExternalModel, so its reads succeed instead of falling back to the legacy kind.
 func newTestReconcilerWithMapper(objects ...client.Object) (*MaaSModelRefReconciler, client.Client) {
+	activateGovernanceObjects(objects)
 	// Include default AITenant for tenant auto-resolution
 	allObjects := append([]client.Object{defaultTestAITenant()}, objects...)
 	inferenceEM := &unstructured.Unstructured{}
@@ -443,6 +611,7 @@ func newTestReconcilerWithMapper(objects ...client.Object) (*MaaSModelRefReconci
 		WithStatusSubresource(&maasv1alpha1.MaaSModelRef{}, &gatewayapiv1.HTTPRoute{}, inferenceEM).
 		WithIndex(&maasv1alpha1.MaaSModelRef{}, modelRefNameIndex, modelRefNameIndexer).
 		WithIndex(&maasv1alpha1.MaaSModelRef{}, tenantAssociationIndex, tenantAssociationIndexer).
+		WithIndex(&maasv1alpha1.MaaSModelRef{}, gatewayAssociationIndex, gatewayAssociationIndexer).
 		WithIndex(&maasv1alpha1.MaaSSubscription{}, modelRefIndexKey, subscriptionModelRefIndexer).
 		Build()
 	return &MaaSModelRefReconciler{

@@ -48,7 +48,9 @@ const (
 )
 
 // ConditionReason represents a machine-readable reason for a status condition.
-// +kubebuilder:validation:Enum=Reconciled;ReconcileFailed;PartialFailure;Valid;NotFound;GetFailed;Accepted;AcceptedEnforced;NotAccepted;Enforced;NotEnforced;BackendNotReady;ConditionsNotFound;InvalidSpec;Unknown;NoPairingFound;GovernancePaired;GovernanceGap;RuntimeHealthy;RuntimeHealthFailure
+// +kubebuilder:validation:MinLength=1
+// +kubebuilder:validation:MaxLength=64
+// +kubebuilder:validation:Pattern=`^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`
 type ConditionReason string
 
 // Reason constants for status conditions and per-item statuses.
@@ -99,6 +101,10 @@ const (
 	// ReasonUnknown indicates an unknown or unhandled state.
 	ReasonUnknown ConditionReason = "Unknown"
 
+	// ReasonNotApplicable indicates that a status evaluation does not apply
+	// to the current mode or resource shape.
+	ReasonNotApplicable ConditionReason = "NotApplicable"
+
 	// ReasonNoPairingFound indicates no active MaaSSubscription + MaaSAuthPolicy
 	// pairing was found for the model.
 	ReasonNoPairingFound ConditionReason = "NoPairingFound"
@@ -110,6 +116,24 @@ const (
 	// ReasonGovernanceGap indicates the model was previously governed but lost
 	// its governance pairing.
 	ReasonGovernanceGap ConditionReason = "GovernanceGap"
+
+	// ReasonGovernanceParentMissing indicates that a governance parent is absent.
+	ReasonGovernanceParentMissing ConditionReason = "GovernanceParentMissing"
+
+	// ReasonGovernanceParentTerminating indicates that a governance parent is
+	// terminating.
+	ReasonGovernanceParentTerminating ConditionReason = "GovernanceParentTerminating"
+
+	// ReasonGovernanceParentFailed indicates that a governance parent is failed.
+	ReasonGovernanceParentFailed ConditionReason = "GovernanceParentFailed"
+
+	// ReasonGovernanceParentInactive indicates that a governance parent is not
+	// active for a non-failure lifecycle reason.
+	ReasonGovernanceParentInactive ConditionReason = "GovernanceParentInactive"
+
+	// ReasonGovernanceTenantMismatch indicates that governance parents exist but
+	// do not match the model's tenant.
+	ReasonGovernanceTenantMismatch ConditionReason = "GovernanceTenantMismatch"
 
 	// ReasonRuntimeHealthy indicates the model backend is healthy and serving.
 	ReasonRuntimeHealthy ConditionReason = "RuntimeHealthy"
