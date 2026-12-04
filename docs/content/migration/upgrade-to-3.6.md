@@ -46,6 +46,26 @@ If the cluster still uses per-subscription TRLP limit names from before rate gro
 - Rate limiting for **new** subscriptions matches `auth.identity.selected_subscription_id` (see [Authentication Internals](../architecture-internals/authentication-internals.md)).
 - Response header `X-MaaS-Subscription-Rate-Limit-Id` may be injected when select returns `rateLimitId` (new subscriptions only). Gateway AuthPolicy rejects inbound client values for that header; also ensure Praxis / identity-header strip configs treat `x-maas-*` (prefix or explicit list) so it cannot be spoofed upstream.
 
+## IPP response modes
+
+On OpenShift 4.22 (Envoy 1.36), pool-backed models could return empty or stalled responses when the EPP and `ext_proc.ipp` both streamed the response body ([envoyproxy/envoy#47449](https://github.com/envoyproxy/envoy/issues/47449)). For tenants that stay on the IPP (`payload-processing-type: ipp`, or a blocked migration below), maas-controller now takes `ipp` off the response path when no profile in the plugins ConfigMap has a response plugin, and reports it in the [`IPPResponseModesApplied`](../reference/crds/tenant.md#ippresponsemodesapplied) condition. See [IPP response translation](../install/external-model-setup.md#ipp-response-translation-opt-in) for how the ConfigMap decides the modes.
+
+The first reconcile after the upgrade rewrites the `payload-processing` EnvoyFilter of those tenants, which rebuilds the gateway listeners once and cuts requests still open after the drain (about 45 s). The maintenance window above covers it.
+
+If you applied one of the 3.5 workarounds for empty responses, remove it during the upgrade:
+
+- **`opendatahub.io/managed=false` on the tenant's `payload-processing` EnvoyFilter** (`payload-processing-<tenant>` for an AITenant tenant). It stops maas-controller from applying the response modes and any later filter order change. The condition stays `False` with reason `EnvoyFilterUnmanaged`, and its message has the command for the tenant's EnvoyFilter:
+
+    ```bash
+    kubectl annotate envoyfilter payload-processing -n <gateway-namespace> opendatahub.io/managed-
+    ```
+
+- **The route-level `ipp-response-off` EnvoyFilter.** It keeps `ipp` off the response path even after a profile adds a response plugin, and its request modes are those of the 3.5 IPP: on a tenant that migrates to Praxis they replace the modes Praxis needs. maas-controller cannot see it, so the condition does not report it:
+
+    ```bash
+    kubectl delete envoyfilter ipp-response-off -n <gateway-namespace>
+    ```
+
 ## IPP → Praxis API translation migration
 
 When a tenant flips to Praxis (`maas.opendatahub.io/payload-processing-type=praxis`),
@@ -60,9 +80,7 @@ maas-controller inspects the live `payload-processing-plugins` ConfigMap
 | Unknown or customized ConfigMap | Migration **blocked**; the controller does not infer equivalent Praxis behavior. |
 
 The legacy IPP request translator was a multi-provider catch-all documented for
-OpenAI, Anthropic, Azure OpenAI, Vertex AI, and Bedrock Mantle. Praxis currently
-qualifies only OpenAI `openai-chat` pass-through and Anthropic `messages`
-translation for ExternalModels. The `apiTranslation` permission is not a
+OpenAI, Anthropic, Azure OpenAI, Vertex AI, and Bedrock Mantle. The `apiTranslation` permission is not a
 tenant-wide translator choice: it permits both the shared **Anthropic Messages
 client → OpenAI-compatible backend** flow and the ExternalModel **OpenAI Chat
 Completions client → selected Anthropic Messages provider** flow. In the
@@ -71,13 +89,16 @@ the selected provider's profile remains bound through request and response
 translation. OpenAI-compatible candidates remain pass-through.
 
 An active Azure OpenAI, Vertex AI, Bedrock, custom provider, or unqualified
-format/auth binding is not claimed as compatible. The AIGC resolver fails that
-reconcile before publishing or cleaning serving resources, preserving the
-last-known route and overlay; the migration compatibility check likewise must
-keep IPP state until that binding is qualified or an operator explicitly
-accepts the compatibility risk. A passing shared `/v1/messages` request does
-not prove ExternalModel compatibility, and a recognized IPP ConfigMap
-fingerprint alone does not prove every historical provider direction.
+format/auth binding is not claimed as compatible, so the migration
+compatibility check keeps IPP state until that binding is qualified or an
+operator explicitly accepts the compatibility risk. For the bindings
+ai-gateway-controller serves on Praxis, see
+[External Model Setup](../install/external-model-setup.md#providers); for any
+other, its resolver fails that reconcile before publishing or cleaning serving
+resources, preserving the last-known route and overlay. A passing
+shared `/v1/messages` request does not prove ExternalModel compatibility, and a
+recognized IPP ConfigMap fingerprint alone does not prove every historical
+provider direction.
 
 The compatibility check passes an active binding only when it is:
 
@@ -123,6 +144,7 @@ While blocked:
 - `MaasTenantConfig` stays `Ready=False` with a message naming the force annotation
 - Annotation `maas.opendatahub.io/payload-processing-migration=blocked` is set
 - Legacy IPP resources remain until an operator acknowledges the risk
+- The legacy IPP keeps serving the tenant, so maas-controller keeps its `payload-processing` EnvoyFilter rendered, `ipp` response modes included (see [IPP response translation](../install/external-model-setup.md#ipp-response-translation-opt-in)), and leaves the other legacy IPP resources as they are
 
 Force migration after reviewing release notes. Back up the current tenant plugins
 ConfigMap from the gateway namespace first — cleanup deletes it and the controller
@@ -140,6 +162,22 @@ replaces it with the Praxis plugins schema; re-apply any still-needed
 customizations in the Praxis ConfigMap shape afterward. An override does not
 establish parity for Azure, Vertex, Bedrock, OpenAI variants, streaming, or
 other provider behavior without matching deployed evidence.
+
+### Known issue: a blocked tenant's payload processor is not tenant-scoped
+
+While a tenant's migration is blocked, maas-controller leaves its RHOAI 3.5
+payload processor (`payload-processing` and `payload-pre-processing` in the
+gateway namespace) as it is. That processor is not tenant-scoped, so it also
+acts on the ExternalModels of other tenants:
+
+- A new ExternalModel in another tenant can return `403` for a few minutes
+  after it is created.
+- An ExternalModel in another tenant that reuses the name of a model the
+  blocked tenant serves can make the blocked tenant's model return `500`.
+
+To clear it, let the migration finish: change or remove the bindings that the
+blocked message names, or set the force annotation above after reviewing the
+risk. maas-controller then deletes the legacy payload processor.
 
 ## ExternalModels outside tenant namespaces
 

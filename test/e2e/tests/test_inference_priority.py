@@ -15,6 +15,8 @@ spoofed values. They are not observed at the backend: that needs ``--log-http``,
 writes live API keys into pod logs.
 
 The module skips when the ``inferenceobjectives.llm-d.ai`` CRD is not installed.
+Object reads use ``v1alpha2``, the version the controller writes. The preferred
+served version is v1, and an unversioned get drops ``spec.poolRef``.
 
 Environment Variables:
 - E2E_EPP_POOL_TIMEOUT: Seconds to wait for the pool backend and for the first
@@ -68,7 +70,11 @@ from test_helper import (
 
 log = logging.getLogger(__name__)
 
-INFERENCE_OBJECTIVE = "inferenceobjectives.llm-d.ai"
+# The CRD's preferred version is v1, whose schema has poolRefs and no poolRef.
+# maas-controller stores poolRef on v1alpha2, and conversion is None, so an
+# unversioned get hides it. The CRD name itself stays unversioned.
+INFERENCE_OBJECTIVE_CRD = "inferenceobjectives.llm-d.ai"
+INFERENCE_OBJECTIVE = "inferenceobjectives.v1alpha2.llm-d.ai"
 POOL_READY_TIMEOUT = int(os.environ.get("E2E_EPP_POOL_TIMEOUT", "300"))
 FLOW_CONTROL_TIMEOUT = int(os.environ.get("E2E_FLOW_CONTROL_TIMEOUT", "120"))
 CONDITION = "InferenceObjectivesReady"
@@ -95,8 +101,8 @@ def _crd_installed(crd_name):
 # Own xdist group, and serial because creating the MaaSAuthPolicy regenerates the shared
 # gateway AuthPolicy and the pool model lives on the shared default gateway.
 pytestmark = [
-    pytest.mark.skipif(not _crd_installed(INFERENCE_OBJECTIVE),
-                       reason=f"{INFERENCE_OBJECTIVE} CRD not installed"),
+    pytest.mark.skipif(not _crd_installed(INFERENCE_OBJECTIVE_CRD),
+                       reason=f"{INFERENCE_OBJECTIVE_CRD} CRD not installed"),
     pytest.mark.xdist_group("inference_priority"),
     pytest.mark.serial,
 ]

@@ -59,12 +59,12 @@ to `/v1/messages`. The ExternalModel flow is **OpenAI Chat Completions client
 profile determines whether translation runs. An OpenAI-compatible provider
 remains pass-through.
 
-The currently qualified ExternalModel profiles are OpenAI `openai-chat`
-pass-through and Anthropic `messages` translation. The Anthropic profile
-requires this permission to be enabled. Azure OpenAI, Vertex AI, Bedrock, and
-custom provider or format combinations are not qualified by this runtime; an
-active unqualified binding fails reconciliation and retains the last-known
-serving route rather than being silently removed.
+Anthropic `messages` bindings, Azure OpenAI bindings, and bindings whose
+`targetModel` differs from the model's client-facing name require this
+permission; without it ai-gateway-controller skips them with reason
+`APITranslationDisabled`. A binding's `path` also takes effect only with it,
+but is not flagged. See
+[External Model Setup](../../install/external-model-setup.md#api-translation).
 
 The shared translator stays strict for Anthropic-only fields that Chat
 Completions cannot represent. Requests using `cache_control` prompt-caching
@@ -242,7 +242,19 @@ spec:
 | Field | Type | Description |
 |-------|------|-------------|
 | phase | string | High-level lifecycle phase. One of: `Pending`, `Active`, `Degraded`, `Failed` |
-| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `Degraded` |
+| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `Degraded`, `IPPResponseModesApplied` |
+
+### IPPResponseModesApplied
+
+Reports the `ext_proc.ipp` response modes in the tenant's `payload-processing` EnvoyFilter (see [IPP response translation](../../install/external-model-setup.md#ipp-response-translation-opt-in)). It is set only while maas-controller applies that EnvoyFilter, for an IPP tenant or a praxis tenant whose migration is blocked. `Ready`, `Degraded` and the phase ignore it.
+
+| Status | Reason | Meaning |
+|--------|--------|---------|
+| `True` | `ResponseProcessingOff` | `ext_proc.ipp` is off the response path (`SKIP`/`NONE`/`SKIP`): no profile in the plugins ConfigMap has a response plugin |
+| `True` | `ResponseProcessingOn` | `ext_proc.ipp` processes responses; the message says why |
+| `False` | `EnvoyFilterUnmanaged` | The EnvoyFilter has `opendatahub.io/managed=false`, so the controller applies neither its response modes nor filter order changes; the message has the command that removes the annotation |
+
+A change of status or reason also records an event on the `MaasTenantConfig`.
 
 ### Print Columns
 

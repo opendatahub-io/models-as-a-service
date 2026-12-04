@@ -21,6 +21,7 @@ import (
 	k8scache "k8s.io/client-go/tools/cache"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-discovery/internal/gateway"
+	"github.com/opendatahub-io/models-as-a-service/maas-discovery/internal/metrics"
 	"github.com/opendatahub-io/models-as-a-service/maas-discovery/internal/types"
 )
 
@@ -42,6 +43,11 @@ var (
 		Group:    "gateway.networking.k8s.io",
 		Version:  "v1",
 		Resource: "gateways",
+	}
+	serviceGVR = schema.GroupVersionResource{
+		Group:    "",
+		Version:  "v1",
+		Resource: "services",
 	}
 	routeGVR = schema.GroupVersionResource{
 		Group:    "route.openshift.io",
@@ -67,6 +73,7 @@ type InformerCache struct {
 	tenantNamespace  string
 	gatewayNamespace string
 	restConfig       *rest.Config
+	metrics          *metrics.Metrics
 
 	metadataRebuildMu    sync.Mutex
 	entitlementRebuildMu sync.Mutex
@@ -88,6 +95,10 @@ type InformerCacheOptions struct {
 	TenantNamespace  string
 	GatewayNamespace string
 	Log              *slog.Logger
+
+	// Metrics receives cache and informer health updates. Optional; a nil
+	// value disables instrumentation.
+	Metrics *metrics.Metrics
 }
 
 // NewInformerCache creates an InformerCache. Call Start to begin watching.
@@ -110,6 +121,7 @@ func NewInformerCache(opts InformerCacheOptions) (*InformerCache, error) {
 		tenantNamespace:      opts.TenantNamespace,
 		gatewayNamespace:     opts.GatewayNamespace,
 		restConfig:           opts.RestConfig,
+		metrics:              opts.Metrics,
 		entitlementsByTenant: make(map[string]tenantEntitlement),
 		tenantsBySubject:     make(map[string]map[string]struct{}),
 		dirtyTenants:         make(map[string]struct{}),
@@ -134,25 +146,40 @@ func (ic *InformerCache) Start(ctx context.Context) error {
 
 	tenantInformer := tenantFactory.ForResource(aiTenantGVR).Informer()
 	gatewayInformer := gatewayFactory.ForResource(gatewayGVR).Informer()
+	// Services informer in the gateway namespace — provides the Service
+	// selector labels used to match Routes to Gateways (core API, always
+	// available, so no availability gating is needed).
+	serviceInformer := gatewayFactory.ForResource(serviceGVR).Informer()
 	entitlementFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(
 		dynamicClient, 0, "", nil,
 	)
 	authPolicyInformer := entitlementFactory.ForResource(authPolicyGVR).Informer()
 
+	// Watch errors must be counted per resource family (the reflector
+	// retries internally, so a watch that breaks after the initial sync is
+	// otherwise invisible). The handler must be set before Start.
+	setWatchErrorHandler := func(inf k8scache.SharedIndexInformer, resource string) {
+		_ = inf.SetWatchErrorHandler(func(_ *k8scache.Reflector, err error) {
+			ic.log.Warn("informer watch error", "resource", resource, "error", err)
+			ic.metrics.IncrInformerWatchError(resource)
+		})
+	}
+	setWatchErrorHandler(tenantInformer, metrics.ResourceAITenants)
+	setWatchErrorHandler(gatewayInformer, metrics.ResourceGateways)
+	setWatchErrorHandler(serviceInformer, metrics.ResourceServices)
+	setWatchErrorHandler(authPolicyInformer, metrics.ResourceEntitlements)
+
 	// Route informer (OpenShift only) — provides external hostnames for gateways
 	// whose status.addresses only contain internal service names.
 	var routeInformer k8scache.SharedIndexInformer
-	routesAvailable, routeCheckErr := routeAPIAvailable(ic.restConfig)
-	if routeCheckErr != nil {
-		ic.log.Warn("unable to verify OpenShift Route API availability, attempting Route informer startup",
-			"error", routeCheckErr)
-		routesAvailable = true
-	}
-	if routesAvailable {
+	if ic.routesAvailable() {
 		routeFactory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(
 			dynamicClient, 0, ic.gatewayNamespace, nil,
 		)
 		routeInformer = routeFactory.ForResource(routeGVR).Informer()
+		setWatchErrorHandler(routeInformer, metrics.ResourceRoutes)
+	} else {
+		ic.log.Info("OpenShift Route API not available, gateway external hostname resolution via Routes disabled")
 	}
 
 	rebuildCh := make(chan struct{}, 1)
@@ -182,6 +209,9 @@ func (ic *InformerCache) Start(ctx context.Context) error {
 	if _, err := gatewayInformer.AddEventHandler(handler); err != nil {
 		return fmt.Errorf("adding Gateway event handler: %w", err)
 	}
+	if _, err := serviceInformer.AddEventHandler(handler); err != nil {
+		return fmt.Errorf("adding Service event handler: %w", err)
+	}
 	if routeInformer != nil {
 		if _, err := routeInformer.AddEventHandler(handler); err != nil {
 			return fmt.Errorf("adding Route event handler: %w", err)
@@ -210,7 +240,7 @@ func (ic *InformerCache) Start(ctx context.Context) error {
 	ic.log.Info("starting informer watches",
 		"tenantNamespace", ic.tenantNamespace,
 		"gatewayNamespace", ic.gatewayNamespace,
-		"routesAvailable", routesAvailable)
+		"routesAvailable", routeInformer != nil)
 
 	stopCh := ctx.Done()
 	tenantFactory.Start(stopCh)
@@ -220,43 +250,19 @@ func (ic *InformerCache) Start(ctx context.Context) error {
 		go routeInformer.Run(stopCh)
 	}
 
-	tenantSynced := tenantFactory.WaitForCacheSync(stopCh)
-	gatewaySynced := gatewayFactory.WaitForCacheSync(stopCh)
-
-	for gvr, ok := range tenantSynced {
-		if !ok {
-			return fmt.Errorf("informer sync failed for %s", gvr.String())
-		}
+	routesSynced, err := ic.waitForInitialSync(ctx, tenantFactory, gatewayFactory, authPolicyInformer, routeInformer)
+	if err != nil {
+		return err
 	}
-	for gvr, ok := range gatewaySynced {
-		if !ok {
-			return fmt.Errorf("informer sync failed for %s", gvr.String())
-		}
-	}
-	if !k8scache.WaitForCacheSync(stopCh, authPolicyInformer.HasSynced) {
-		return errors.New("informer sync failed for entitlement informers")
-	}
-
-	if routeInformer != nil {
-		routeSyncCtx, cancel := context.WithTimeout(ctx, routeSyncTimeout)
-		defer cancel()
-		if !k8scache.WaitForCacheSync(routeSyncCtx.Done(), routeInformer.HasSynced) {
-			if errors.Is(routeSyncCtx.Err(), context.DeadlineExceeded) {
-				ic.log.Warn("Route informer sync timed out, continuing without Route data", "timeout", routeSyncTimeout.String())
-			} else {
-				ic.log.Warn("Route informer sync failed, continuing without Route data")
-			}
-			routeInformer = nil
-		}
-	} else {
-		ic.log.Info("OpenShift Route API not available, gateway external hostname resolution via Routes disabled")
+	if routeInformer != nil && !routesSynced {
+		routeInformer = nil
 	}
 
 	// Drain any events queued during initial list before the authoritative rebuild.
 	drainChannel(rebuildCh)
 	drainChannel(entitlementRebuildCh)
 
-	ic.rebuildFromInformers(tenantInformer, gatewayInformer, routeInformer)
+	ic.rebuildFromInformers(tenantInformer, gatewayInformer, serviceInformer, routeInformer)
 	ic.markAllTenantsDirty()
 	ic.rebuildDirtyEntitlements(tenantInformer, authPolicyInformer)
 	ic.synced.Store(true)
@@ -269,7 +275,7 @@ func (ic *InformerCache) Start(ctx context.Context) error {
 			case <-rebuildCh:
 				t := time.NewTimer(rebuildDebounce)
 				drainLoop(ctx, rebuildCh, t, rebuildMaxWait)
-				ic.rebuildFromInformers(tenantInformer, gatewayInformer, routeInformer)
+				ic.rebuildFromInformers(tenantInformer, gatewayInformer, serviceInformer, routeInformer)
 				ic.markAllTenantsDirty()
 				triggerEntitlementRebuild()
 			case <-ctx.Done():
@@ -292,6 +298,69 @@ func (ic *InformerCache) Start(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+// routesAvailable reports whether the OpenShift Route API is reachable. A
+// failed availability check falls back to attempting the informer rather
+// than silently disabling Route data.
+func (ic *InformerCache) routesAvailable() bool {
+	routesAvailable, routeCheckErr := routeAPIAvailable(ic.restConfig)
+	if routeCheckErr != nil {
+		ic.log.Warn("unable to verify OpenShift Route API availability, attempting Route informer startup",
+			"error", routeCheckErr)
+		routesAvailable = true
+	}
+	return routesAvailable
+}
+
+// waitForInitialSync blocks until the tenant, Gateway, Service, and
+// entitlement informers complete their initial sync, then waits for the
+// Route informer under a bounded timeout. Routes are optional: when it
+// returns successfully with routesSynced false, the service continues in
+// degraded mode without Route data and the caller must drop its Route
+// informer.
+func (ic *InformerCache) waitForInitialSync(
+	ctx context.Context,
+	tenantFactory, gatewayFactory dynamicinformer.DynamicSharedInformerFactory,
+	authPolicyInformer, routeInformer k8scache.SharedIndexInformer,
+) (bool, error) {
+	stopCh := ctx.Done()
+	for gvr, ok := range tenantFactory.WaitForCacheSync(stopCh) {
+		if !ok {
+			return false, fmt.Errorf("informer sync failed for %s", gvr.String())
+		}
+	}
+	for gvr, ok := range gatewayFactory.WaitForCacheSync(stopCh) {
+		if !ok {
+			return false, fmt.Errorf("informer sync failed for %s", gvr.String())
+		}
+	}
+	if !k8scache.WaitForCacheSync(stopCh, authPolicyInformer.HasSynced) {
+		return false, errors.New("informer sync failed for entitlement informers")
+	}
+	ic.metrics.SetInformerSynced(metrics.ResourceAITenants, true)
+	ic.metrics.SetInformerSynced(metrics.ResourceGateways, true)
+	ic.metrics.SetInformerSynced(metrics.ResourceServices, true)
+	ic.metrics.SetInformerSynced(metrics.ResourceEntitlements, true)
+
+	if routeInformer == nil {
+		return false, nil
+	}
+
+	routeSyncCtx, cancel := context.WithTimeout(ctx, routeSyncTimeout)
+	defer cancel()
+	if !k8scache.WaitForCacheSync(routeSyncCtx.Done(), routeInformer.HasSynced) {
+		if errors.Is(routeSyncCtx.Err(), context.DeadlineExceeded) {
+			ic.log.Warn("Route informer sync timed out, continuing without Route data", "timeout", routeSyncTimeout.String())
+		} else {
+			ic.log.Warn("Route informer sync failed, continuing without Route data")
+		}
+		ic.metrics.SetInformerSynced(metrics.ResourceRoutes, false)
+		ic.metrics.IncrInformerSyncTimeout(metrics.ResourceRoutes)
+		return false, nil
+	}
+	ic.metrics.SetInformerSynced(metrics.ResourceRoutes, true)
+	return true, nil
 }
 
 func drainChannel(ch <-chan struct{}) {
@@ -384,7 +453,7 @@ func (ic *InformerCache) Synced() bool {
 // rebuildFromInformers reads the current state from the informer stores and rebuilds
 // the in-memory tenant list. Serialized by rebuildMu to prevent stale data from a
 // slower concurrent rebuild overwriting a newer one.
-func (ic *InformerCache) rebuildFromInformers(tenantInformer, gatewayInformer, routeInformer k8scache.SharedIndexInformer) {
+func (ic *InformerCache) rebuildFromInformers(tenantInformer, gatewayInformer, serviceInformer, routeInformer k8scache.SharedIndexInformer) {
 	ic.metadataRebuildMu.Lock()
 	defer ic.metadataRebuildMu.Unlock()
 
@@ -414,13 +483,34 @@ func (ic *InformerCache) rebuildFromInformers(tenantInformer, gatewayInformer, r
 		}
 	}
 
-	result := BuildTenantInfos(tenants, gateways, routes, ic.gatewayNamespace, ic.log)
+	var services []unstructured.Unstructured
+	for _, obj := range serviceInformer.GetStore().List() {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			services = append(services, *u)
+		}
+	}
+
+	result := BuildTenantInfos(tenants, gateways, routes, services, ic.gatewayNamespace, ic.log)
+	ic.metrics.SetTenantCounts(len(result), CountPartialMetadata(result))
 
 	ic.mu.Lock()
 	ic.tenants = result
 	ic.mu.Unlock()
 
 	ic.log.Debug("tenant cache rebuilt", "count", len(result))
+}
+
+// CountPartialMetadata returns how many of the tenant infos are missing
+// their gateway external URL — i.e. degraded gateway metadata that today is
+// only surfaced as warnings during extraction.
+func CountPartialMetadata(infos []types.TenantInfo) int {
+	partial := 0
+	for i := range infos {
+		if infos[i].Gateway.ExternalURL == "" {
+			partial++
+		}
+	}
+	return partial
 }
 
 func (ic *InformerCache) markTenantDirty(tenantName string) {
@@ -755,12 +845,13 @@ func groupSubjectKey(group string) string {
 	return "g:" + group
 }
 
-// BuildTenantInfos builds the tenant info list from raw AITenant and Gateway objects.
-// Exported for testing.
+// BuildTenantInfos builds the tenant info list from raw AITenant, Gateway, Route,
+// and Service objects. Exported for testing.
 func BuildTenantInfos(
 	tenants []unstructured.Unstructured,
 	gateways []unstructured.Unstructured,
 	routes []unstructured.Unstructured,
+	services []unstructured.Unstructured,
 	gatewayNamespace string,
 	log *slog.Logger,
 ) []types.TenantInfo {
@@ -770,6 +861,17 @@ func BuildTenantInfos(
 	}
 
 	routeHosts := gateway.BuildRouteHostMap(routes)
+
+	// Services selecting each Gateway, used to match Routes to Gateways
+	// via selector labels rather than internal-hostname parsing, and to
+	// reject Route backends that do not reach a Gateway listener.
+	svcByGateway := make(map[string]gateway.GatewayServices, len(gateways))
+	for i := range gateways {
+		gwName := gateways[i].GetName()
+		if _, ok := svcByGateway[gwName]; !ok {
+			svcByGateway[gwName] = gateway.SelectGatewayServices(services, gwName)
+		}
+	}
 
 	result := make([]types.TenantInfo, 0, len(tenants))
 	for i := range tenants {
@@ -793,7 +895,7 @@ func BuildTenantInfos(
 			continue
 		}
 
-		meta, err := gateway.ExtractMetadata(gw.Object, gwName, gatewayNamespace, routeHosts)
+		meta, err := gateway.ExtractMetadata(gw.Object, gwName, gatewayNamespace, routeHosts, svcByGateway[gwName])
 		if err != nil {
 			log.Warn("gateway metadata extraction failed, returning partial data",
 				"tenant", name, "gateway", gwName, "error", err)

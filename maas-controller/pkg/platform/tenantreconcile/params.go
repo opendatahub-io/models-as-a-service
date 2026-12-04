@@ -105,6 +105,12 @@ type PlatformParams struct {
 	// and maas-controller should not render or apply IPP resources.
 	SkipIPP bool
 
+	// IPPResponseOff renders ext_proc.ipp with response SKIP/NONE/SKIP because no profile in
+	// the tenant's plugins ConfigMap processes responses. Next to the EPP, which also streams
+	// the response body, a streamed ipp response leaves bodies empty or stalled on Envoy
+	// without envoyproxy/envoy#45355 (envoyproxy/envoy#47449).
+	IPPResponseOff bool
+
 	// PayloadProcessingResources overrides resource requests/limits for the payload-processing container.
 	// Full replacement: when set, the entire resources block is replaced (not merged with base manifest).
 	PayloadProcessingResources *corev1.ResourceRequirements
@@ -587,6 +593,9 @@ func patchResource(log logr.Logger, r *unstructured.Unstructured, params Platfor
 	case gvk == GVKEnvoyFilter && name == GatewayBodyBufferLimitEnvoyFilterBaseName:
 		r.SetName(GatewayBodyBufferLimitEnvoyFilterName(tenantID))
 		return patchGatewayBodyBufferLimit(r, params)
+	case gvk == GVKEnvoyFilter && name == GatewayContentEncodingEnvoyFilterBaseName:
+		r.SetName(GatewayContentEncodingEnvoyFilterName(tenantID))
+		return patchGatewayContentEncoding(r, params)
 	case gvk == GVKDeployment && name == PayloadPreProcessingName:
 		r.SetName(PayloadPreProcessingDeploymentName(tenantID))
 		return patchPreProcessingDeployment(log, r, params)
@@ -653,6 +662,22 @@ func patchGatewayBodyBufferLimit(r *unstructured.Unstructured, params PlatformPa
 	patch["patch"] = patchBody
 	patches[0] = patch
 	return unstructured.SetNestedSlice(r.Object, patches, "spec", "configPatches")
+}
+
+// patchGatewayContentEncoding points the compressor/decompressor EnvoyFilter at the
+// tenant's Gateway. The priority is written from the constant rather than trusted from
+// the manifest: it is what puts the decompressor behind every other filter.
+func patchGatewayContentEncoding(r *unstructured.Unstructured, params PlatformParams) error {
+	r.SetNamespace(params.GatewayNamespace)
+	if err := unstructured.SetNestedField(r.Object, GatewayContentEncodingEnvoyFilterPriority, "spec", "priority"); err != nil {
+		return fmt.Errorf("write gateway content-encoding priority: %w", err)
+	}
+	if err := unstructured.SetNestedStringMap(r.Object,
+		map[string]string{"gateway.networking.k8s.io/gateway-name": params.GatewayName},
+		"spec", "workloadSelector", "labels"); err != nil {
+		return fmt.Errorf("write gateway content-encoding workloadSelector: %w", err)
+	}
+	return nil
 }
 
 func patchNetworkPolicyResource(
@@ -1316,42 +1341,14 @@ func patchCleanupCronJobImage(log logr.Logger, r *unstructured.Unstructured, par
 		return fmt.Errorf("patch cleanup CronJob image: %w", err)
 	}
 
-	// Patch the cleanup command to use tenant-specific service name
-	containers, found, err := unstructured.NestedSlice(r.Object,
-		"spec", "jobTemplate", "spec", "template", "spec", "containers")
-	if err != nil {
-		return fmt.Errorf("read cleanup CronJob containers: %w", err)
+	// The job calls https://${MAAS_API_SERVICE}.${NAMESPACE}.svc (see the TLS overlay's
+	// cronjob-cleanup-patch.yaml), the name on the tenant's serving certificate. NAMESPACE
+	// comes from the pod, which runs next to the Service.
+	tenantServiceName := MaaSAPIServiceName(params.TenantIdentifier)
+	if err := setOrAddEnvVarAt(r, cronJobContainersPath, "cleanup", "MAAS_API_SERVICE", tenantServiceName); err != nil {
+		return fmt.Errorf("patch cleanup CronJob MAAS_API_SERVICE: %w", err)
 	}
-	if found && len(containers) > 0 {
-		container, ok := containers[0].(map[string]any)
-		if !ok {
-			return errors.New("cleanup CronJob container is not a map")
-		}
-		command, ok := container["command"].([]any)
-		if ok && len(command) > 0 {
-			tenantServiceName := MaaSAPIServiceName(params.TenantIdentifier)
-			// Look for the curl command with maas-api:8443
-			modified := false
-			for i, cmdInterface := range command {
-				if cmd, ok := cmdInterface.(string); ok && strings.Contains(cmd, "maas-api:8443") {
-					// Replace maas-api with tenant-specific service name
-					newCmd := strings.ReplaceAll(cmd, "maas-api:8443", tenantServiceName+":8443")
-					command[i] = newCmd
-					modified = true
-					log.V(4).Info("Patching cleanup CronJob command URL", "old", "maas-api:8443", "new", tenantServiceName+":8443")
-				}
-			}
-			if modified {
-				container["command"] = command
-				containers[0] = container
-				if err := unstructured.SetNestedSlice(r.Object, containers,
-					"spec", "jobTemplate", "spec", "template", "spec", "containers"); err != nil {
-					return fmt.Errorf("write cleanup CronJob containers: %w", err)
-				}
-			}
-		}
-	}
-
+	log.V(4).Info("Patched cleanup CronJob target Service", "service", tenantServiceName)
 	return nil
 }
 
@@ -1715,6 +1712,12 @@ func patchPayloadProcessingEnvoyFilter(log logr.Logger, r *unstructured.Unstruct
 			wasmFilterPatchCount, routerFallbackPatchCount, filterPatchCount)
 	}
 
+	if params.IPPResponseOff {
+		if err := disableIPPResponseProcessing(configPatches[:filterPatchCount]); err != nil {
+			return err
+		}
+	}
+
 	// Route patches disable ext_proc on all non-inference maas-api routes; the EPP reorder
 	// patches after them need no rewrite.
 	// Route name uses Istio's Gateway API convention: <namespace>.<httproute-name>.<rule-index>.
@@ -1875,7 +1878,16 @@ func setContainerArg(r *unstructured.Unstructured, containerName, arg string) er
 }
 
 func setOrAddEnvVar(r *unstructured.Unstructured, containerName, envName, envValue string) error {
-	containers, found, err := unstructured.NestedSlice(r.Object, "spec", "template", "spec", "containers")
+	return setOrAddEnvVarAt(r, []string{"spec", "template", "spec", "containers"}, containerName, envName, envValue)
+}
+
+// cronJobContainersPath locates the containers of a CronJob's job template.
+var cronJobContainersPath = []string{"spec", "jobTemplate", "spec", "template", "spec", "containers"}
+
+// setOrAddEnvVarAt sets or adds a plain env var on the named container of the
+// container list at containersPath.
+func setOrAddEnvVarAt(r *unstructured.Unstructured, containersPath []string, containerName, envName, envValue string) error {
+	containers, found, err := unstructured.NestedSlice(r.Object, containersPath...)
 	if err != nil || !found {
 		return errors.New("containers not found")
 	}
@@ -1892,13 +1904,13 @@ func setOrAddEnvVar(r *unstructured.Unstructured, containerName, envName, envVal
 				envSlice[j] = em
 				cm["env"] = envSlice
 				containers[i] = cm
-				return unstructured.SetNestedSlice(r.Object, containers, "spec", "template", "spec", "containers")
+				return unstructured.SetNestedSlice(r.Object, containers, containersPath...)
 			}
 		}
 		envSlice = append(envSlice, map[string]any{"name": envName, "value": envValue})
 		cm["env"] = envSlice
 		containers[i] = cm
-		return unstructured.SetNestedSlice(r.Object, containers, "spec", "template", "spec", "containers")
+		return unstructured.SetNestedSlice(r.Object, containers, containersPath...)
 	}
 	return fmt.Errorf("container %q not found", containerName)
 }
