@@ -1,6 +1,7 @@
 package tenantreconcile
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
@@ -115,10 +117,25 @@ func requestedAt(start time.Time, standby string) map[string]string {
 
 func (f *handoverFixture) reconcile() payloadProcessingSwitchOutcome {
 	f.t.Helper()
+	return f.reconcileThrough(f.cl, f.cl)
+}
+
+// reconcileThrough runs a pass that writes through c and reads the API server through apiReader.
+func (f *handoverFixture) reconcileThrough(c client.Client, apiReader client.Reader) payloadProcessingSwitchOutcome {
+	f.t.Helper()
 	current := f.stored()
-	outcome, err := reconcilePayloadProcessingSwitch(context.Background(), f.cl, f.cl, current, &f.params, f.config, logr.Discard())
+	outcome, err := reconcilePayloadProcessingSwitch(context.Background(), c, apiReader, current, &f.params, f.config, logr.Discard())
 	require.NoError(f.t, err)
 	return outcome
+}
+
+// answerHandover writes ai-gateway-controller's answer to the handover request.
+func (f *handoverFixture) answerHandover(ctx context.Context) {
+	f.t.Helper()
+	stored := &maasv1alpha1.MaasTenantConfig{}
+	require.NoError(f.t, f.cl.Get(ctx, client.ObjectKeyFromObject(f.tenant), stored))
+	stored.Annotations[AnnotationPraxisStandby] = "staging"
+	require.NoError(f.t, f.cl.Update(ctx, stored))
 }
 
 func (f *handoverFixture) stored() *maasv1alpha1.MaasTenantConfig {
@@ -138,6 +155,14 @@ func (f *handoverFixture) exists(gvk schema.GroupVersionKind, namespace, name st
 	}
 	require.NoError(f.t, err)
 	return true
+}
+
+// watchClient returns the fixture's client as the kind an interceptor wraps.
+func (f *handoverFixture) watchClient() client.WithWatch {
+	f.t.Helper()
+	watching, ok := f.cl.(client.WithWatch)
+	require.True(f.t, ok)
+	return watching
 }
 
 func (f *handoverFixture) ippDeploymentExists() bool {
@@ -199,6 +224,60 @@ func TestHandoverWaitsForAnswerThenFallsBack(t *testing.T) {
 		assert.Equal(t, PayloadProcessingStatusCleanupComplete, stored.Annotations[AnnotationPayloadProcessingStatus])
 		assert.NotContains(t, stored.Annotations, AnnotationPayloadProcessingHandover)
 		assert.NotContains(t, stored.Annotations, AnnotationPayloadProcessingHandoverTime)
+	})
+}
+
+// ai-gateway-controller can answer in the moment the request times out. Deleting IPP then would
+// open the gap its standby is starting to close.
+func TestHandoverKeepsIPPWhenTheAnswerArrivesAsTheRequestTimesOut(t *testing.T) {
+	keepsIPP := func(t *testing.T, f *handoverFixture, outcome payloadProcessingSwitchOutcome) {
+		t.Helper()
+		assert.True(t, outcome.keepLegacyEnvoyFilter)
+		assert.Equal(t, handoverPollInterval, outcome.retryAfter)
+		assert.True(t, f.ippDeploymentExists())
+		stored := f.stored()
+		assert.Equal(t, PayloadProcessingHandoverRequested, stored.Annotations[AnnotationPayloadProcessingHandover])
+		assert.Equal(t, "staging", stored.Annotations[AnnotationPraxisStandby])
+		assert.Empty(t, stored.Annotations[AnnotationPayloadProcessingStatus])
+	}
+	t.Run("after this pass read the tenant config", func(t *testing.T) {
+		f := newHandoverFixture(t, requestedAt(handoverStart, ""), handoverAckTimeout)
+		answered := false
+		apiReader := interceptor.NewClient(f.watchClient(), interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				err := cl.Get(ctx, key, obj, opts...)
+				if _, isTenant := obj.(*maasv1alpha1.MaasTenantConfig); isTenant && !answered {
+					answered = true
+					f.answerHandover(ctx)
+				}
+				return err
+			},
+		})
+
+		outcome := f.reconcileThrough(f.cl, apiReader)
+
+		require.True(t, answered)
+		keepsIPP(t, f, outcome)
+	})
+	t.Run("between the read and the write of the fallback", func(t *testing.T) {
+		f := newHandoverFixture(t, requestedAt(handoverStart, ""), handoverAckTimeout)
+		answered := false
+		c := interceptor.NewClient(f.watchClient(), interceptor.Funcs{
+			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				data, err := patch.Data(obj)
+				require.NoError(t, err)
+				if bytes.Contains(data, []byte(`"`+PayloadProcessingHandoverFallback+`"`)) {
+					answered = true
+					f.answerHandover(ctx)
+				}
+				return cl.Patch(ctx, obj, patch, opts...)
+			},
+		})
+
+		outcome := f.reconcileThrough(c, f.cl)
+
+		require.True(t, answered)
+		keepsIPP(t, f, outcome)
 	})
 }
 

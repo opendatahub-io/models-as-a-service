@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -176,7 +177,7 @@ func handOverOrTearDown(
 	if !teardownNow {
 		return handover, nil
 	}
-	if err := cleanupIPPResources(ctx, c, *params, mcfg.UID, log); err != nil {
+	if err := cleanupIPPResources(ctx, c, *params, configUID(mcfg), log); err != nil {
 		return payloadProcessingSwitchOutcome{}, fmt.Errorf("cleanup IPP resources: %w", err)
 	}
 	if err := setPayloadProcessingMigrationAnnotation(ctx, c, tenant, ""); err != nil {
@@ -247,11 +248,17 @@ func beginHandover(
 		if state.elapsed() < handoverAckTimeout {
 			return waiting("waiting for ai-gateway-controller to start a Praxis standby"), false, nil
 		}
-		log.Info("ai-gateway-controller did not answer the handover request; deleting the legacy IPP before Praxis starts",
-			"waited", handoverAckTimeout.String())
-		if err := setHandoverPhase(ctx, c, tenant, PayloadProcessingHandoverFallback); err != nil {
+		fellBack, err := fallBackUnlessAnswered(ctx, c, apiReader, tenant)
+		if err != nil {
 			return outcome, false, err
 		}
+		if !fellBack {
+			late := waiting("waiting to observe ai-gateway-controller's answer to the handover request")
+			late.retryAfter = handoverPollInterval
+			return late, false, nil
+		}
+		log.Info("ai-gateway-controller did not answer the handover request; deleting the legacy IPP before Praxis starts",
+			"waited", handoverAckTimeout.String())
 		return outcome, true, nil
 	case PraxisStandbyReady:
 		// The writers stop before the status invites ai-gateway-controller's ExternalModel
@@ -270,6 +277,32 @@ func beginHandover(
 	default:
 		return waiting("waiting for the Praxis standby to become available" + state.stalledHint(params.GatewayNamespace)), false, nil
 	}
+}
+
+// fallBackUnlessAnswered records that ai-gateway-controller did not answer the handover request,
+// so the legacy IPP is deleted first. An answer can arrive while the request times out, and
+// deleting IPP then would open the gap the standby exists to close. The write therefore names
+// the version of the tenant config it has just read from the API server: if the answer is in
+// it, or lands before the write, nothing is recorded and the next pass acts on the answer.
+func fallBackUnlessAnswered(ctx context.Context, c client.Client, apiReader client.Reader, tenant client.Object) (bool, error) {
+	latest := &maasv1alpha1.MaasTenantConfig{}
+	if err := apiReader.Get(ctx, client.ObjectKeyFromObject(tenant), latest); err != nil {
+		return false, fmt.Errorf("read tenant config before the handover fallback: %w", err)
+	}
+	if state := readHandover(latest.GetAnnotations()); state.phase != PayloadProcessingHandoverRequested || state.standby != "" {
+		return false, nil
+	}
+	base := latest.DeepCopy()
+	latest.Annotations[AnnotationPayloadProcessingHandover] = PayloadProcessingHandoverFallback
+	latest.Annotations[AnnotationPayloadProcessingHandoverTime] = handoverNow().UTC().Format(time.RFC3339)
+	err := c.Patch(ctx, latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	if apierrors.IsConflict(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("set payload-processing handover %q: %w", PayloadProcessingHandoverFallback, err)
+	}
+	return true, nil
 }
 
 func waitingForTakeover(state handoverState, gatewayNamespace string) payloadProcessingSwitchOutcome {
