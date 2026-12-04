@@ -30,7 +30,7 @@ spec:
     - name: url
       value: https://github.com/somya-bhatnagar/odh-konflux-central.git
     - name: revision
-      value: ccc73e7079988eff85d00b94882a0ae5667337fa
+      value: 4c97a9f072371ef3ce398987756742da7d41c3fd
     - name: pathInRepo
       value: integration-tests/models-as-a-service/pr-group-testing-pipeline.yaml
   taskRunTemplate:
