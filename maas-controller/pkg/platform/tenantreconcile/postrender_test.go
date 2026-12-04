@@ -2,6 +2,7 @@ package tenantreconcile
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -398,7 +399,8 @@ func TestIsIPPResource(t *testing.T) {
 }
 
 // defaultDenyApplies compiles the `when` predicate of the gateway-default-deny limit and
-// reports whether the zero-token limit applies to a request path.
+// reports whether the zero-token limit applies to a request path. request.path carries
+// the query string and request.url_path does not.
 func defaultDenyApplies(t *testing.T, policy *unstructured.Unstructured) func(path string) bool {
 	t.Helper()
 
@@ -420,7 +422,8 @@ func defaultDenyApplies(t *testing.T, policy *unstructured.Unstructured) func(pa
 
 	return func(path string) bool {
 		t.Helper()
-		out, _, err := program.Eval(map[string]any{"request": map[string]any{"path": path}})
+		urlPath, _, _ := strings.Cut(path, "?")
+		out, _, err := program.Eval(map[string]any{"request": map[string]any{"path": path, "url_path": urlPath}})
 		require.NoError(t, err)
 		applies, ok := out.Value().(bool)
 		require.True(t, ok)
@@ -430,8 +433,8 @@ func defaultDenyApplies(t *testing.T, policy *unstructured.Unstructured) func(pa
 
 // batch-gateway serves the Batch API on the MaaS Gateway and its route has no
 // TokenRateLimitPolicy of its own, so the zero-token fallback must let its paths through
-// on the default Gateway and in each tenant Gateway's renamed copy. request.path carries
-// the query string.
+// on the default Gateway and in each tenant Gateway's renamed copy, with or without a
+// query string.
 func TestGatewayDefaultDenyExemptsBatchPaths(t *testing.T) {
 	for _, overlay := range []string{"odh", "xks"} {
 		for _, tenantID := range []string{"", "redteam"} {
