@@ -48,9 +48,7 @@ const (
 )
 
 // ConditionReason represents a machine-readable reason for a status condition.
-// +kubebuilder:validation:MinLength=1
-// +kubebuilder:validation:MaxLength=64
-// +kubebuilder:validation:Pattern=`^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`
+// +kubebuilder:validation:Enum=Reconciled;ReconcileFailed;PartialFailure;Valid;NotFound;GetFailed;Accepted;AcceptedEnforced;NotAccepted;Enforced;NotEnforced;BackendNotReady;ConditionsNotFound;InvalidSpec;Unknown;NotApplicable;NoPairingFound;GovernancePaired;GovernanceGap;GovernanceParentMissing;GovernanceParentTerminating;GovernanceParentFailed;GovernanceParentInactive;GovernanceTenantMismatch;RuntimeHealthy;RuntimeHealthFailure
 type ConditionReason string
 
 // Reason constants for status conditions and per-item statuses.

@@ -163,9 +163,33 @@ spec:
                       type: boolean
                     reason:
                       description: Reason is a machine-readable reason code
-                      maxLength: 64
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      enum:
+                      - Reconciled
+                      - ReconcileFailed
+                      - PartialFailure
+                      - Valid
+                      - NotFound
+                      - GetFailed
+                      - Accepted
+                      - AcceptedEnforced
+                      - NotAccepted
+                      - Enforced
+                      - NotEnforced
+                      - BackendNotReady
+                      - ConditionsNotFound
+                      - InvalidSpec
+                      - Unknown
+                      - NotApplicable
+                      - NoPairingFound
+                      - GovernancePaired
+                      - GovernanceGap
+                      - GovernanceParentMissing
+                      - GovernanceParentTerminating
+                      - GovernanceParentFailed
+                      - GovernanceParentInactive
+                      - GovernanceTenantMismatch
+                      - RuntimeHealthy
+                      - RuntimeHealthFailure
                       type: string
                   required:
                   - model

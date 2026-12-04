@@ -85,38 +85,14 @@ var _ = Describe("ConditionReason status admission boundaries", func() {
 			return &current, envTest.Status().Update(ctx, &current, strict)
 		}
 
-		_, err := updateReason("subscription-reason-non-enum", "VendorSpecificReason")
+		_, err := updateReason("subscription-reason-valid", maasv1alpha1.ReasonNotApplicable)
 		Expect(err).To(Succeed())
-		maxReason := maasv1alpha1.ConditionReason(strings.Repeat("r", 64))
-		_, err = updateReason("subscription-reason-max", maxReason)
-		Expect(err).To(Succeed())
-
-		var tooLong maasv1alpha1.MaaSSubscription
-		Expect(envTest.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "subscription-reason-max"}, &tooLong)).To(Succeed())
-		tooLong.Status.ModelRefStatuses[0].Reason = maasv1alpha1.ConditionReason(strings.Repeat("r", 65))
-		err = envTest.Status().Update(ctx, &tooLong, strict)
+		_, err = updateReason("subscription-reason-unknown", "VendorSpecificReason")
 		Expect(apierrors.IsInvalid(err)).To(BeTrue())
 		Expect(err.Error()).To(ContainSubstring("reason"))
-
-		tooLong.Status.TokenRateLimitStatuses[0].Reason = maasv1alpha1.ConditionReason(strings.Repeat("r", 65))
-		err = envTest.Status().Update(ctx, &tooLong, strict)
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring("reason"))
-
-		tooLong.Status.ModelRefStatuses[0].Reason = "Not A Reason"
-		tooLong.Status.TokenRateLimitStatuses[0].Reason = "Vendor:Specific_Reason"
-		err = envTest.Status().Update(ctx, &tooLong, strict)
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring("should match"))
-
-		tooLong.Status.ModelRefStatuses[0].Reason = "Vendor:Specific_Reason"
-		tooLong.Status.TokenRateLimitStatuses[0].Reason = "Not A Reason"
-		err = envTest.Status().Update(ctx, &tooLong, strict)
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring("should match"))
 	})
 
-	It("accepts unknown and maximum-length auth policy reasons and rejects longer values", func(ctx SpecContext) {
+	It("validates auth policy reasons", func(ctx SpecContext) {
 		strict := client.FieldValidation(metav1.FieldValidationStrict)
 		updateReason := func(name string, reason maasv1alpha1.ConditionReason) (*maasv1alpha1.MaaSAuthPolicy, error) {
 			policy := authPolicyWithReason(name, reason)
@@ -128,14 +104,9 @@ var _ = Describe("ConditionReason status admission boundaries", func() {
 			return &current, envTest.Status().Update(ctx, &current, strict)
 		}
 
-		_, err := updateReason("auth-policy-reason-non-enum", "VendorSpecificReason")
+		_, err := updateReason("auth-policy-reason-valid", maasv1alpha1.ReasonNotApplicable)
 		Expect(err).To(Succeed())
-		maxReason := maasv1alpha1.ConditionReason(strings.Repeat("r", 64))
-		maxPolicy, err := updateReason("auth-policy-reason-max", maxReason)
-		Expect(err).To(Succeed())
-
-		maxPolicy.Status.AuthPolicies[0].Reason = maasv1alpha1.ConditionReason(strings.Repeat("r", 65))
-		err = envTest.Status().Update(ctx, maxPolicy, strict)
+		_, err = updateReason("auth-policy-reason-unknown", "VendorSpecificReason")
 		Expect(apierrors.IsInvalid(err)).To(BeTrue())
 		Expect(err.Error()).To(ContainSubstring("reason"))
 	})
