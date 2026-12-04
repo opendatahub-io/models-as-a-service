@@ -534,6 +534,12 @@ create_gateway_route() {
       -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null || echo "")
 
     if [[ "$route_admitted" == "True" ]]; then
+      if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "  [DRY RUN] Would label Route $GATEWAY_ROUTE_NAME with gateway ${GATEWAY_NAME}"
+      else
+        kubectl label route "$GATEWAY_ROUTE_NAME" -n "$GATEWAY_NAMESPACE" \
+          --overwrite "gateway.networking.k8s.io/gateway-name=${GATEWAY_NAME}"
+      fi
       log_info "  Route $GATEWAY_ROUTE_NAME already exists and is Admitted"
       return 0
     fi
@@ -567,6 +573,8 @@ kind: Route
 metadata:
   name: ${GATEWAY_ROUTE_NAME}
   namespace: ${GATEWAY_NAMESPACE}
+  labels:
+    gateway.networking.k8s.io/gateway-name: ${GATEWAY_NAME}
 spec:
   host: maas.${CLUSTER_DOMAIN}
   to:

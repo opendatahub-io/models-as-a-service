@@ -3,6 +3,8 @@ kind: Route
 metadata:
   name: maas-gateway-route
   namespace: openshift-ingress
+  labels:
+    gateway.networking.k8s.io/gateway-name: maas-default-gateway
 spec:
   # Replace with your actual hostname.
   host: maas.<cluster-domain>

@@ -179,9 +179,15 @@ spec:
                       - ConditionsNotFound
                       - InvalidSpec
                       - Unknown
+                      - NotApplicable
                       - NoPairingFound
                       - GovernancePaired
                       - GovernanceGap
+                      - GovernanceParentMissing
+                      - GovernanceParentTerminating
+                      - GovernanceParentFailed
+                      - GovernanceParentInactive
+                      - GovernanceTenantMismatch
                       - RuntimeHealthy
                       - RuntimeHealthFailure
                       type: string
