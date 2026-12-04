@@ -325,14 +325,19 @@ func configurePayloadProcessingHPA(log logr.Logger, resources *[]unstructured.Un
 		return nil
 	}
 	return appendIPPWorkloadHPA(log, resources, ippHPAConfig{
-		name:         PayloadProcessingHPAName(params.TenantIdentifier),
-		deployment:   PayloadProcessingDeploymentName(params.TenantIdentifier),
-		namespace:    params.GatewayNamespace,
-		minReplicas:  params.PayloadProcessingReplicas,
-		maxReplicas:  params.PayloadProcessingMaxReplicas,
-		targetCPU:    params.PayloadProcessingTargetCPU,
-		targetMemory: params.PayloadProcessingTargetMemory,
-		logLabel:     "payload-processing",
+		name:        PayloadProcessingHPAName(params.TenantIdentifier),
+		deployment:  PayloadProcessingDeploymentName(params.TenantIdentifier),
+		namespace:   params.GatewayNamespace,
+		minReplicas: params.PayloadProcessingReplicas,
+		// Outlier detection only ejects an endpoint while another one keeps
+		// serving: Envoy skips an ejection that would exceed maxEjectionPercent.
+		// An autoscaled tenant that does not set replicas would otherwise run a
+		// single endpoint, where the policy does nothing.
+		defaultMinReplicas: 2,
+		maxReplicas:        params.PayloadProcessingMaxReplicas,
+		targetCPU:          params.PayloadProcessingTargetCPU,
+		targetMemory:       params.PayloadProcessingTargetMemory,
+		logLabel:           "payload-processing",
 	})
 }
 
@@ -342,30 +347,39 @@ func configurePayloadPreProcessingHPA(log logr.Logger, resources *[]unstructured
 		return nil
 	}
 	return appendIPPWorkloadHPA(log, resources, ippHPAConfig{
-		name:         PayloadPreProcessingHPAName(params.TenantIdentifier),
-		deployment:   PayloadPreProcessingDeploymentName(params.TenantIdentifier),
-		namespace:    params.GatewayNamespace,
-		minReplicas:  params.PayloadPreProcessingReplicas,
-		maxReplicas:  params.PayloadPreProcessingMaxReplicas,
-		targetCPU:    params.PayloadPreProcessingTargetCPU,
-		targetMemory: params.PayloadPreProcessingTargetMemory,
-		logLabel:     "payload-pre-processing",
+		name:        PayloadPreProcessingHPAName(params.TenantIdentifier),
+		deployment:  PayloadPreProcessingDeploymentName(params.TenantIdentifier),
+		namespace:   params.GatewayNamespace,
+		minReplicas: params.PayloadPreProcessingReplicas,
+		// The pre-processor is fail-open and ejects its only endpoint by design,
+		// so a single replica remains the right floor here.
+		defaultMinReplicas: 1,
+		maxReplicas:        params.PayloadPreProcessingMaxReplicas,
+		targetCPU:          params.PayloadPreProcessingTargetCPU,
+		targetMemory:       params.PayloadPreProcessingTargetMemory,
+		logLabel:           "payload-pre-processing",
 	})
 }
 
 type ippHPAConfig struct {
-	name         string
-	deployment   string
-	namespace    string
-	minReplicas  *int32
-	maxReplicas  int32
-	targetCPU    int32
-	targetMemory int32
-	logLabel     string
+	name        string
+	deployment  string
+	namespace   string
+	minReplicas *int32
+	// defaultMinReplicas applies when the tenant enables autoscaling without
+	// setting replicas.
+	defaultMinReplicas int64
+	maxReplicas        int32
+	targetCPU          int32
+	targetMemory       int32
+	logLabel           string
 }
 
 func appendIPPWorkloadHPA(log logr.Logger, resources *[]unstructured.Unstructured, cfg ippHPAConfig) error {
-	minReplicas := int64(1)
+	minReplicas := cfg.defaultMinReplicas
+	if minReplicas == 0 {
+		minReplicas = 1
+	}
 	if cfg.minReplicas != nil {
 		minReplicas = int64(*cfg.minReplicas)
 	}

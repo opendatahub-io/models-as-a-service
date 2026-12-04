@@ -239,8 +239,10 @@ func TestConfigurePayloadProcessingHPA(t *testing.T) {
 		targetName, _, _ := unstructured.NestedString(hpa.Object, "spec", "scaleTargetRef", "name")
 		assert.Equal(t, "payload-processing", targetName)
 
+		// Two endpoints are the floor: outlier detection cannot eject the only
+		// endpoint when the ejection cap is 50%.
 		minReplicas, _, _ := unstructured.NestedInt64(hpa.Object, "spec", "minReplicas")
-		assert.Equal(t, int64(1), minReplicas)
+		assert.Equal(t, int64(2), minReplicas)
 
 		maxReplicas, _, _ := unstructured.NestedInt64(hpa.Object, "spec", "maxReplicas")
 		assert.Equal(t, int64(10), maxReplicas)
