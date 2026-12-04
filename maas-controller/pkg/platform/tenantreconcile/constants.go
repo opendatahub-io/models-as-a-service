@@ -119,7 +119,8 @@ const (
 	PayloadProcessingHandoverDraining  = "draining"
 	PayloadProcessingHandoverFallback  = "fallback"
 
-	// AnnotationPayloadProcessingHandoverTime is when the current handover phase began (RFC 3339).
+	// AnnotationPayloadProcessingHandoverTime is when the current handover phase began (RFC 3339,
+	// with the fraction of the second).
 	AnnotationPayloadProcessingHandoverTime = "maas.opendatahub.io/payload-processing-handover-time"
 
 	// AnnotationPayloadProcessingHandoverDrain overrides how long the replaced ExtProc keeps

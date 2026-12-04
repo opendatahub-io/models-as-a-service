@@ -472,6 +472,37 @@ func TestHandoverDeletesIPPAfterDrain(t *testing.T) {
 	})
 }
 
+// A phase that starts late in a second must not lose that part of it: with the start rounded
+// down to the second, a 500ms drain that began at .900 would be over 100ms later.
+func TestHandoverTimestampKeepsTheFractionOfTheSecond(t *testing.T) {
+	start := handoverStart.Add(900 * time.Millisecond)
+
+	t.Run("written", func(t *testing.T) {
+		f := newHandoverFixture(t, nil, 900*time.Millisecond)
+
+		f.reconcile()
+
+		stored := f.stored()
+		require.Equal(t, PayloadProcessingHandoverRequested, stored.Annotations[AnnotationPayloadProcessingHandover])
+		assert.Equal(t, "2026-12-03T10:00:00.9Z", stored.Annotations[AnnotationPayloadProcessingHandoverTime])
+		assert.Equal(t, start, readHandover(stored.Annotations).since)
+	})
+	t.Run("a short drain runs its full length", func(t *testing.T) {
+		f := newHandoverFixture(t, map[string]string{
+			AnnotationPayloadProcessingStatus:        PayloadProcessingStatusSteady,
+			AnnotationPayloadProcessingHandover:      PayloadProcessingHandoverDraining,
+			AnnotationPayloadProcessingHandoverTime:  start.Format(time.RFC3339Nano),
+			AnnotationPayloadProcessingHandoverDrain: "500ms",
+			AnnotationPraxisStandby:                  "active",
+		}, time.Second)
+
+		outcome := f.reconcile()
+
+		assert.Equal(t, 400*time.Millisecond, outcome.retryAfter)
+		assert.True(t, f.ippDeploymentExists())
+	})
+}
+
 func TestHandoverDrainAnnotation(t *testing.T) {
 	for raw, want := range map[string]time.Duration{
 		"":      defaultHandoverDrain,
@@ -559,8 +590,8 @@ func TestHandoverEndsWhenMigrationIsBlockedOrTenantReturnsToIPP(t *testing.T) {
 }
 
 // runPlatformDuringHandover runs the platform pipeline for a praxis tenant with a legacy IPP
-// Deployment and the given handshake annotations, and returns what it applied.
-func runPlatformDuringHandover(t *testing.T, annotations map[string]string) (*RunResult, []appliedResource) {
+// Deployment, the given handshake annotations and any extra objects, and returns what it applied.
+func runPlatformDuringHandover(t *testing.T, annotations map[string]string, extra ...client.Object) (*RunResult, []appliedResource) {
 	t.Helper()
 	const gatewayName = "handover-gateway"
 	previous := handoverNow
@@ -576,10 +607,10 @@ func runPlatformDuringHandover(t *testing.T, annotations map[string]string) (*Ru
 	deployment := unstructuredIPPObject(GVKDeployment, handoverGatewayNS, PayloadProcessingDeploymentName(handoverTenantName), nil)
 	setConfigControllerOwnerRef(deployment, config.UID)
 	var applied []appliedResource
-	cl := runPlatformTestClient(t, scheme, []client.Object{
+	cl := runPlatformTestClient(t, scheme, append([]client.Object{
 		config, tenant, deployment, readyMaaSAPIDeployment(handoverAppNS, handoverTenantName),
 		&gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: gatewayName, Namespace: handoverGatewayNS}},
-	}, &applied)
+	}, extra...), &applied)
 	platformContext := PlatformContext{
 		GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: handoverGatewayNS, Name: gatewayName},
 		SkipIPP:    true, Source: "aitenant",
@@ -619,5 +650,37 @@ func TestRunPlatformKeepsLegacyEnvoyFilterDuringHandover(t *testing.T) {
 		assert.Contains(t, result.Detail, "waiting for ai-gateway-controller to move the gateway")
 		assert.Equal(t, handoverPollInterval, result.RetryAfter, "the takeover is polled for")
 		assert.NotContains(t, applied, legacyEnvoyFilter, "applying it again would undo the takeover")
+	})
+}
+
+// A handover deletes the IPP reader binding once the standby is ready. If the migration is then
+// blocked before the status records it, the handover is withdrawn and the legacy IPP keeps
+// serving, so it gets the binding back.
+func TestRunPlatformRestoresIPPWritersWhenMigrationIsBlocked(t *testing.T) {
+	readerBinding := appliedResource{
+		gvk: GVKClusterRoleBinding, name: PayloadProcessingReaderClusterRoleBindingNameForTenant(handoverTenantName),
+	}
+
+	t.Run("the handover had stopped the writers", func(t *testing.T) {
+		result, applied := runPlatformDuringHandover(t, requestedAt(handoverStart, PraxisStandbyReady), customizedPluginsConfigMap())
+
+		assert.True(t, result.DeploymentPending)
+		assert.Contains(t, result.Detail, "migration is not supported", "the migration is blocked")
+		assert.Contains(t, applied, readerBinding)
+	})
+	t.Run("a binding that is still there is left as it is", func(t *testing.T) {
+		result, applied := runPlatformDuringHandover(t, requestedAt(handoverStart, "staging"),
+			customizedPluginsConfigMap(), handoverReaderBinding(handoverConfigUID))
+
+		assert.Contains(t, result.Detail, "migration is not supported", "the migration is blocked")
+		assert.NotContains(t, applied, readerBinding)
+	})
+	t.Run("not while the handover waits for the takeover", func(t *testing.T) {
+		annotations := requestedAt(handoverStart, PraxisStandbyReady)
+		annotations[AnnotationPayloadProcessingStatus] = PayloadProcessingStatusSteady
+
+		_, applied := runPlatformDuringHandover(t, annotations)
+
+		assert.NotContains(t, applied, readerBinding, "the writers stay stopped for ai-gateway-controller")
 	})
 }

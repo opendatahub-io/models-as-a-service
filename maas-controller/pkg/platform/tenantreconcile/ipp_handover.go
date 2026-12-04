@@ -41,6 +41,13 @@ const (
 // handoverNow is the handover clock; tests replace it.
 var handoverNow = time.Now
 
+// handoverTimestamp is the handover clock as an annotation value. It keeps the fraction of the
+// second: a start rounded down to the second ends a short drain, or the wait for an answer, up
+// to a second early. readHandover reads both forms.
+func handoverTimestamp() string {
+	return handoverNow().UTC().Format(time.RFC3339Nano)
+}
+
 // handoverState is a tenant's handover as its annotations record it.
 type handoverState struct {
 	phase   string
@@ -101,7 +108,7 @@ func setHandoverPhase(ctx context.Context, c client.Client, tenant client.Object
 			return
 		}
 		annotations[AnnotationPayloadProcessingHandover] = phase
-		annotations[AnnotationPayloadProcessingHandoverTime] = handoverNow().UTC().Format(time.RFC3339)
+		annotations[AnnotationPayloadProcessingHandoverTime] = handoverTimestamp()
 	})
 	if err != nil {
 		return fmt.Errorf("set payload-processing handover %q: %w", phase, err)
@@ -233,7 +240,7 @@ func beginHandover(
 		log.Info("Requesting a Praxis standby before removing the legacy IPP")
 		err = patchTenantAnnotations(ctx, c, tenant, func(annotations map[string]string) {
 			annotations[AnnotationPayloadProcessingHandover] = PayloadProcessingHandoverRequested
-			annotations[AnnotationPayloadProcessingHandoverTime] = handoverNow().UTC().Format(time.RFC3339)
+			annotations[AnnotationPayloadProcessingHandoverTime] = handoverTimestamp()
 			// The gate allowed this switch, as it did when IPP was deleted first.
 			delete(annotations, AnnotationPayloadProcessingMigration)
 		})
@@ -294,7 +301,7 @@ func fallBackUnlessAnswered(ctx context.Context, c client.Client, apiReader clie
 	}
 	base := latest.DeepCopy()
 	latest.Annotations[AnnotationPayloadProcessingHandover] = PayloadProcessingHandoverFallback
-	latest.Annotations[AnnotationPayloadProcessingHandoverTime] = handoverNow().UTC().Format(time.RFC3339)
+	latest.Annotations[AnnotationPayloadProcessingHandoverTime] = handoverTimestamp()
 	err := c.Patch(ctx, latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	if apierrors.IsConflict(err) {
 		return false, nil
@@ -397,6 +404,28 @@ func revokeIPPWriters(ctx context.Context, c client.Client, params PlatformParam
 		gvk:  GVKClusterRoleBinding,
 		name: PayloadProcessingReaderClusterRoleBindingNameForTenant(params.TenantIdentifier),
 	}, cfgUID, log)
+}
+
+// restoreIPPWriters returns the tenant's payload-processing-reader ClusterRoleBinding for the
+// caller to apply when the migration is blocked and the live binding is missing, and nothing
+// otherwise. A handover deletes the binding once the standby is ready (revokeIPPWriters). A
+// migration that is blocked before the status records that withdraws the handover, and the
+// legacy IPP that keeps serving needs the grant back to write ExternalModel routes and status.
+// binding is the rendered one, not yet patched for the tenant.
+func restoreIPPWriters(ctx context.Context, log logr.Logger, reader client.Reader, binding *unstructured.Unstructured, blocked bool, params PlatformParams) ([]unstructured.Unstructured, error) {
+	if !blocked || binding == nil {
+		return nil, nil
+	}
+	name := PayloadProcessingReaderClusterRoleBindingNameForTenant(params.TenantIdentifier)
+	live, err := liveIPPObject(ctx, reader, GVKClusterRoleBinding, "", name)
+	if err != nil || live != nil {
+		return nil, err
+	}
+	if err := patchResource(log, binding, params); err != nil {
+		return nil, err
+	}
+	log.Info("Migration is blocked and the legacy IPP keeps serving; restoring its reader binding", "name", name)
+	return []unstructured.Unstructured{*binding}, nil
 }
 
 // ippServicesSelectOnlyIPP reports whether the legacy IPP Services select their pods by the

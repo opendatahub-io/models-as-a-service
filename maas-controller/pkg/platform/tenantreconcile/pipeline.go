@@ -152,13 +152,15 @@ func RunPlatformWithReader(
 	}
 
 	var (
-		legacyEnvoyFilter *unstructured.Unstructured
-		ippResponseOff    bool
-		ippResponseReason string
+		legacyEnvoyFilter   *unstructured.Unstructured
+		legacyReaderBinding *unstructured.Unstructured
+		ippResponseOff      bool
+		ippResponseReason   string
 	)
 	if params.SkipIPP {
 		// Kept for a blocked migration, where the legacy IPP still serves the tenant.
 		legacyEnvoyFilter = renderedPayloadProcessingEnvoyFilter(rendered)
+		legacyReaderBinding = renderedPayloadProcessingReaderBinding(rendered)
 	} else {
 		ippResponseOff, ippResponseReason, err = resolveIPPResponseOff(ctx, apiReader, rendered, params, configUID(mcfg), false)
 		if err != nil {
@@ -206,6 +208,12 @@ func RunPlatformWithReader(
 		if ef != nil {
 			ippResponseOff, ippResponseReason = decision.off, decision.reason
 			resources = append(resources, *ef)
+			// A handover the block withdrew may already have stopped the IPP writers.
+			restored, err := restoreIPPWriters(ctx, log, apiReader, legacyReaderBinding, switchOutcome.blockedReason != "", params)
+			if err != nil {
+				return nil, err
+			}
+			resources = append(resources, restored...)
 		}
 	}
 
