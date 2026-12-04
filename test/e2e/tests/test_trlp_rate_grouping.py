@@ -15,8 +15,8 @@ Contract under test:
   - The limit's predicate matches auth.identity.selected_subscription_id
     (first 16 hex chars of SHA-256 over ns/sub@modelNs/model) against every
     subscription in the group, IDs sorted:
-      one member:  <clause> && !request.path.endsWith("/v1/models")
-      N members:   (<clause> || <clause>) && !request.path.endsWith("/v1/models")
+      one member:  <clause> && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))
+      N members:   (<clause> || <clause>) && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))
   - Counters are [selected_subscription_id, userid], so subscriptions sharing
     a limit keep independent budgets, as do users on one subscription.
   - A subscription at an existing rate adds a predicate clause, not a limit.
@@ -94,7 +94,7 @@ DEFAULT_GATEWAY_NAME = os.environ.get("GATEWAY_NAME", "maas-default-gateway")
 
 SUBSCRIPTION_ID = "auth.identity.selected_subscription_id"
 USERID = "auth.identity.userid"
-MODELS_EXEMPTION = '!request.path.endsWith("/v1/models")'
+MODELS_EXEMPTION = '!(request.method == "GET" && request.url_path.endsWith("/v1/models"))'
 _CLAUSE_RE = re.compile(r'auth\.identity\.selected_subscription_id == "([^"]+)"')
 
 TRLP_SYNC_TIMEOUT = 180
@@ -513,7 +513,7 @@ class TestExpectedShapeHelpers:
         """A group of one renders exactly the short-id predicate the controller emits."""
         sid = _rate_limit_id("ns/a@llm/m")
         assert _expected_predicate([sid]) == (
-            f'auth.identity.selected_subscription_id == "{sid}" && !request.path.endsWith("/v1/models")'
+            f'auth.identity.selected_subscription_id == "{sid}" && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))'
         )
 
     def test_multi_member_predicate_is_sorted_or(self):
@@ -525,7 +525,7 @@ class TestExpectedShapeHelpers:
         assert predicate == (
             f'(auth.identity.selected_subscription_id == "{first}"'
             f' || auth.identity.selected_subscription_id == "{second}")'
-            ' && !request.path.endsWith("/v1/models")'
+            ' && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))'
         )
         assert _limit_members({"when": [{"predicate": predicate}]}) == {id_a, id_b}
 

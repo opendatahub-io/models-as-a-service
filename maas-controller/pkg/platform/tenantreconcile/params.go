@@ -105,6 +105,12 @@ type PlatformParams struct {
 	// and maas-controller should not render or apply IPP resources.
 	SkipIPP bool
 
+	// IPPResponseOff renders ext_proc.ipp with response SKIP/NONE/SKIP because no profile in
+	// the tenant's plugins ConfigMap processes responses. Next to the EPP, which also streams
+	// the response body, a streamed ipp response leaves bodies empty or stalled on Envoy
+	// without envoyproxy/envoy#45355 (envoyproxy/envoy#47449).
+	IPPResponseOff bool
+
 	// PayloadProcessingResources overrides resource requests/limits for the payload-processing container.
 	// Full replacement: when set, the entire resources block is replaced (not merged with base manifest).
 	PayloadProcessingResources *corev1.ResourceRequirements
@@ -587,6 +593,9 @@ func patchResource(log logr.Logger, r *unstructured.Unstructured, params Platfor
 	case gvk == GVKEnvoyFilter && name == GatewayBodyBufferLimitEnvoyFilterBaseName:
 		r.SetName(GatewayBodyBufferLimitEnvoyFilterName(tenantID))
 		return patchGatewayBodyBufferLimit(r, params)
+	case gvk == GVKEnvoyFilter && name == GatewayContentEncodingEnvoyFilterBaseName:
+		r.SetName(GatewayContentEncodingEnvoyFilterName(tenantID))
+		return patchGatewayContentEncoding(r, params)
 	case gvk == GVKDeployment && name == PayloadPreProcessingName:
 		r.SetName(PayloadPreProcessingDeploymentName(tenantID))
 		return patchPreProcessingDeployment(log, r, params)
@@ -653,6 +662,22 @@ func patchGatewayBodyBufferLimit(r *unstructured.Unstructured, params PlatformPa
 	patch["patch"] = patchBody
 	patches[0] = patch
 	return unstructured.SetNestedSlice(r.Object, patches, "spec", "configPatches")
+}
+
+// patchGatewayContentEncoding points the compressor/decompressor EnvoyFilter at the
+// tenant's Gateway. The priority is written from the constant rather than trusted from
+// the manifest: it is what puts the decompressor behind every other filter.
+func patchGatewayContentEncoding(r *unstructured.Unstructured, params PlatformParams) error {
+	r.SetNamespace(params.GatewayNamespace)
+	if err := unstructured.SetNestedField(r.Object, GatewayContentEncodingEnvoyFilterPriority, "spec", "priority"); err != nil {
+		return fmt.Errorf("write gateway content-encoding priority: %w", err)
+	}
+	if err := unstructured.SetNestedStringMap(r.Object,
+		map[string]string{"gateway.networking.k8s.io/gateway-name": params.GatewayName},
+		"spec", "workloadSelector", "labels"); err != nil {
+		return fmt.Errorf("write gateway content-encoding workloadSelector: %w", err)
+	}
+	return nil
 }
 
 func patchNetworkPolicyResource(
@@ -1685,6 +1710,12 @@ func patchPayloadProcessingEnvoyFilter(log logr.Logger, r *unstructured.Unstruct
 	default:
 		return fmt.Errorf("EnvoyFilter configPatches: expected %d wasm or %d router filter patches, got %d",
 			wasmFilterPatchCount, routerFallbackPatchCount, filterPatchCount)
+	}
+
+	if params.IPPResponseOff {
+		if err := disableIPPResponseProcessing(configPatches[:filterPatchCount]); err != nil {
+			return err
+		}
 	}
 
 	// Route patches disable ext_proc on all non-inference maas-api routes; the EPP reorder
