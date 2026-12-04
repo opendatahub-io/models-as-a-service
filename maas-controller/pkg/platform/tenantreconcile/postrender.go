@@ -384,6 +384,17 @@ func appendIPPWorkloadHPA(log logr.Logger, resources *[]unstructured.Unstructure
 		minReplicas = int64(*cfg.minReplicas)
 	}
 
+	// A tenant that enables autoscaling without setting replicas can still cap
+	// maxReplicas below the default floor, which would render an HPA with
+	// minReplicas greater than maxReplicas. Raise the cap to the floor rather
+	// than emit an object the API server rejects.
+	maxReplicas := int64(cfg.maxReplicas)
+	if maxReplicas < minReplicas {
+		log.Info("Raising autoscaling maxReplicas to the minimum replica floor",
+			"workload", cfg.logLabel, "requestedMaxReplicas", maxReplicas, "minReplicas", minReplicas)
+		maxReplicas = minReplicas
+	}
+
 	hpa := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "autoscaling/v2",
@@ -399,7 +410,7 @@ func appendIPPWorkloadHPA(log logr.Logger, resources *[]unstructured.Unstructure
 					"name":       cfg.deployment,
 				},
 				"minReplicas": minReplicas,
-				"maxReplicas": int64(cfg.maxReplicas),
+				"maxReplicas": maxReplicas,
 				"metrics": []any{
 					map[string]any{
 						"type": "Resource",
