@@ -1,0 +1,939 @@
+fmishra@fmishra-thinkpadp1gen3:~/MaaS/models-as-a-service$ ./test/e2e/scripts/prow_run_smoke_test.sh 
+
+----------------------------------------
+Deploying Maas on OpenShift
+----------------------------------------
+
+Checking prerequisites...
+✅ Prerequisites met - logged in as: htpasswd-cluster-admin-user on OpenShift
+2026-10-26T20:06:31Z deploy_platform start
+Deploying MaaS platform via ODH operator...
+Gateway ingress mode for deploy.sh: ocproute (loadbalancer | ocproute)
+Using policy engine: rhcl (Authorino namespace: kuadrant-system)
+[INFO] ===================================================
+[INFO]   Models-as-a-Service Deployment
+[INFO] ===================================================
+[INFO] Validating configuration...
+[INFO] Configuration validated successfully
+[INFO] Deployment configuration:
+[INFO]   Mode: kustomize
+[INFO]   Operator: odh
+[INFO]   Policy Engine: rhcl
+[INFO]   Namespace: opendatahub
+[INFO]   TLS Backend: true
+[INFO]   External OIDC: false
+[INFO] Installing shared dependencies for kustomize mode...
+[INFO] ===================================================
+[INFO]   Setup Shared Dependencies (Helm)
+[INFO] ===================================================
+[INFO]   Operator type: odh
+[INFO]   Deployment mode: kustomize
+[INFO]   Ingress mode: ocproute
+[INFO]   Policy engine: rhcl
+[INFO]   Chart source: https://github.com/opendatahub-io/odh-gitops.git @ main (fadfb31e89ae898b04a9a75bfa8bb91588d7e625)
+[INFO]   MaaS controller image: chart default
+[INFO]   MaaS API image: chart default
+[INFO]   Payload processing image: chart default
+[INFO]   AI Gateway operator image: catalog default
+[INFO] helm not found, installing v3.17.3...
+[INFO] helm installed: v3.17.3+ge4da497
+[INFO] Cloning odh-gitops chart (branch: main, commit: fadfb31e89ae898b04a9a75bfa8bb91588d7e625)...
+Cloning into '/tmp/tmp.HyDE7630rA/odh-gitops'...
+remote: Enumerating objects: 328, done.
+remote: Counting objects: 100% (328/328), done.
+remote: Compressing objects: 100% (147/147), done.
+remote: Total 188 (delta 141), reused 59 (delta 33), pack-reused 0 (from 0)
+Receiving objects: 100% (188/188), 185.04 KiB | 1.32 MiB/s, done.
+Resolving deltas: 100% (141/141), completed with 98 local objects.
+From https://github.com/opendatahub-io/odh-gitops
+ * branch            fadfb31e89ae898b04a9a75bfa8bb91588d7e625 -> FETCH_HEAD
+[INFO] Chart resolved at: /tmp/tmp.HyDE7630rA/odh-gitops/charts/rhai-on-openshift-chart
+[INFO] 
+[INFO] Phase 1: Installing operators via Helm chart...
+[INFO] Running: helm upgrade --install rhoai-deps
+Release "rhoai-deps" has been upgraded. Happy Helming!
+NAME: rhoai-deps
+LAST DEPLOYED: Mon Oct 26 13:06:38 2026
+NAMESPACE: rhoai-deps
+STATUS: deployed
+REVISION: 3
+TEST SUITE: None
+NOTES:
+ODH Chart installed successfully!
+
+=== Installation Summary ===
+
+Operator: ODH
+Namespace: rhoai-deps
+Profile: maas
+
+=== Enabled Components ===
+  - aigateway: Removed
+  - aipipelines: Removed
+  - dashboard: Removed
+  - feastoperator: Removed
+  - kserve: Managed
+  - kueue: Removed
+  - mlflowoperator: Removed
+  - modelregistry: Removed
+  - ogx: Removed
+  - ray: Removed
+  - sparkoperator: Removed
+  - trainer: Removed
+  - trainingoperator: Removed
+  - trustyai: Removed
+  - workbenches: Removed
+
+=== Enabled Services ===
+  - monitoring: Removed
+
+=== Enabled Dependencies ===
+  - certManager
+  - jobSet
+  - rhcl
+
+=== Next Steps ===
+
+1. Wait for operators to be ready:
+   kubectl get csv -A | grep -E "(rhods|opendatahub|cert-manager|leader-worker)"
+
+2. If CRs were not created (first install), run the same helm upgrade command again.
+
+3. Check DataScienceCluster status:
+   kubectl get datasciencecluster default-dsc -o jsonpath='{.status.phase}'
+=== Enable Authorino TLS (Optional) ===
+
+To enable TLS for Authorino:
+
+1. Annotate the service to trigger TLS certificate generation:
+   kubectl annotate svc/authorino-authorino-authorization \
+       service.beta.openshift.io/serving-cert-secret-name=authorino-server-cert \
+       -n kuadrant-system
+
+2. Patch the Authorino CR to enable TLS:
+   kubectl patch authorino/authorino -n kuadrant-system --type=merge -p '{"spec":{"clusterWide":true,"listener":{"tls":{"enabled":true,"certSecretRef":{"name":"authorino-server-cert"}}},"oidcServer":{"tls":{"enabled":false}}}}'
+
+=== Documentation ===
+For more information, see the chart README:
+https://github.com/opendatahub-io/odh-gitops/tree/main/charts/rhai-on-openshift-chart
+[INFO] Enabling bundle unpack retry on OperatorGroup cert-manager-operator/openshift-cert-manager-operator
+operatorgroup.operators.coreos.com/openshift-cert-manager-operator annotated
+[INFO] Enabling bundle unpack retry on OperatorGroup kuadrant-system/rhcl-operator
+operatorgroup.operators.coreos.com/rhcl-operator annotated
+[INFO] Enabling bundle unpack retry on OperatorGroup opendatahub-operator-system/opendatahub-operator
+operatorgroup.operators.coreos.com/opendatahub-operator annotated
+[INFO] Enabling bundle unpack retry on OperatorGroup openshift-jobset-operator/job-set
+operatorgroup.operators.coreos.com/job-set annotated
+[INFO] 
+[INFO] Waiting for OLM to unpack operator bundles...
+[INFO] Operator bundles unpacked
+[INFO] 
+[INFO] Waiting for operator CRDs to be established...
+⏳ Waiting for CRD dscinitializations.dscinitialization.opendatahub.io to appear (timeout: 600s)…
+✅ CRD dscinitializations.dscinitialization.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/dscinitializations.dscinitialization.opendatahub.io condition met
+⏳ Waiting for CRD datascienceclusters.datasciencecluster.opendatahub.io to appear (timeout: 600s)…
+✅ CRD datascienceclusters.datasciencecluster.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/datascienceclusters.datasciencecluster.opendatahub.io condition met
+⏳ Waiting for CRD kuadrants.kuadrant.io to appear (timeout: 600s)…
+✅ CRD kuadrants.kuadrant.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/kuadrants.kuadrant.io condition met
+[INFO] 
+[INFO] Waiting for ODH operator to be ready (webhook must be serving)...
+[INFO] Operator CSV is Succeeded in opendatahub-operator-system
+deployment.apps/opendatahub-operator-controller-manager condition met
+[INFO] 
+[INFO] Applying local MaaS CRDs for kustomize mode...
+⏳ Applying MaaS Controller CRDs from /home/fmishra/MaaS/models-as-a-service/deployment/base/maas-controller/crd...
+customresourcedefinition.apiextensions.k8s.io/aitenants.maas.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/configs.maas.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/externalmodels.inference.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/externalmodels.maas.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/externalproviders.inference.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/maasauthpolicies.maas.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/maasmodelrefs.maas.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/maassubscriptions.maas.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/maastenantconfigs.maas.opendatahub.io configured
+customresourcedefinition.apiextensions.k8s.io/tenants.maas.opendatahub.io configured
+⏳ Waiting for CRD externalmodels.inference.opendatahub.io to appear (timeout: 180s)…
+✅ CRD externalmodels.inference.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/externalmodels.inference.opendatahub.io condition met
+⏳ Waiting for CRD externalproviders.inference.opendatahub.io to appear (timeout: 180s)…
+✅ CRD externalproviders.inference.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/externalproviders.inference.opendatahub.io condition met
+⏳ Waiting for CRD aitenants.maas.opendatahub.io to appear (timeout: 180s)…
+✅ CRD aitenants.maas.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/aitenants.maas.opendatahub.io condition met
+⏳ Waiting for CRD configs.maas.opendatahub.io to appear (timeout: 180s)…
+✅ CRD configs.maas.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/configs.maas.opendatahub.io condition met
+⏳ Waiting for CRD externalmodels.maas.opendatahub.io to appear (timeout: 180s)…
+✅ CRD externalmodels.maas.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/externalmodels.maas.opendatahub.io condition met
+⏳ Waiting for CRD maasauthpolicies.maas.opendatahub.io to appear (timeout: 180s)…
+✅ CRD maasauthpolicies.maas.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/maasauthpolicies.maas.opendatahub.io condition met
+⏳ Waiting for CRD maasmodelrefs.maas.opendatahub.io to appear (timeout: 180s)…
+✅ CRD maasmodelrefs.maas.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/maasmodelrefs.maas.opendatahub.io condition met
+⏳ Waiting for CRD maassubscriptions.maas.opendatahub.io to appear (timeout: 180s)…
+✅ CRD maassubscriptions.maas.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/maassubscriptions.maas.opendatahub.io condition met
+⏳ Waiting for CRD maastenantconfigs.maas.opendatahub.io to appear (timeout: 180s)…
+✅ CRD maastenantconfigs.maas.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/maastenantconfigs.maas.opendatahub.io condition met
+⏳ Waiting for CRD tenants.maas.opendatahub.io to appear (timeout: 180s)…
+✅ CRD tenants.maas.opendatahub.io detected, waiting for it to become Established...
+customresourcedefinition.apiextensions.k8s.io/tenants.maas.opendatahub.io condition met
+✅ MaaS Controller CRDs are Established
+[INFO] 
+[INFO] Phase 2: Applying CRD-dependent resources (DSC, DSCI, Kuadrant CR)...
+[INFO] Running: helm upgrade --install rhoai-deps
+Release "rhoai-deps" has been upgraded. Happy Helming!
+NAME: rhoai-deps
+LAST DEPLOYED: Mon Oct 26 13:07:04 2026
+NAMESPACE: rhoai-deps
+STATUS: deployed
+REVISION: 4
+TEST SUITE: None
+NOTES:
+ODH Chart installed successfully!
+
+=== Installation Summary ===
+
+Operator: ODH
+Namespace: rhoai-deps
+Profile: maas
+
+=== Enabled Components ===
+  - aigateway: Removed
+  - aipipelines: Removed
+  - dashboard: Removed
+  - feastoperator: Removed
+  - kserve: Managed
+  - kueue: Removed
+  - mlflowoperator: Removed
+  - modelregistry: Removed
+  - ogx: Removed
+  - ray: Removed
+  - sparkoperator: Removed
+  - trainer: Removed
+  - trainingoperator: Removed
+  - trustyai: Removed
+  - workbenches: Removed
+
+=== Enabled Services ===
+  - monitoring: Removed
+
+=== Enabled Dependencies ===
+  - certManager
+  - jobSet
+  - rhcl
+
+=== Next Steps ===
+
+1. Wait for operators to be ready:
+   kubectl get csv -A | grep -E "(rhods|opendatahub|cert-manager|leader-worker)"
+
+2. If CRs were not created (first install), run the same helm upgrade command again.
+
+3. Check DataScienceCluster status:
+   kubectl get datasciencecluster default-dsc -o jsonpath='{.status.phase}'
+=== Enable Authorino TLS (Optional) ===
+
+To enable TLS for Authorino:
+
+1. Annotate the service to trigger TLS certificate generation:
+   kubectl annotate svc/authorino-authorino-authorization \
+       service.beta.openshift.io/serving-cert-secret-name=authorino-server-cert \
+       -n kuadrant-system
+
+2. Patch the Authorino CR to enable TLS:
+   kubectl patch authorino/authorino -n kuadrant-system --type=merge -p '{"spec":{"clusterWide":true,"listener":{"tls":{"enabled":true,"certSecretRef":{"name":"authorino-server-cert"}}},"oidcServer":{"tls":{"enabled":false}}}}'
+
+=== Documentation ===
+For more information, see the chart README:
+https://github.com/opendatahub-io/odh-gitops/tree/main/charts/rhai-on-openshift-chart
+[INFO] Waiting for Kuadrant policy engine to become ready...
+[INFO] Waiting for: Kuadrant ready in kuadrant-system (timeout: 600s)
+[INFO] Kuadrant ready in kuadrant-system - Ready
+[INFO] 
+[INFO] Shared dependencies installed successfully
+[WARN] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[WARN]   DEPLOYING POC POSTGRESQL — NOT INTENDED FOR PRODUCTION USE
+[WARN]   Data is stored in ephemeral storage and will be lost on pod restart.
+[WARN]   For production, use --postgres-connection with an external database
+[WARN]   (AWS RDS, Crunchy Operator, Azure Database, etc.)
+[WARN] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+🔄 Detected existing PostgreSQL in namespace 'odh-ai-gateway-infra'
+  Upgrade mode: Keeping postgres in place, ensuring secret exists in infrastructure namespace
+
+  Creating maas-db-config secret in 'odh-ai-gateway-infra' with FQDN connection string
+secret/maas-db-config configured
+
+✅ Upgrade complete
+  PostgreSQL: odh-ai-gateway-infra/postgres (unchanged)
+  Secret: odh-ai-gateway-infra/maas-db-config (FQDN connection)
+
+[INFO] Shared dependencies installed
+[INFO] 
+[INFO] MaaS Controller...
+[INFO]   maas-controller already exists in opendatahub (e.g. operator-managed), skipping manifest apply
+[INFO]   Waiting for maas-controller to be ready...
+deployment "maas-controller" successfully rolled out
+[INFO]   Controller ready.
+[INFO] 
+[INFO] Waiting for Tenant reconciler to deploy maas-api...
+[INFO] Applying secret migration RBAC to namespace odh-ai-gateway-infra...
+role.rbac.authorization.k8s.io/maas-controller-secret-migrate unchanged
+rolebinding.rbac.authorization.k8s.io/maas-controller-secret-migrate unchanged
+[INFO]   maas-api deployment found in odh-ai-gateway-infra, waiting for rollout...
+deployment "maas-api" successfully rolled out
+[INFO]   maas-api is ready
+[INFO] Configuring TLS backend for Authorino and MaaS API...
+* Waiting for deployment/authorino in kuadrant-system (timeout: 300s)...
+  * Found deployment/authorino
+[INFO] Running TLS configuration script...
+[INFO] TLS configuration script completed successfully
+[INFO] Restarting deployments to pick up TLS configuration...
+deployment.apps/maas-api restarted
+deployment.apps/authorino restarted
+[INFO] Waiting for Authorino deployment to be ready...
+Waiting for deployment "authorino" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "authorino" rollout to finish: 1 old replicas are pending termination...
+deployment "authorino" successfully rolled out
+[INFO] TLS backend configuration complete
+[INFO] 
+[INFO] MaaS API and MaaS Controller deployment completed successfully!
+[INFO]   maas-api image:        quay.io/opendatahub/maas-api:odh-stable (namespace: odh-ai-gateway-infra)
+[INFO]   maas-controller image: quay.io/opendatahub/maas-controller:odh-stable (namespace: opendatahub)
+[INFO] ===================================================
+[INFO]   Models-as-a-Service Deployment completed successfully!
+[INFO] ===================================================
+* Waiting for DataScienceCluster 'default-dsc' KServe component to be ready...
+  * KServe (and AIGateway, if applicable) are ready in DataScienceCluster 'default-dsc'
+Raising llmisvc-controller-manager CPU in opendatahub (request 1, limit 2)...
+deployment "llmisvc-controller-manager" successfully rolled out
+llmisvc-controller-manager resources: {"limits":{"cpu":"2","memory":"300Mi"},"requests":{"cpu":"1","memory":"300Mi"}}
+⚠️  WARNING: Skipping Authorino readiness check (SKIP_AUTH_CHECK=true)
+✅ MaaS platform deployment completed
+2026-10-26T20:07:25Z deploy_platform end
+
+----------------------------------------
+Installing AIGC companion (praxis dataplane)
+----------------------------------------
+
+2026-10-26T20:07:25Z deploy_aigc start
+Installing AIGC companion for praxis dataplane...
+  AI_GATEWAY_CONTROLLER_IMAGE=quay.io/opendatahub/odh-ai-gateway-controller:latest
+  AIGC_GIT_URL=https://github.com/opendatahub-io/ai-gateway-controller.git
+  AIGC_GIT_REF=main
+  PRAXIS_EXTPROC_IMAGE=quay.io/opendatahub/odh-praxis-extproc:odh-stable
+Cloning https://github.com/opendatahub-io/ai-gateway-controller.git @ main ...
+remote: Enumerating objects: 362, done.
+remote: Counting objects: 100% (362/362), done.
+remote: Compressing objects: 100% (320/320), done.
+remote: Total 362 (delta 40), reused 193 (delta 28), pack-reused 0 (from 0)
+Receiving objects: 100% (362/362), 849.58 KiB | 2.65 MiB/s, done.
+Resolving deltas: 100% (40/40), done.
+From https://github.com/opendatahub-io/ai-gateway-controller
+ * branch            main       -> FETCH_HEAD
+ * [new branch]      main       -> origin/main
+Deploying ai-gateway-controller image: quay.io/opendatahub/odh-ai-gateway-controller:latest
+  praxis-extproc image: quay.io/opendatahub/odh-praxis-extproc:odh-stable
+  namespace: opendatahub
+  gateway: openshift-ingress/maas-default-gateway
+customresourcedefinition.apiextensions.k8s.io/aiguardrails.aigateway.opendatahub.io unchanged
+serviceaccount/ai-gateway-controller unchanged
+clusterrole.rbac.authorization.k8s.io/ai-gateway-controller-role unchanged
+clusterrolebinding.rbac.authorization.k8s.io/ai-gateway-controller-rolebinding unchanged
+configmap/ai-gateway-controller-parameters configured
+service/ai-gateway-controller-metrics unchanged
+deployment.apps/ai-gateway-controller configured
+servicemonitor.monitoring.coreos.com/ai-gateway-controller-metrics unchanged
+networkpolicy.networking.k8s.io/ai-gateway-controller-allow-metrics-traffic unchanged
+Waiting for deployment "ai-gateway-controller" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "ai-gateway-controller" rollout to finish: 1 old replicas are pending termination...
+deployment "ai-gateway-controller" successfully rolled out
+Triggering immediate praxis-extproc reconcile ...
+deployment.apps/ai-gateway-controller restarted
+Waiting for deployment "ai-gateway-controller" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "ai-gateway-controller" rollout to finish: 1 old replicas are pending termination...
+deployment "ai-gateway-controller" successfully rolled out
+Waiting for shared praxis-extproc (quay.io/opendatahub/odh-praxis-extproc:odh-stable) in openshift-ingress: payload-processing and payload-pre-processing (timeout: 300s) ...
+✅ shared praxis-extproc ready: openshift-ingress/payload-processing and openshift-ingress/payload-pre-processing
+Annotating praxis IPP resources opendatahub.io/managed=false so maas-controller skips them ...
+deployment.apps/payload-processing annotated
+service/payload-processing annotated
+destinationrule.networking.istio.io/payload-processing annotated
+deployment.apps/payload-pre-processing annotated
+service/payload-pre-processing annotated
+destinationrule.networking.istio.io/payload-pre-processing annotated
+envoyfilter.networking.istio.io/payload-processing annotated
+networkpolicy.networking.k8s.io/payload-processing annotated
+Verified shared ext_proc dataplane image: openshift-ingress/payload-processing=quay.io/opendatahub/odh-praxis-extproc:odh-stable
+ai-gateway-controller rollout complete
+✅ AIGC companion installed (ai-gateway-controller + praxis-extproc)
+2026-10-26T20:08:11Z deploy_aigc end
+
+----------------------------------------
+Deploying Models
+----------------------------------------
+
+2026-10-26T20:08:11Z deploy_models start
+Deploying MaaS system (free + premium: LLMIS + MaaSModelRef + MaaSAuthPolicy + MaaSSubscription)
+Waiting for Gateway openshift-ingress/maas-default-gateway to be Programmed=True (timeout: 600s)...
+gateway.gateway.networking.k8s.io/maas-default-gateway condition met
+✅ Gateway openshift-ingress/maas-default-gateway is Programmed
+'llm' namespace already exists
+'models-as-a-service' namespace already exists
+Waiting for ready endpoints on maas-controller-webhook-service in opendatahub (timeout: 120s)...
+✅ MaaS admission webhook has ready endpoints: 10.129.2.39
+maasauthpolicy.maas.opendatahub.io/premium-simulator-access configured
+maasauthpolicy.maas.opendatahub.io/simulator-access configured
+maasmodelref.maas.opendatahub.io/e2e-distinct-2-simulated unchanged
+maasmodelref.maas.opendatahub.io/e2e-distinct-simulated unchanged
+maasmodelref.maas.opendatahub.io/e2e-embedding-simulated unchanged
+maasmodelref.maas.opendatahub.io/e2e-trlp-test-simulated unchanged
+maasmodelref.maas.opendatahub.io/e2e-unconfigured-facebook-opt-125m-simulated unchanged
+maasmodelref.maas.opendatahub.io/echo-simulator unchanged
+maasmodelref.maas.opendatahub.io/facebook-opt-125m-simulated unchanged
+maasmodelref.maas.opendatahub.io/premium-simulated-simulated-premium unchanged
+maassubscription.maas.opendatahub.io/premium-simulator-subscription configured
+maassubscription.maas.opendatahub.io/simulator-subscription configured
+llminferenceservice.serving.kserve.io/e2e-distinct-2-simulated unchanged
+llminferenceservice.serving.kserve.io/e2e-distinct-simulated unchanged
+llminferenceservice.serving.kserve.io/e2e-embedding-simulated unchanged
+llminferenceservice.serving.kserve.io/e2e-trlp-test-simulated unchanged
+llminferenceservice.serving.kserve.io/e2e-unconfigured-facebook-opt-125m-simulated unchanged
+llminferenceservice.serving.kserve.io/echo-simulator unchanged
+llminferenceservice.serving.kserve.io/facebook-opt-125m-simulated unchanged
+llminferenceservice.serving.kserve.io/premium-simulated-simulated-premium configured
+✅ MaaS system deployed (free + premium + e2e test fixtures)
+Waiting for models to be ready (timeout: 300s)...
+llminferenceservice.serving.kserve.io/facebook-opt-125m-simulated condition met
+llminferenceservice.serving.kserve.io/premium-simulated-simulated-premium condition met
+llminferenceservice.serving.kserve.io/e2e-unconfigured-facebook-opt-125m-simulated condition met
+✅ Simulator models ready
+Waiting for governed MaaSModelRefs to be Ready (timeout: 300s per model)...
+maasmodelref.maas.opendatahub.io/facebook-opt-125m-simulated condition met
+maasmodelref.maas.opendatahub.io/premium-simulated-simulated-premium condition met
+✅ Governed MaaSModelRefs ready
+Waiting for AuthPolicies targeting gateway 'maas-default-gateway' to be enforced (timeout: 180s)...
+  Skipping openshift-ai-inference-authn (targets openshift-ai-inference, not maas-default-gateway)
+✅ All AuthPolicies targeting maas-default-gateway enforced (1 policies)
+2026-10-26T20:08:23Z deploy_models end
+Patching Authorino to log_level DEBUG...
+authorino.operator.authorino.kuadrant.io/authorino patched (no change)
+✅ Authorino patched to log_level DEBUG
+deployment "authorino" successfully rolled out
+
+----------------------------------------
+Setting up variables for tests
+----------------------------------------
+
+-- Setting up variables for tests --
+K8S_CLUSTER_URL: https://api.maas-pr-09231-pool-tjvq4.aws.rh-ods.com:6443
+HOST: maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com
+MAAS_API_BASE_URL: https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/maas-api
+✅ Variables for tests setup completed
+
+----------------------------------------
+Admin Setup (Premium Test Resources)
+----------------------------------------
+
+
+----------------------------------------
+Setting up test tokens
+----------------------------------------
+
+Setting up premium test token (SA-based, works when oc whoami -t is unavailable)...
+Patching MaaSAuthPolicy premium-simulator-access to include system:serviceaccount:premium-users-namespace:premium-service-account...
+maasauthpolicy.maas.opendatahub.io/premium-simulator-access patched
+Patching MaaSSubscription premium-simulator-subscription to include system:serviceaccount:premium-users-namespace:premium-service-account...
+maassubscription.maas.opendatahub.io/premium-simulator-subscription patched
+Waiting for MaaSSubscriptions to reconcile after patch (timeout: 60s)...
+✅ Both subscriptions ready: simulator-subscription=Active, premium-simulator-subscription=Active
+✅ Premium test token setup complete (E2E_TEST_TOKEN_SA_* exported)
+Setting up test tokens (admin + regular user)...
+Current admin session: htpasswd-cluster-admin-user (will be preserved)
+group.user.openshift.io/odh-admins added: "htpasswd-cluster-admin-user"
+role.rbac.authorization.k8s.io/maas-admin-e2e unchanged
+✅ Admin token for htpasswd-cluster-admin-user (added to odh-admins)
+clusterrole.rbac.authorization.k8s.io/maas-admin unchanged
+rolebinding.rbac.authorization.k8s.io/odh-admins-maas-admin unchanged
+Creating separate SA token for regular user (required for IDOR tests)...
+Service account tester-regular-user already exists in default
+Cluster role binding for tester-regular-user already exists
+✅ User setup completed: tester-regular-user (namespace: default)
+✅ Regular user token for tester-regular-user (SA-based, namespace: default)
+Token setup complete (main session unchanged: htpasswd-cluster-admin-user)
+
+----------------------------------------
+Validating Deployment
+----------------------------------------
+
+2026-10-26T20:08:32Z validate start
+Deployment Validation
+Using controller namespace: opendatahub
+Using maas-api namespace: odh-ai-gateway-infra
+Using AITenant namespace: ai-tenants
+
+=========================================
+🚀 MaaS Platform Deployment Validation
+=========================================
+
+
+=========================================
+1️⃣ Component Status Checks
+=========================================
+
+🔍 Checking: MaaS API pods
+✅ PASS: MaaS API has 1 running pod(s)
+🔍 Checking: Policy engine pods (RHCL/Kuadrant)
+✅ PASS: Policy engine has 7 running pod(s) in kuadrant-system
+🔍 Checking: OpenDataHub/KServe pods
+ℹ️    opendatahub namespace: 8 running pod(s)
+✅ PASS: OpenDataHub/RHOAI has 8 total running pod(s)
+🔍 Checking: LLM namespace and models
+✅ PASS: Found 8 LLMInferenceService(s) with 8 running pod(s)
+
+=========================================
+2️⃣ Gateway Status
+=========================================
+
+🔍 Checking: Gateway resource
+✅ PASS: Gateway is Accepted and Programmed
+🔍 Checking: HTTPRoute for maas-api
+✅ PASS: HTTPRoute maas-api-route is configured and accepted
+🔍 Checking: Gateway hostname
+✅ PASS: Gateway hostname: https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com
+
+=========================================
+3️⃣ Policy Status
+=========================================
+
+🔍 Checking: AuthPolicy
+✅ PASS: AuthPolicy is configured and accepted
+🔍 Checking: TokenRateLimitPolicy
+✅ PASS: TokenRateLimitPolicy is configured and accepted
+
+=========================================
+4️⃣ API Endpoint Tests
+=========================================
+
+ℹ️  Using gateway endpoint: https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com
+🔍 Checking: Authentication token
+✅ PASS: OpenShift identity token available
+🔍 Checking: MaaS API key creation
+✅ PASS: MaaS API key created (name: validate-test-1793045323)
+🔍 Checking: Models endpoint
+ℹ️  Testing: curl -sSk https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/maas-api/v1/models -H "Content-Type: application/json" -H "Authorization: Bearer $TOKEN"
+✅ PASS: Models endpoint accessible, found 1 model(s)
+ℹ️  Available models:
+  • publishers/llm/models/facebook/opt-125m - https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com
+
+ℹ️  Using first available model: publishers/llm/models/facebook/opt-125m for validation
+🔍 Checking: Model inference endpoint
+ℹ️  Testing: curl -sSk -X POST https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/v1/chat/completions -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"model": "publishers/llm/models/facebook/opt-125m", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 50}'
+✅ PASS: Model inference endpoint working
+ℹ️  Response: {"id":"chatcmpl-6defc3c9-2219-53c0-9745-7a149f80e212","created":1793045324,"model":"facebook/opt-125m","usage":{"prompt_tokens":6,"completion_tokens":3,"total_tokens":9},"object":"chat.completion","kv
+🔍 Checking: Rate limiting
+ℹ️  User tier: unknown (could not extract from token)
+ℹ️  Sending 10 rapid requests to test rate limiting...
+✅ PASS: Rate limiting is working (3 successful, 7 rate limited)
+🔍 Checking: Authorization enforcement (401 without token)
+✅ PASS: Authorization is enforced (got 401 without token)
+
+=========================================
+📊 Validation Summary
+=========================================
+
+Results:
+  ✅ Passed: 15
+  ❌ Failed: 0
+  ⚠️  Warnings: 0
+
+✅ PASS: All critical checks passed! 🎉
+
+Next steps:
+  1. Deploy a model: kustomize build docs/samples/models/simulator | kubectl apply -f -
+  2. Access the API at: https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com}
+  3. Check documentation: docs/README.md
+  4. Re-run validation with specific model: ./scripts/validate-deployment.sh MODEL_NAME
+✅ Deployment validation completed
+2026-10-26T20:08:46Z validate end
+
+----------------------------------------
+Running E2E Tests
+----------------------------------------
+
+-- E2E Tests (API Keys + Subscription + Models Endpoint) --
+Enabling --enable-tenant-namespace-discovery on maas-controller...
+✅ maas-controller already has tenant namespace discovery enabled
+Running e2e tests with:
+  - TOKEN: eyJhbGciOiJSUzI1NiIs...
+  - ADMIN_OC_TOKEN: sha256~aEeDJFAR-RgaG...
+  - GATEWAY_HOST: maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com
+Waiting for gateway to be reachable: https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/maas-api/health (timeout: 120s)...
+✅ Gateway is reachable (HTTP 200)
+Waiting for authenticated gateway access (timeout: 180s)...
+✅ Authenticated gateway access working (HTTP 200)
+/home/fmishra/MaaS/models-as-a-service/test/e2e/.venv/bin/python: No module named pip
+
+========== E2E Artifact Collection ==========
+Artifact dir: /home/fmishra/MaaS/models-as-a-service/test/e2e/reports
+Collecting Authorino logs (token-redacted) to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/authorino-debug.log
+  Saved to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/authorino-debug.log
+Collecting cluster state to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports
+  Saved to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/cluster-state.log
+Collecting MaaS CR definitions to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/maas-crs
+  Saved 9 resource type(s) to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/maas-crs
+Collecting pod logs from namespace opendatahub to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/opendatahub
+  Saved 9 pod log file(s) to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/opendatahub
+Collecting pod logs from namespace odh-ai-gateway-infra to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/odh-ai-gateway-infra
+  Saved 3 pod log file(s) to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/odh-ai-gateway-infra
+Collecting pod logs from namespace models-as-a-service to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/models-as-a-service
+  Saved 0
+0 pod log file(s) to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/models-as-a-service
+  Skipping namespace redhat-ods-operator (not found)
+  Skipping namespace redhat-ods-applications (not found)
+Collecting pod logs from namespace kuadrant-system to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/kuadrant-system
+  Saved 15 pod log file(s) to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/kuadrant-system
+Collecting pod logs from namespace openshift-ingress to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/openshift-ingress
+  Saved 21 pod log file(s) to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/openshift-ingress
+Collecting pod logs from namespace llm to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/llm
+  Saved 8 pod log file(s) to /home/fmishra/MaaS/models-as-a-service/test/e2e/reports/pod-logs/llm
+  Skipping namespace istio-system (not found)
+==============================================
+
+========== Auth Debug Report ==========
+
+========================================
+Cluster / Namespace Info
+========================================
+
+--- Current context ---
+default/api-maas-pr-09231-pool-tjvq4-aws-rh-ods-com:6443/htpasswd-cluster-admin-user
+
+--- Logged-in user ---
+htpasswd-cluster-admin-user
+
+--- Cluster domain ---
+apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com
+
+DEPLOYMENT_NAMESPACE: opendatahub
+MAAS_API_DEPLOYMENT_NAMESPACE: odh-ai-gateway-infra
+MAAS_SUBSCRIPTION_NAMESPACE: models-as-a-service
+AUTHORINO_NAMESPACE: kuadrant-system
+
+
+========================================
+MaaS API Deployment
+========================================
+
+--- maas-api pods ---
+NAME                       READY   STATUS    RESTARTS   AGE     IP            NODE                                       NOMINATED NODE   READINESS GATES
+maas-api-d6c78cbd6-s8tqz   1/1     Running   0          2m30s   10.131.0.43   ip-10-0-94-87.us-west-2.compute.internal   <none>           <none>
+
+--- maas-api service ---
+NAME       TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE   SELECTOR
+maas-api   ClusterIP   172.30.41.26   <none>        8443/TCP   44m   app.kubernetes.io/component=api,app.kubernetes.io/name=maas-api,app.kubernetes.io/part-of=models-as-a-service,maas.opendatahub.io/tenant-instance=maas-api
+
+
+
+========================================
+maas-controller
+========================================
+
+--- maas-controller pods ---
+NAME                               READY   STATUS    RESTARTS   AGE   IP            NODE                                       NOMINATED NODE   READINESS GATES
+maas-controller-754867b5fd-7z8d7   1/1     Running   0          44m   10.129.2.39   ip-10-0-56-51.us-west-2.compute.internal   <none>           <none>
+
+--- maas-controller namespace env ---
+INFRA_NAMESPACE=AUTO
+
+
+
+========================================
+Kuadrant Policies
+========================================
+
+--- AuthPolicies (all namespaces) ---
+NAMESPACE           NAME                           ACCEPTED   ENFORCED   TARGETKIND   TARGETNAME               TARGETSECTION   AGE
+openshift-ingress   maas-gateway-auth              True       True       Gateway      maas-default-gateway                     44m
+openshift-ingress   openshift-ai-inference-authn   True       False      Gateway      openshift-ai-inference                   44m
+
+--- TokenRateLimitPolicies (all namespaces) ---
+NAMESPACE           NAME                                            ACCEPTED   ENFORCED   TARGETKIND   TARGETNAME                                         TARGETSECTION   AGE
+llm                 maas-trlp-facebook-opt-125m-simulated           True       True       HTTPRoute    facebook-opt-125m-simulated-kserve-route                           42m
+llm                 maas-trlp-premium-simulated-simulated-premium   True       True       HTTPRoute    premium-simulated-simulated-premium-kserve-route                   42m
+openshift-ingress   gateway-default-deny                            True       False      Gateway      maas-default-gateway                                               44m
+
+
+
+========================================
+MaaS CRs (maas.opendatahub.io)
+========================================
+
+--- Configs (cluster-scoped) ---
+NAME      READY   AGE
+default   True    44m
+
+--- AITenants (all namespaces) ---
+NAMESPACE    NAME                  READY   TENANT NAMESPACE      GATEWAY                AGE
+ai-tenants   models-as-a-service   True    models-as-a-service   maas-default-gateway   44m
+
+--- Tenants (all namespaces) ---
+
+
+--- MaaSAuthPolicies ---
+NAME                       PHASE    AGE   AUTHPOLICIES
+premium-simulator-access   Active   42m   
+simulator-access           Active   42m   
+
+--- MaaSSubscriptions ---
+NAME                             PHASE    PRIORITY   AGE
+premium-simulator-subscription   Active   20         42m
+simulator-subscription           Active   10         42m
+
+--- MaaSSubscription status details ---
+premium-simulator-subscription: Active - successfully reconciled
+simulator-subscription: Active - successfully reconciled
+
+--- MaaSModelRefs (all namespaces) ---
+NAMESPACE   NAME                                           PHASE     ENDPOINT                                                     HTTPROUTE                                                   GATEWAY                AGE
+llm         e2e-distinct-2-simulated                       Pending                                                                e2e-distinct-2-simulated-kserve-route                       maas-default-gateway   42m
+llm         e2e-distinct-simulated                         Pending                                                                e2e-distinct-simulated-kserve-route                         maas-default-gateway   42m
+llm         e2e-embedding-simulated                        Pending                                                                e2e-embedding-simulated-kserve-route                        maas-default-gateway   42m
+llm         e2e-trlp-test-simulated                        Pending                                                                e2e-trlp-test-simulated-kserve-route                        maas-default-gateway   42m
+llm         e2e-unconfigured-facebook-opt-125m-simulated   Pending                                                                e2e-unconfigured-facebook-opt-125m-simulated-kserve-route   maas-default-gateway   42m
+llm         echo-simulator                                 Pending                                                                echo-simulator-kserve-route                                 maas-default-gateway   42m
+llm         facebook-opt-125m-simulated                    Ready     https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/   facebook-opt-125m-simulated-kserve-route                    maas-default-gateway   42m
+llm         premium-simulated-simulated-premium            Ready     https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/   premium-simulated-simulated-premium-kserve-route            maas-default-gateway   42m
+
+--- MaasTenantConfigs ---
+NAME             READY   REASON       AGE   INFRANAMESPACE
+default-tenant   True    Reconciled   44m   odh-ai-gateway-infra
+
+--- MaasTenantConfig status details ---
+default-tenant: True - MaaS platform manifests applied and maas-api deployment is available
+
+--- ExternalModels (maas group) ---
+
+
+
+
+========================================
+Inference CRs (inference.opendatahub.io)
+========================================
+
+--- ExternalModels (inference group) ---
+
+
+--- ExternalProviders (inference group) ---
+
+
+
+
+========================================
+AI Gateway CRs
+========================================
+
+--- AIGateways (cluster-scoped) ---
+
+
+--- LLMBatchGateways (all namespaces) ---
+
+
+
+
+========================================
+KServe Resources
+========================================
+
+--- LLMInferenceServices (all namespaces) ---
+NAMESPACE   NAME                                           URL                                                                                                          READY   REASON   AGE   URLS
+llm         e2e-distinct-2-simulated                       https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/llm/e2e-distinct-2-simulated                       True             42m   https://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/
+llm         e2e-distinct-simulated                         https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/llm/e2e-distinct-simulated                         True             42m   https://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/
+llm         e2e-embedding-simulated                        https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/llm/e2e-embedding-simulated                        True             42m   https://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/
+llm         e2e-trlp-test-simulated                        https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/llm/e2e-trlp-test-simulated                        True             42m   https://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/
+llm         e2e-unconfigured-facebook-opt-125m-simulated   https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/llm/e2e-unconfigured-facebook-opt-125m-simulated   True             42m   https://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/
+llm         echo-simulator                                 https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/llm/echo-simulator                                 True             42m   https://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/
+llm         facebook-opt-125m-simulated                    https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/llm/facebook-opt-125m-simulated                    True             42m   https://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/
+llm         premium-simulated-simulated-premium            https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/llm/premium-simulated-simulated-premium            True             42m   https://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/
+
+
+
+========================================
+Kuadrant Policies (managed by maas-controller)
+========================================
+
+--- AuthPolicies (managed) ---
+NAMESPACE           NAME                ACCEPTED   ENFORCED   TARGETKIND   TARGETNAME             TARGETSECTION   AGE
+openshift-ingress   maas-gateway-auth   True       True       Gateway      maas-default-gateway                   44m
+
+--- TokenRateLimitPolicies (managed) ---
+NAMESPACE           NAME                                            ACCEPTED   ENFORCED   TARGETKIND   TARGETNAME                                         TARGETSECTION   AGE
+llm                 maas-trlp-facebook-opt-125m-simulated           True       True       HTTPRoute    facebook-opt-125m-simulated-kserve-route                           42m
+llm                 maas-trlp-premium-simulated-simulated-premium   True       True       HTTPRoute    premium-simulated-simulated-premium-kserve-route                   42m
+openshift-ingress   gateway-default-deny                            True       False      Gateway      maas-default-gateway                                               44m
+
+
+
+========================================
+Payload Processing / IPP
+========================================
+
+--- IPP Deployments (openshift-ingress) ---
+
+
+--- IPP Services (openshift-ingress) ---
+
+
+--- EnvoyFilters (openshift-ingress) ---
+NAME                                         AGE
+data-science-authn-filter                    46m
+kuadrant-auth-maas-default-gateway           44m
+kuadrant-maas-default-gateway                44m
+kuadrant-ratelimiting-maas-default-gateway   44m
+maas-default-gateway-authn-ssl               42m
+maas-model-access-logs                       43m
+payload-processing                           43m
+
+--- IPP ConfigMaps (openshift-ingress) ---
+
+
+
+
+========================================
+NetworkPolicies
+========================================
+
+--- NetworkPolicies (openshift-ingress) ---
+NAME                 POD-SELECTOR                                                                         AGE
+kube-auth-proxy      app=kube-auth-proxy                                                                  46m
+payload-processing   maas.opendatahub.io/tenant-instance in (payload-pre-processing,payload-processing)   43m
+
+
+
+========================================
+Test User Information
+========================================
+
+Test user token available: yes
+  Username: htpasswd-cluster-admin-user
+  Groups: dedicated-admins, odh-admins, system:authenticated:oauth, system:authenticated
+
+
+========================================
+Subscription → Model Mapping
+========================================
+
+Subscription: premium-simulator-subscription
+  Owner users: system:serviceaccount:premium-users-namespace:premium-service-account
+  Owner groups: premium-user
+  Models: llm/premium-simulated-simulated-premium
+Subscription: simulator-subscription
+  Owner users: (none)
+  Owner groups: system:authenticated
+  Models: llm/facebook-opt-125m-simulated
+
+
+========================================
+Available Models (MaaSModelRefs)
+========================================
+
+Model Reference → Model ID / Endpoint
+  llm/e2e-distinct-2-simulated → e2e-distinct-2-simulated (Pending)
+  llm/e2e-distinct-simulated → e2e-distinct-simulated (Pending)
+  llm/e2e-embedding-simulated → e2e-embedding-simulated (Pending)
+  llm/e2e-trlp-test-simulated → e2e-trlp-test-simulated (Pending)
+  llm/e2e-unconfigured-facebook-opt-125m-simulated → e2e-unconfigured-facebook-opt-125m-simulated (Pending)
+  llm/echo-simulator → echo-simulator (Pending)
+  llm/facebook-opt-125m-simulated → facebook-opt-125m-simulated (Ready)
+    Endpoint: https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/
+  llm/premium-simulated-simulated-premium → premium-simulated-simulated-premium (Ready)
+    Endpoint: https://maas.apps.maas-pr-09231-pool-tjvq4.aws.rh-ods.com/
+
+
+========================================
+Gateway / HTTPRoutes
+========================================
+
+--- Gateway ---
+NAME                   CLASS               ADDRESS                                                                      PROGRAMMED   AGE
+maas-default-gateway   openshift-default   maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local   True         47m
+
+--- HTTPRoutes (maas-api) ---
+NAME             HOSTNAMES   AGE
+maas-api-route               44m
+
+
+
+========================================
+Authorino
+========================================
+
+--- Authorino pods ---
+---
+
+
+
+========================================
+Subscription Selector Endpoint Validation
+========================================
+
+Expected URL (from resolved maas-api deployment namespace): https://maas-api.odh-ai-gateway-infra.svc.cluster.local:8443/internal/v1/subscriptions/select
+  (MAAS_API_DEPLOYMENT_NAMESPACE resolved to: odh-ai-gateway-infra)
+
+--- Sample AuthPolicy subscription-info configuration ---
+  Inspecting: openshift-ingress/maas-gateway-auth
+  Actual URL in AuthPolicy: https://maas-api.odh-ai-gateway-infra.svc.cluster.local:8443/internal/v1/subscriptions/select
+  ✅ Request body includes requestedModel field
+  Model reference: /
+  Request body preview:
+    {
+      "groups": (has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ? auth.metadata.apiKeyValidation.groups : (has(auth.identity.iss) ? (has(auth.identity.groups) && auth.identity.groups.all(g, g.matches('^[A-Za-z0-9:#._/ -]+$')) ? auth.identity.groups : []) : (has(auth.identity.user.groups) && auth.identity.user.groups.all(g, g.matches('^[A-Za-z0-9:#._/ -]+$')) ? auth.identity.user.groups : [])),
+      "username": (has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ? auth.metadata.apiKeyValidation.username : (has(auth.identity.preferred_username) ? auth.identity.preferred_username : (has(auth.identity.sub) ? auth.identity.sub : auth.identity.user.username)),
+      "requestedSubscription": (has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ? auth.metadata.apiKeyValidation.subscription : ("x-maas-subscription" in request.headers ? request.headers["x-maas-subscription"] : ""),
+      "requestedModel": (size(request.path.split("/").filter(x, x != "")) >= 2 && request.path.split("/").filter(x, x != "")[0] != "v1" && request.path.split("/").filter(x, x != "")[0] != "maas-api" ? request.path.split("/").filter(x, x != "")[0] + "/" + request.path.split("/").filter(x, x != "")[1] : ("x-gateway-model-name" in request.headers   ? request.headers["x-gateway-model-name"]   : ""))
+
+--- Connectivity test (from kuadrant-system, simulates Authorino) ---
+curl -vsk -m 10 -X POST 'https://maas-api.odh-ai-gateway-infra.svc.cluster.local:8443/internal/v1/subscriptions/select' -H 'Content-Type: application/json' -d '{}'
+
+kubectl run failed or timed out
+
+
+========================================
+DNS Resolution Check
+========================================
+
+Resolving: maas-api.odh-ai-gateway-infra.svc.cluster.local
+nslookup failed
+
+
+========================================
+Configuration Summary
+========================================
+
+This summary helps compare local vs CI runs:
+
+  AITenants (all namespaces): 1
+  MaaSModelRefs (all namespaces): 8
+  MaaSSubscriptions (models-as-a-service): 2
+  MaaSAuthPolicies (models-as-a-service): 2
+  Generated Kuadrant AuthPolicies: 1
+  Generated Kuadrant TokenRateLimitPolicies: 3
+  LLMInferenceServices (all namespaces): 8
+  ExternalModels - inference (all namespaces): 0
+  ExternalProviders - inference (all namespaces): 0
+  EnvoyFilters (openshift-ingress): 7
+  IPP Deployments (openshift-ingress): 0
+  NetworkPolicies (openshift-ingress): 2
+
+  Subscription selector URL: https://maas-api.odh-ai-gateway-infra.svc.cluster.local:8443/internal/v1/subscriptions/select
+  Test user: htpasswd-cluster-admin-user
+
+
