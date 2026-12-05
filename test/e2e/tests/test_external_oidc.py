@@ -514,9 +514,9 @@ class TestOIDCModelAccess:
 
         # Deterministic X-MaaS-Identity leak check: always hit the known instrumented model
         # directly, independent of the catalog-driven inference above.
-        # Route and log source both come from MODEL_REF (--log-http on {MODEL_REF}-kserve).
+        # Route and log source both use MODEL_REF / MODEL_NAMESPACE (--log-http on {MODEL_REF}-kserve).
         # SERVED_MODEL_NAME is the body "model" field and contains a slash, so it is not a path.
-        identity_route = f"/llm/{MODEL_REF}"
+        identity_route = f"/{MODEL_NAMESPACE}/{MODEL_REF}"
         identity_check_url = f"{scheme}://{gateway_host}{identity_route}/v1/chat/completions"
         identity_check_response = _oidc_request_with_retry(
             requests.post,
