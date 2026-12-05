@@ -23,7 +23,7 @@ require (
 	github.com/llm-d/llm-d-router v0.11.0
 	github.com/onsi/ginkgo/v2 v2.34.0
 	github.com/onsi/gomega v1.44.0
-	github.com/opendatahub-io/ai-gateway-controller v0.0.0-20261016202447-4304b6313c92
+	github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller v0.0.0-20261016202447-4304b6313c92
 	github.com/opendatahub-io/models-as-a-service/maas-common v0.0.0-20261016154312-7292a1ccfe02
 	github.com/openshift/api v0.0.0-20260317165824-54a3998d81eb
 	github.com/openshift/controller-runtime-common v0.0.0-20260428152732-64ee174f5e2e
