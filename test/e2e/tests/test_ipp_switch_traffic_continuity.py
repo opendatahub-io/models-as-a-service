@@ -41,7 +41,9 @@ log = logging.getLogger(__name__)
 
 pytestmark = [pytest.mark.xdist_group("tenant_ipp"), pytest.mark.full_suite]
 
-SWITCH_RECONCILE_TIMEOUT = 300
+# The handover (RHAI-48850) starts a Praxis standby, drains the legacy IPP for 2 minutes and
+# only then brings Praxis up under the tenant's own names, which is what these waits watch.
+SWITCH_RECONCILE_TIMEOUT = 600
 POLL_INTERVAL = 5
 GATEWAY_RETRIES = 6
 GATEWAY_RETRY_DELAY = 5
