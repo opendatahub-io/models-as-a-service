@@ -837,6 +837,9 @@ paths:
                                       protocol: https
                                       externalUrl: https://maas.apps.example.com
                                       port: 443
+                                    consumerPortal:
+                                      url: https://maas.apps.example.com/maas-portal/
+                                      authMode: OpenShift
                 "401":
                     description: Unauthorized. Missing or invalid authentication token.
                     content:
@@ -1408,9 +1411,32 @@ components:
                     example: default-tenant
                 gateway:
                     $ref: '#/components/schemas/GatewayMetadata'
+                consumerPortal:
+                    $ref: '#/components/schemas/ConsumerPortalInfo'
             required:
                 - name
                 - gateway
+
+        # Consumer portal endpoint (from the AITenant status.consumerPortal)
+        ConsumerPortalInfo:
+            type: object
+            description: >-
+                Where the tenant's consumer portal is served and how users sign in. Omitted when
+                the portal is not served.
+            properties:
+                url:
+                    type: string
+                    description: Public consumer portal URL
+                    example: https://maas.apps.example.com/maas-portal/
+                authMode:
+                    type: string
+                    description: >-
+                        OIDC when users sign in with the tenant's spec.oidc provider; OpenShift when the
+                        tenant has no spec.oidc and users sign in with the cluster's OpenShift OAuth server.
+                    enum: [OIDC, OpenShift]
+            required:
+                - url
+                - authMode
 
         # Gateway Connection Metadata
         GatewayMetadata:
