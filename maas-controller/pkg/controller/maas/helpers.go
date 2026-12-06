@@ -93,6 +93,22 @@ func validateCELValue(value, fieldName string) error {
 // excluding subscriptions that are being deleted.
 // Uses the field index for efficient lookup instead of cluster-wide scans.
 func findAllSubscriptionsForModel(ctx context.Context, c client.Reader, modelNamespace, modelName string) ([]maasv1alpha1.MaaSSubscription, error) {
+	return listSubscriptionsForModel(ctx, c, modelNamespace, modelName, false)
+}
+
+func findAllSubscriptionsForModelIncludingDeleting(
+	ctx context.Context, c client.Reader, modelNamespace, modelName string,
+) ([]maasv1alpha1.MaaSSubscription, error) {
+	return listSubscriptionsForModel(ctx, c, modelNamespace, modelName, true)
+}
+
+func listSubscriptionsForModel(
+	ctx context.Context,
+	c client.Reader,
+	modelNamespace,
+	modelName string,
+	includeDeleting bool,
+) ([]maasv1alpha1.MaaSSubscription, error) {
 	var allSubs maasv1alpha1.MaaSSubscriptionList
 	// Use field index to query subscriptions by model reference
 	modelKey := modelNamespace + "/" + modelName
@@ -102,7 +118,7 @@ func findAllSubscriptionsForModel(ctx context.Context, c client.Reader, modelNam
 	// Filter out subscriptions that are being deleted
 	var result []maasv1alpha1.MaaSSubscription
 	for _, s := range allSubs.Items {
-		if !s.GetDeletionTimestamp().IsZero() {
+		if !includeDeleting && !s.GetDeletionTimestamp().IsZero() {
 			continue
 		}
 		result = append(result, s)
@@ -113,13 +129,29 @@ func findAllSubscriptionsForModel(ctx context.Context, c client.Reader, modelNam
 // findAllAuthPoliciesForModel returns all MaaSAuthPolicies that reference the given model,
 // excluding policies that are being deleted.
 func findAllAuthPoliciesForModel(ctx context.Context, c client.Reader, modelNamespace, modelName string) ([]maasv1alpha1.MaaSAuthPolicy, error) {
+	return listAuthPoliciesForModel(ctx, c, modelNamespace, modelName, false)
+}
+
+func findAllAuthPoliciesForModelIncludingDeleting(
+	ctx context.Context, c client.Reader, modelNamespace, modelName string,
+) ([]maasv1alpha1.MaaSAuthPolicy, error) {
+	return listAuthPoliciesForModel(ctx, c, modelNamespace, modelName, true)
+}
+
+func listAuthPoliciesForModel(
+	ctx context.Context,
+	c client.Reader,
+	modelNamespace,
+	modelName string,
+	includeDeleting bool,
+) ([]maasv1alpha1.MaaSAuthPolicy, error) {
 	var allPolicies maasv1alpha1.MaaSAuthPolicyList
 	if err := c.List(ctx, &allPolicies); err != nil {
 		return nil, fmt.Errorf("failed to list MaaSAuthPolicies: %w", err)
 	}
 	var result []maasv1alpha1.MaaSAuthPolicy
 	for _, p := range allPolicies.Items {
-		if !p.GetDeletionTimestamp().IsZero() {
+		if !includeDeleting && !p.GetDeletionTimestamp().IsZero() {
 			continue
 		}
 		for _, ref := range p.Spec.ModelRefs {
@@ -178,7 +210,7 @@ func tenantNamespaceAllowed(ctx context.Context, c client.Reader, ns, defaultTen
 			oteljson.FromContext(ctx).V(1).Info("namespace not found while checking tenant discovery label", "namespace", ns)
 			return false, nil
 		}
-		return false, fmt.Errorf("failed to read namespace %s for tenant discovery: %w", ns, err)
+		return false, fmt.Errorf("failed to read namespace for tenant discovery: %w", err)
 	}
 	return namespaceHasTenantDiscoveryLabel(namespace.Labels), nil
 }
