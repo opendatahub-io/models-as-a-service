@@ -1,10 +1,10 @@
 # Admin usage dashboard — queries Loki structured logs via LogQL.
 # Uses $__range to bind LogQL windows to the native time picker.
 # All four dropdowns (user, subscription, model, API key) follow the dashboard time
-# picker. User and API key use LokiLogQLVariable with [$__range] — auto-populates
-# from structured metadata via count by (...), bypassing /label/values
-# (which requires stream labels). API key values are "key_name (user_id)".
-# Subscription/model use LokiLabelValuesVariable.
+# picker. All four dropdowns use LokiLogQLVariable with [$__range] — they
+# auto-populate from structured metadata via count by (...), bypassing
+# /label/values (which cannot enforce post-parse authorization filters).
+# API key values are "key_name (user_id)".
 # customAllValue: ".*" on ListVariables ensures "All" matches entries with
 # absent labels (e.g. subscription when capturing is disabled). Do not remove.
 # API-key filter copies ${api_key:regexliteral} into a LogQL double-quoted
@@ -14,9 +14,6 @@
 apiVersion: perses.dev/v1alpha1
 kind: PersesDashboard
 metadata:
-  # Keep usageLogsAdminDashboardName in
-  # maas-controller/pkg/controller/maas/self_deployment_controller.go in sync
-  # with this name.
   name: dashboard-4-maas-usage-logs-admin
   namespace: opendatahub
   labels:
@@ -58,14 +55,13 @@ spec:
         customAllValue: ".*"
         defaultValue: "$__all"
         plugin:
-          kind: LokiLabelValuesVariable
+          kind: LokiLogQLVariable
           spec:
             datasource:
               kind: LokiDatasource
               name: usage-logs-all
+            expr: 'count by (subscription) (count_over_time({service_name="models-as-a-service"} | subscription!="-" | keep subscription [$__range]))'
             labelName: subscription
-            matchers:
-              - '{service_name="models-as-a-service", subscription!="-"}'
     - kind: ListVariable
       spec:
         name: model
@@ -76,14 +72,13 @@ spec:
         customAllValue: ".*"
         defaultValue: "$__all"
         plugin:
-          kind: LokiLabelValuesVariable
+          kind: LokiLogQLVariable
           spec:
             datasource:
               kind: LokiDatasource
               name: usage-logs-all
+            expr: 'count by (model) (count_over_time({service_name="models-as-a-service"} | model!="-" | response_type!="error" | keep model [$__range]))'
             labelName: model
-            matchers:
-              - '{service_name="models-as-a-service", model!="-", response_type!="error"}'
     - kind: ListVariable
       spec:
         name: api_key
@@ -727,9 +722,6 @@ spec:
 apiVersion: perses.dev/v1alpha1
 kind: PersesDatasource
 metadata:
-  # Keep usageLogsAllDatasourceName in
-  # maas-controller/pkg/controller/maas/self_deployment_controller.go in sync
-  # with this name.
   name: usage-logs-all
   namespace: opendatahub
   labels:
@@ -746,7 +738,15 @@ spec:
         proxy:
           kind: HTTPProxy
           spec:
-            url: 'https://data-science-usage-logs-lokistack-gateway-http:8080/api/logs/v1/application'
+            url: 'https://maas-api.redhat-ai-gateway-infra.svc.cluster.local:8443/v1/logs'
+            # Perses is a trusted proxy: it forwards the gateway-overwritten
+            # X-MaaS-Identity but drops client-controlled legacy identity
+            # headers. A compromised Perses workload can forge the envelope and
+            # read usage logs; NetworkPolicy must not admit untrusted proxies.
+            dropHeaders:
+              - X-MaaS-Username
+              - X-MaaS-Group
+              - X-MaaS-Organization-Id
             allowedEndpoints:
               - endpointPattern: "/loki/api/v1/query"
                 method: GET
@@ -764,6 +764,5 @@ spec:
       enable: true
       insecureSkipVerify: false
       caCert:
-        type: configmap
-        name: data-science-usage-logs-lokistack-gateway-ca-bundle
-        certPath: service-ca.crt
+        type: file
+        certPath: /var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
