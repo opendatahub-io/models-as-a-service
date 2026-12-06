@@ -2,9 +2,11 @@ package tenantreconcile
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/google/cel-go/cel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -393,5 +395,84 @@ func TestIsIPPResource(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.expected, isIPPResource(tt.gvk, tt.resName))
 		})
+	}
+}
+
+// defaultDenyApplies compiles the `when` predicate of the gateway-default-deny limit and
+// reports whether the zero-token limit applies to a request path. request.path carries
+// the query string and request.url_path does not.
+func defaultDenyApplies(t *testing.T, policy *unstructured.Unstructured) func(path string) bool {
+	t.Helper()
+
+	when, found, err := unstructured.NestedSlice(policy.Object, "spec", "defaults", "limits", "deny-all-by-default", "when")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, when, 1)
+	condition, ok := when[0].(map[string]any)
+	require.True(t, ok)
+	predicate, ok := condition["predicate"].(string)
+	require.True(t, ok)
+
+	env, err := cel.NewEnv(cel.Variable("request", cel.DynType))
+	require.NoError(t, err)
+	ast, issues := env.Compile(predicate)
+	require.NoError(t, issues.Err())
+	program, err := env.Program(ast)
+	require.NoError(t, err)
+
+	return func(path string) bool {
+		t.Helper()
+		urlPath, _, _ := strings.Cut(path, "?")
+		out, _, err := program.Eval(map[string]any{"request": map[string]any{"path": path, "url_path": urlPath}})
+		require.NoError(t, err)
+		applies, ok := out.Value().(bool)
+		require.True(t, ok)
+		return applies
+	}
+}
+
+// batch-gateway serves the Batch API on the MaaS Gateway and its route has no
+// TokenRateLimitPolicy of its own, so the zero-token fallback must let its paths through
+// on the default Gateway and in each tenant Gateway's renamed copy, with or without a
+// query string.
+func TestGatewayDefaultDenyExemptsBatchPaths(t *testing.T) {
+	for _, overlay := range []string{"odh", "xks"} {
+		for _, tenantID := range []string{"", "redteam"} {
+			t.Run(overlay+"/tenant="+tenantID, func(t *testing.T) {
+				resources := postRenderTenant(t, overlay, tenantID)
+				policy := requireResource(t, resources, GVKTokenRateLimitPolicy, GatewayTokenRateLimitDefaultDenyPolicyName(tenantID))
+				denied := defaultDenyApplies(t, policy)
+
+				for _, path := range []string{
+					"/v1/batches",
+					"/v1/batches?limit=20&after=batch_abc",
+					"/v1/batches/",
+					"/v1/batches/batch_abc",
+					"/v1/batches/batch_abc/cancel",
+					"/v1/files",
+					"/v1/files?purpose=batch",
+					"/v1/files/file-abc",
+					"/v1/files/file-abc/content",
+				} {
+					assert.False(t, denied(path), "%s must be exempt", path)
+				}
+				// Inference without a per-route TokenRateLimitPolicy stays denied. So does
+				// a path that only shares a prefix with a batch path, such as a model
+				// named filesystem in a namespace named v1.
+				for _, path := range []string{
+					"/v1/chat/completions",
+					"/v1/completions",
+					"/v1/embeddings",
+					"/v1/responses",
+					"/llm/model-a/v1/chat/completions",
+					"/v1/batchesx",
+					"/v1/batches-archive/v1/chat/completions",
+					"/v1/filesystem/v1/chat/completions",
+					"/v1/files-summarizer?purpose=batch",
+				} {
+					assert.True(t, denied(path), "%s must stay denied", path)
+				}
+			})
+		}
 	}
 }
