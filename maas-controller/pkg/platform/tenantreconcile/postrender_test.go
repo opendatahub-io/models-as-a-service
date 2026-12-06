@@ -239,11 +239,36 @@ func TestConfigurePayloadProcessingHPA(t *testing.T) {
 		targetName, _, _ := unstructured.NestedString(hpa.Object, "spec", "scaleTargetRef", "name")
 		assert.Equal(t, "payload-processing", targetName)
 
+		// Two endpoints are the floor: outlier detection cannot eject the only
+		// endpoint when the ejection cap is 50%.
 		minReplicas, _, _ := unstructured.NestedInt64(hpa.Object, "spec", "minReplicas")
-		assert.Equal(t, int64(1), minReplicas)
+		assert.Equal(t, int64(2), minReplicas)
 
 		maxReplicas, _, _ := unstructured.NestedInt64(hpa.Object, "spec", "maxReplicas")
 		assert.Equal(t, int64(10), maxReplicas)
+	})
+
+	t.Run("maxReplicas below the floor is raised to it", func(t *testing.T) {
+		// A tenant can enable autoscaling without replicas and cap maxReplicas
+		// at 1. The floor of 2 would otherwise produce minReplicas > maxReplicas,
+		// which the API server rejects.
+		var resources []unstructured.Unstructured
+		params := PlatformParams{
+			GatewayNamespace:              "openshift-ingress",
+			PayloadProcessingAutoscaling:  true,
+			PayloadProcessingMaxReplicas:  1,
+			PayloadProcessingTargetCPU:    70,
+			PayloadProcessingTargetMemory: 80,
+		}
+		err := configurePayloadProcessingHPA(logr.Discard(), &resources, params)
+		require.NoError(t, err)
+		require.Len(t, resources, 1)
+
+		hpa := resources[0]
+		minR, _, _ := unstructured.NestedInt64(hpa.Object, "spec", "minReplicas")
+		maxR, _, _ := unstructured.NestedInt64(hpa.Object, "spec", "maxReplicas")
+		assert.Equal(t, int64(2), minR)
+		assert.Equal(t, int64(2), maxR, "maxReplicas must not stay below minReplicas")
 	})
 
 	t.Run("HPA uses replicas as minReplicas", func(t *testing.T) {
