@@ -174,6 +174,65 @@ MaaSModelRef supports standard Kubernetes and OpenShift annotations. The MaaS AP
 | `opendatahub.io/context-window` | Context window size | `modelDetails.contextWindow` | `"4096"` |
 | `opendatahub.io/model-capabilities` | Model capabilities (JSON string array) | `modelDetails.modelCapabilities` | `'["text-generation","image-text-inferencing"]'` |
 
+### Derived field: `supportedRateLimitTypes`
+
+`modelDetails.supportedRateLimitTypes` is **not** an annotation. The MaaS API derives it from
+`opendatahub.io/model-capabilities` and returns it alongside the annotated fields. It states which
+quota mechanisms the model's endpoint can **enforce** — not what the model can do — so consumers can
+present or validate only the applicable quota families.
+
+| Capability | Contributes |
+| ---------- | ----------- |
+| `chat-completions` | `token`, `request` |
+| `embeddings` | `token`, `request` |
+| `rerank` | `request` |
+| `image-*`, `audio-*` | `request` |
+| unrecognised or absent | `request` |
+
+The value is the **intersection** across all declared capabilities: a mechanism is advertised only if
+every capability supports it. A model annotated `["chat-completions","rerank"]` therefore returns
+`["request"]` — its rerank path cannot account tokens even though its chat path can, and advertising
+`token` would over-promise on the weaker path.
+
+Because the result is a logical AND over a set, it does **not** depend on the order capabilities appear
+in the annotation. `["rerank","chat-completions"]` and `["chat-completions","rerank"]` return the same value.
+
+`request` is supported by every capability, so the list is never empty. An empty list would mean
+"no advertised quota mechanism", which is a stronger statement than this derivation makes.
+
+```json
+{
+  "id": "my-reranker",
+  "modelDetails": {
+    "modelCapabilities": ["rerank"],
+    "supportedRateLimitTypes": ["request"]
+  }
+}
+```
+
+!!! note "Clients that ignore the field"
+    `supportedRateLimitTypes` is additive. Clients that do not read it are unaffected. A missing value
+    from an older server must not be read as "no mechanism supported".
+
+!!! warning "Canonical capability values are not yet fully aligned"
+    The canonical vocabulary is the shared registry in odh-dashboard
+    (`packages/gen-ai/bff/internal/constants/capabilities.go`): `text-generation` (the default),
+    `vision`, `audio-transcription`, with `reranking` and `embedding` added by the deployment wizard.
+
+    This derivation currently classifies **reranking** explicitly — it is the first governed use
+    case and is request-only until reliable end-to-end token accounting is established. The other
+    canonical values are not matched yet and fall through to the conservative `["request"]` default.
+    For `text-generation` and `embedding` that is conservative rather than correct: both are
+    token-accountable in principle.
+
+    Separately, the deployment wizard currently writes the display labels `Vision` and
+    `Transcription` rather than the canonical `vision` and `audio-transcription` — tracked as
+    [RHAI-91068](https://redhat.atlassian.net/browse/RHAI-91068).
+
+    Reconciling the vocabularies is tracked on
+    [RHAI-138458](https://redhat.atlassian.net/browse/RHAI-138458) and must land before this field
+    is used to gate token quotas for text-generation or embedding models.
+
 ### Example with annotations
 
 ```yaml
