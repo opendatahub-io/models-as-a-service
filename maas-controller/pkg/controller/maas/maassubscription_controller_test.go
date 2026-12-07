@@ -1211,9 +1211,10 @@ func TestMaaSSubscriptionReconciler_SharedRouteMixedKindModelRefs(t *testing.T) 
 //     unresolved (onboarding) tenant must keep the ready tenant's limits in
 //     this TRLP: only the unresolved tenant's namespace is excluded, not the
 //     whole sibling modelref.
-//   - When the sibling's own rebuild fails on that tenant's state, its stale
-//     existing policy (potentially the enforced, oldest one) is removed so
-//     the healthy replacement built by this reconcile is enforced.
+//   - The sibling's own rebuild would fail on the unresolved tenant's
+//     lifecycle state, so the rebuild uses the tolerant validator instead:
+//     the sibling's policy is rewritten from the ready contributors on the
+//     route rather than being left stale (or removed).
 func TestMaaSSubscriptionReconciler_SharedRouteSiblingMixedTenantReadiness(t *testing.T) {
 	const (
 		namespace   = "default"
@@ -1333,27 +1334,47 @@ func TestMaaSSubscriptionReconciler_SharedRouteSiblingMixedTenantReadiness(t *te
 		t.Errorf("TRLP maas-trlp-ref-a must not cover sub-d while tenant-d is unresolved: %s", raw)
 	}
 
-	// The sibling's stale policy (which would be the enforced, older one and
-	// lacks sub-a's limits) must have been removed so the healthy
-	// maas-trlp-ref-a is enforced.
+	// The sibling's policy (pre-created stale, missing sub-a's limits) must
+	// have been rewritten by the tolerant rebuild: it covers the ready
+	// contributors (sub-a and sub-c) and excludes the unresolved tenant's
+	// subscription, instead of being left stale or removed.
 	trlpB := &unstructured.Unstructured{}
 	trlpB.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
-	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-b", Namespace: namespace}, trlpB); !apierrors.IsNotFound(err) {
-		t.Errorf("stale sibling TRLP maas-trlp-ref-b must be removed while its rebuild fails on tenant state, got err=%v", err)
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-b", Namespace: namespace}, trlpB); err != nil {
+		t.Fatalf("sibling TRLP maas-trlp-ref-b must be rebuilt (not removed) while tenant-d is unresolved: %v", err)
+	}
+	limitsB, found, err := unstructured.NestedMap(trlpB.Object, "spec", "limits")
+	if err != nil || !found {
+		t.Fatalf("TRLP maas-trlp-ref-b has no limits: found=%v err=%v", found, err)
+	}
+	rawB, err := json.Marshal(limitsB)
+	if err != nil {
+		t.Fatalf("Marshal limits: %v", err)
+	}
+	if !strings.Contains(string(rawB), idA) {
+		t.Errorf("sibling TRLP maas-trlp-ref-b must cover sub-a: %s", rawB)
+	}
+	if !strings.Contains(string(rawB), idC) {
+		t.Errorf("sibling TRLP maas-trlp-ref-b must keep ready tenant sub-c's limits: %s", rawB)
+	}
+	if strings.Contains(string(rawB), idD) {
+		t.Errorf("sibling TRLP maas-trlp-ref-b must not cover sub-d while tenant-d is unresolved: %s", rawB)
 	}
 }
 
-// TestMaaSSubscriptionReconciler_SharedRouteKeepsSiblingTRLPWhenNoReplacement
-// covers the deletion side of the stale-sibling guard: when this reconcile
-// deleted rather than wrote its own modelref's TRLP — here because the
-// subscription being deleted was ref-a's last — a sibling whose rebuild fails
-// on tenant lifecycle state must KEEP its existing policy. Removing it too
-// would leave the shared route with no TRLP at all, and ready tenants would
-// fall to the gateway default-deny limit until the failing tenant recovers.
-// It fails if the sibling delete is not gated on the own policy being written.
-func TestMaaSSubscriptionReconciler_SharedRouteKeepsSiblingTRLPWhenNoReplacement(t *testing.T) {
+// TestMaaSSubscriptionReconciler_SharedRouteSiblingRebuiltWhenOwnPolicyDeleted
+// covers the two-step sequence from the review: while a sibling tenant is
+// unresolved, a reconcile rebuilds the sibling's policy from the ready
+// contributors (tolerant validation); when this modelref's own subscription
+// is then deleted — removing its own policy too — the sibling's policy is
+// rewritten again from the remaining ready contributors rather than
+// depending on the deleted policy. The shared route must keep a policy
+// covering every ready tenant; it fails if the sibling rebuild is skipped or
+// fails on the unresolved tenant instead of tolerating it.
+func TestMaaSSubscriptionReconciler_SharedRouteSiblingRebuiltWhenOwnPolicyDeleted(t *testing.T) {
 	const (
 		namespace   = "default"
+		tenantC     = "tenant-c"
 		tenantD     = "tenant-d"
 		aitenantNS  = "ai-tenants"
 		llmisvcName = "shared-llm"
@@ -1365,32 +1386,42 @@ func TestMaaSSubscriptionReconciler_SharedRouteKeepsSiblingTRLPWhenNoReplacement
 			"app.kubernetes.io/part-of":   "llminferenceservice",
 		}},
 	}
+	gwNS := gatewayapiv1.Namespace("openshift-ingress")
+	route.Spec.ParentRefs = []gatewayapiv1.ParentReference{{Name: "tenant-c-gw", Namespace: &gwNS}}
 	refA := newMaaSModelRefForLLMISvc("ref-a", namespace, llmisvcName)
 	refB := newMaaSModelRefForLLMISvc("ref-b", namespace, llmisvcName)
 	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
 	subA.Finalizers = []string{maasSubscriptionFinalizer}
-	// sub-d (onboarding tenant, gateway not yet resolvable) is ref-b's only
-	// subscription, so ref-b's rebuild fails on tenant state.
+	// ref-b has one ready tenant (sub-c) and one onboarding tenant whose
+	// gateway cannot be resolved yet (sub-d).
+	subC := newMaaSSubscription("sub-c", tenantC, "team-c", "ref-b", 200)
+	subC.Spec.ModelRefs[0].Namespace = namespace
 	subD := newMaaSSubscription("sub-d", tenantD, "team-d", "ref-b", 300)
 	subD.Spec.ModelRefs[0].Namespace = namespace
 
-	tenantDNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantD, Labels: map[string]string{
-		tenantreconcile.LabelManagedByAITenant: "true",
-	}}}
-	tenantConfigD := &maasv1alpha1.MaasTenantConfig{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
-			Namespace: tenantD,
-			Labels: map[string]string{
-				tenantreconcile.LabelManagedByAITenant: "true",
-				tenantreconcile.LabelTenantName:        tenantD,
-			},
-			Annotations: map[string]string{
-				tenantreconcile.AnnotationAITenantName:      "tenant-d-ai",
-				tenantreconcile.AnnotationAITenantNamespace: aitenantNS,
-			},
-		},
+	tenantNS := func(name string) *corev1.Namespace {
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{
+			tenantreconcile.LabelManagedByAITenant: "true",
+		}}}
 	}
+	tenantConfig := func(ns, aitenant string) *maasv1alpha1.MaasTenantConfig {
+		return &maasv1alpha1.MaasTenantConfig{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+				Namespace: ns,
+				Labels: map[string]string{
+					tenantreconcile.LabelManagedByAITenant: "true",
+					tenantreconcile.LabelTenantName:        ns,
+				},
+				Annotations: map[string]string{
+					tenantreconcile.AnnotationAITenantName:      aitenant,
+					tenantreconcile.AnnotationAITenantNamespace: aitenantNS,
+				},
+			},
+		}
+	}
+	aitenantC := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Name: "tenant-c-ai", Namespace: aitenantNS}}
+	aitenantC.Status.GatewayRef = maasv1alpha1.TenantGatewayRef{Name: "tenant-c-gw", Namespace: "openshift-ingress"}
 	aitenantD := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Name: "tenant-d-ai", Namespace: aitenantNS}}
 
 	// The sibling's existing policy, as it would exist from before tenant-d
@@ -1417,8 +1448,10 @@ func TestMaaSSubscriptionReconciler_SharedRouteKeepsSiblingTRLPWhenNoReplacement
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithRESTMapper(testRESTMapper()).
-		WithObjects(route, refA, refB, subA, subD, tenantDNS, tenantConfigD, aitenantD,
-			defaultTenant, cleanupJob, staleTRLPB).
+		WithObjects(route, refA, refB, subA, subC, subD,
+			tenantNS(tenantC), tenantNS(tenantD),
+			tenantConfig(tenantC, "tenant-c-ai"), tenantConfig(tenantD, "tenant-d-ai"),
+			aitenantC, aitenantD, defaultTenant, cleanupJob, staleTRLPB).
 		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}, &maasv1alpha1.AITenant{}, &batcv1.Job{}).
 		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
 		Build()
@@ -1433,8 +1466,10 @@ func TestMaaSSubscriptionReconciler_SharedRouteKeepsSiblingTRLPWhenNoReplacement
 	}
 	ctx := context.Background()
 
-	// Deleting sub-a removes ref-a's last subscription: its own reconcile
-	// deletes TRLP-a instead of writing a replacement.
+	// Deleting sub-a removes ref-a's last subscription and its policy. The
+	// sibling rebuild must tolerate tenant-d's unresolved gateway and rewrite
+	// ref-b's policy from the ready contributor (sub-c), so the route keeps
+	// a policy covering every ready tenant.
 	if err := c.Delete(ctx, subA); err != nil {
 		t.Fatalf("Delete MaaSSubscription: %v", err)
 	}
@@ -1443,11 +1478,30 @@ func TestMaaSSubscriptionReconciler_SharedRouteKeepsSiblingTRLPWhenNoReplacement
 		t.Fatalf("Reconcile sub-a deletion must not fail on sibling tenant-d's unready gateway: %v", err)
 	}
 
-	// The sibling's policy must survive: this reconcile wrote no replacement.
 	trlpB := &unstructured.Unstructured{}
 	trlpB.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
 	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-b", Namespace: namespace}, trlpB); err != nil {
-		t.Errorf("sibling TRLP maas-trlp-ref-b must be kept when this reconcile deleted its own policy, got err=%v", err)
+		t.Fatalf("sibling TRLP maas-trlp-ref-b must be rebuilt after sub-a's deletion: %v", err)
+	}
+	limitsB, found, err := unstructured.NestedMap(trlpB.Object, "spec", "limits")
+	if err != nil || !found {
+		t.Fatalf("TRLP maas-trlp-ref-b has no limits: found=%v err=%v", found, err)
+	}
+	rawB, err := json.Marshal(limitsB)
+	if err != nil {
+		t.Fatalf("Marshal limits: %v", err)
+	}
+	idC := SubscriptionRateLimitID(tenantC + "/sub-c@" + namespace + "/ref-b")
+	idD := SubscriptionRateLimitID(tenantD + "/sub-d@" + namespace + "/ref-b")
+	idA := SubscriptionRateLimitID("default/sub-a@default/ref-a")
+	if !strings.Contains(string(rawB), idC) {
+		t.Errorf("sibling TRLP maas-trlp-ref-b must cover ready tenant sub-c after sub-a's deletion: %s", rawB)
+	}
+	if strings.Contains(string(rawB), idD) {
+		t.Errorf("sibling TRLP maas-trlp-ref-b must not cover sub-d while tenant-d is unresolved: %s", rawB)
+	}
+	if strings.Contains(string(rawB), idA) {
+		t.Errorf("sibling TRLP maas-trlp-ref-b must not cover deleted sub-a: %s", rawB)
 	}
 	// The deleted subscription's own policy must not have been (re)created.
 	trlpA := &unstructured.Unstructured{}
