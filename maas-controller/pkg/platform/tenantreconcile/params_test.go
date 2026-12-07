@@ -2330,3 +2330,72 @@ func TestPatchMaaSAPIDeployment_Resources(t *testing.T) {
 		assert.Equal(t, "200m", requests["cpu"])
 	})
 }
+
+// TestAutoscalingWithoutReplicasKeepsASecondEndpoint covers the supported
+// configuration where a tenant enables autoscaling but sets no replicas: the
+// HPA owns the replica count, so the default minimum decides whether outlier
+// detection has a second endpoint to fail over to. The pre-processor is
+// fail-open and keeps a single endpoint on purpose.
+func TestAutoscalingWithoutReplicasKeepsASecondEndpoint(t *testing.T) {
+	t.Setenv("RELATED_IMAGE_ODH_MAAS_API_IMAGE", "quay.io/example/maas-api:test")
+	t.Setenv("RELATED_IMAGE_ODH_AI_GATEWAY_PAYLOAD_PROCESSING_IMAGE", "quay.io/example/payload:test")
+	t.Setenv("RELATED_IMAGE_UBI_MINIMAL_IMAGE", "quay.io/example/cleanup:test")
+
+	maxReplicas := int32(10)
+	cpu := int32(70)
+
+	tenant := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+			Namespace: "models-as-a-service",
+		},
+		Spec: maasv1alpha1.MaasTenantConfigSpec{
+			PayloadProcessing: &maasv1alpha1.TenantPayloadProcessingConfig{
+				Autoscaling: &maasv1alpha1.TenantAutoscalingConfig{
+					MaxReplicas:          &maxReplicas,
+					TargetCPUUtilization: &cpu,
+				},
+				Resources: &maasv1alpha1.TenantResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("300m"),
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+				},
+			},
+			PayloadPreProcessing: &maasv1alpha1.TenantPayloadProcessingConfig{
+				Autoscaling: &maasv1alpha1.TenantAutoscalingConfig{
+					MaxReplicas:          &maxReplicas,
+					TargetCPUUtilization: &cpu,
+				},
+				Resources: &maasv1alpha1.TenantResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("150m"),
+						corev1.ResourceMemory: resource.MustParse("256Mi"),
+					},
+				},
+			},
+		},
+	}
+
+	params, err := BuildPlatformParams(tenant, PlatformContext{GatewayRef: maasv1alpha1.TenantGatewayRef{
+		Namespace: "gateway-ns",
+		Name:      "custom-gateway",
+	}}, "tenant-ns", "controller-ns", "https://kubernetes.default.svc", "opendatahub", logr.Discard())
+	require.NoError(t, err)
+	require.Nil(t, params.PayloadProcessingReplicas, "autoscaled tenant with no replicas leaves the count to the HPA")
+	require.Nil(t, params.PayloadPreProcessingReplicas)
+
+	var resources []unstructured.Unstructured
+	require.NoError(t, configurePayloadProcessingHPA(logr.Discard(), &resources, params))
+	require.NoError(t, configurePayloadPreProcessingHPA(logr.Discard(), &resources, params))
+
+	payloadHPA := requireResource(t, resources, GVKHPA, PayloadProcessingHPAName(""))
+	payloadMin, _, err := unstructured.NestedInt64(payloadHPA.Object, "spec", "minReplicas")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), payloadMin, "payload-processing needs two endpoints so an ejected one has a peer")
+
+	preHPA := requireResource(t, resources, GVKHPA, PayloadPreProcessingHPAName(""))
+	preMin, _, err := unstructured.NestedInt64(preHPA.Object, "spec", "minReplicas")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), preMin, "the fail-open pre-processor keeps a single endpoint")
+}
