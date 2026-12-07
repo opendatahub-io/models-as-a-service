@@ -48,7 +48,7 @@ const (
 )
 
 // ConditionReason represents a machine-readable reason for a status condition.
-// +kubebuilder:validation:Enum=Reconciled;ReconcileFailed;PartialFailure;Valid;NotFound;GetFailed;Accepted;AcceptedEnforced;NotAccepted;Enforced;NotEnforced;BackendNotReady;ConditionsNotFound;InvalidSpec;Unknown;NotApplicable;NoPairingFound;GovernancePaired;GovernanceGap;GovernanceParentMissing;GovernanceParentTerminating;GovernanceParentFailed;GovernanceParentInactive;GovernanceTenantMismatch;RuntimeHealthy;RuntimeHealthFailure
+// +kubebuilder:validation:Enum=Reconciled;ReconcileFailed;PartialFailure;Valid;NotFound;GetFailed;Accepted;AcceptedEnforced;NotAccepted;Enforced;NotEnforced;BackendNotReady;ConditionsNotFound;InvalidSpec;Unknown;NotApplicable;NoPairingFound;GovernancePaired;GovernanceGap;GovernanceParentMissing;GovernanceParentTerminating;GovernanceTenantMismatch;RuntimeHealthy;RuntimeHealthFailure
 type ConditionReason string
 
 // Reason constants for status conditions and per-item statuses.
@@ -121,13 +121,6 @@ const (
 	// ReasonGovernanceParentTerminating indicates that a governance parent is
 	// terminating.
 	ReasonGovernanceParentTerminating ConditionReason = "GovernanceParentTerminating"
-
-	// ReasonGovernanceParentFailed indicates that a governance parent is failed.
-	ReasonGovernanceParentFailed ConditionReason = "GovernanceParentFailed"
-
-	// ReasonGovernanceParentInactive indicates that a governance parent is not
-	// active for a non-failure lifecycle reason.
-	ReasonGovernanceParentInactive ConditionReason = "GovernanceParentInactive"
 
 	// ReasonGovernanceTenantMismatch indicates that governance parents exist but
 	// do not match the model's tenant.

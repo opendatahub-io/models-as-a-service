@@ -513,6 +513,52 @@ func TestExternalModel_ReadyFollowsRouteAccepted(t *testing.T) {
 	}
 }
 
+// The default AITenant is Pending (TenantConfigNotReady) while its
+// MaasTenantConfig isn't Ready, for example during a maas-api rollout. The
+// AITenant keeps its gateway reference, so the model stays Ready.
+func TestExternalModel_ReadyWhileDefaultAITenantPending(t *testing.T) {
+	ctx := t.Context()
+	const (
+		modelName = "gpt-4o"
+		ns        = "default"
+	)
+	model := newExternalModel(modelName, ns, "openai", "api.openai.com")
+	route := newHTTPRouteWithGateway(modelnaming.ExternalModelResourceName(modelName), ns, testGatewayName, testGatewayNamespace)
+	route.Spec.Hostnames = []gatewayapiv1.Hostname{"maas.example.com"}
+	apimeta.SetStatusCondition(&route.Status.Parents[0].Conditions, metav1.Condition{
+		Type: string(gatewayapiv1.RouteConditionAccepted), Status: metav1.ConditionTrue, Reason: string(gatewayapiv1.RouteReasonAccepted),
+	})
+	sub := newMaaSSubscription("sub1", "admin-ns", "team-a", modelName, 100)
+	sub.Spec.ModelRefs[0].Namespace = ns
+	auth := newMaaSAuthPolicy("auth1", "admin-ns", "team-a", maasv1alpha1.ModelRef{Name: modelName, Namespace: ns})
+	r, c := newTestReconciler(model, newExternalModelCR(modelName, ns, "openai", "api.openai.com"), route, sub, auth)
+	tenant := &maasv1alpha1.AITenant{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(defaultTestAITenant()), tenant); err != nil {
+		t.Fatalf("Get default AITenant: %v", err)
+	}
+	tenant.Status.Phase = "Pending"
+	if err := c.Update(ctx, tenant); err != nil {
+		t.Fatalf("Update default AITenant: %v", err)
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: modelName, Namespace: ns}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	got := &maasv1alpha1.MaaSModelRef{}
+	if err := c.Get(ctx, req.NamespacedName, got); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status.Phase != "Ready" {
+		t.Errorf("Phase = %q, want Ready", got.Status.Phase)
+	}
+	if got.Status.Endpoint != "https://maas.example.com" {
+		t.Errorf("Endpoint = %q, want %q", got.Status.Endpoint, "https://maas.example.com")
+	}
+	assertCondition(t, got.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached,
+		metav1.ConditionTrue, string(maasv1alpha1.ReasonGovernancePaired))
+}
+
 func TestExternalModel_GetModelEndpoint_FromHostnames(t *testing.T) {
 	model := newExternalModel("claude-sonnet", "default", "anthropic", "api.anthropic.com")
 	model.Status.HTTPRouteHostnames = []string{"maas.example.com"}
@@ -599,7 +645,6 @@ func newInferenceExternalModelCR(name, ns, providerRef string) *unstructured.Uns
 // newTestReconcilerWithMapper is newTestReconciler with a REST mapper that knows the
 // inference ExternalModel, so its reads succeed instead of falling back to the legacy kind.
 func newTestReconcilerWithMapper(objects ...client.Object) (*MaaSModelRefReconciler, client.Client) {
-	activateGovernanceObjects(objects)
 	// Include default AITenant for tenant auto-resolution
 	allObjects := append([]client.Object{defaultTestAITenant()}, objects...)
 	inferenceEM := &unstructured.Unstructured{}

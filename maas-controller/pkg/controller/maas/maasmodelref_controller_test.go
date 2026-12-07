@@ -206,7 +206,6 @@ func namedTestAITenant(name, tenantNamespace string) *maasv1alpha1.AITenant {
 // can set its status.
 // A default AITenant is included so auto-resolution from HTTPRoute gateway works.
 func newTestReconciler(objects ...client.Object) (*MaaSModelRefReconciler, client.Client) {
-	activateGovernanceObjects(objects)
 	allObjects := append([]client.Object{defaultTestAITenant()}, objects...)
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -224,21 +223,6 @@ func newTestReconciler(objects ...client.Object) (*MaaSModelRefReconciler, clien
 		GatewayNamespace:  testGatewayNamespace,
 		AITenantNamespace: testAITenantNamespace,
 	}, c
-}
-
-func activateGovernanceObjects(objects []client.Object) {
-	for _, object := range objects {
-		switch governanceObject := object.(type) {
-		case *maasv1alpha1.MaaSSubscription:
-			if governanceObject.Status.Phase == "" {
-				governanceObject.Status.Phase = maasv1alpha1.PhaseActive
-			}
-		case *maasv1alpha1.MaaSAuthPolicy:
-			if governanceObject.Status.Phase == "" {
-				governanceObject.Status.Phase = maasv1alpha1.PhaseActive
-			}
-		}
-	}
 }
 
 type failingModelRefStatusClient struct {
@@ -306,22 +290,19 @@ func (c *refreshingSubscriptionClient) List(
 	list client.ObjectList,
 	opts ...client.ListOption,
 ) error {
-	if _, ok := list.(*maasv1alpha1.MaaSSubscriptionList); !ok {
+	subscriptions, ok := list.(*maasv1alpha1.MaaSSubscriptionList)
+	if !ok {
 		return c.Client.List(ctx, list, opts...)
 	}
 	c.subscriptionLists++
 	if err := c.Client.List(ctx, list, opts...); err != nil {
 		return err
 	}
-	if c.subscriptionLists != 1 {
-		return nil
+	if c.subscriptionLists == 1 {
+		// The subscription is created after the first read.
+		subscriptions.Items = nil
 	}
-	subscription := &maasv1alpha1.MaaSSubscription{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: "tenant-b", Name: "sub1"}, subscription); err != nil {
-		return err
-	}
-	subscription.Status.Phase = maasv1alpha1.PhaseActive
-	return c.Update(ctx, subscription)
+	return nil
 }
 
 func (w *failingModelRefStatusWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
@@ -1417,7 +1398,6 @@ func TestMaaSModelRef_GovernanceRefreshesSubscriptionsAfterPolicyRead(t *testing
 	model.Spec.TenantRef = "tenant-b"
 	subscription := newMaaSSubscription("sub1", "tenant-b", "team-a", model.Name, 100)
 	subscription.Spec.ModelRefs[0].Namespace = model.Namespace
-	subscription.Status.Phase = maasv1alpha1.PhasePending
 	authPolicy := newMaaSAuthPolicy("auth1", "tenant-b", "team-a",
 		maasv1alpha1.ModelRef{Name: model.Name, Namespace: model.Namespace})
 	tenant := namedTestAITenant("tenant-b", "tenant-b")
@@ -1523,7 +1503,7 @@ func TestMaaSModelRef_GovernancePairingMatchesResolvedTenant(t *testing.T) {
 		metav1.ConditionTrue, "GovernancePaired")
 }
 
-func TestMaaSModelRef_GovernanceRequiresActiveParents(t *testing.T) {
+func TestMaaSModelRef_GovernanceReportsUnpairedParents(t *testing.T) {
 	const kind = "_test_governance_active_parents"
 	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
 		return &fakeHandler{
@@ -1641,85 +1621,6 @@ func TestMaaSModelRef_GovernanceRequiresActiveParents(t *testing.T) {
 			wantReason: string(maasv1alpha1.ReasonGovernanceParentTerminating),
 		},
 		{
-			name:                "failed subscription",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				sub.Status.Phase = maasv1alpha1.PhaseFailed
-			},
-			wantReason: string(maasv1alpha1.ReasonGovernanceParentFailed),
-		},
-		{
-			name:                "invalid subscription",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				sub.Status.Phase = maasv1alpha1.PhaseInvalid
-			},
-			wantReason:  string(maasv1alpha1.ReasonInvalidSpec),
-			wantMessage: "Governance parent is invalid",
-		},
-		{
-			name:                "failed auth policy",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(_ *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				auth.Status.Phase = maasv1alpha1.PhaseFailed
-			},
-			wantReason: string(maasv1alpha1.ReasonGovernanceParentFailed),
-		},
-		{
-			name:                "failed auth policy with inactive subscription",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(sub *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				sub.Status.Phase = maasv1alpha1.PhasePending
-				auth.Status.Phase = maasv1alpha1.PhaseFailed
-			},
-			wantReason: string(maasv1alpha1.ReasonGovernanceParentFailed),
-		},
-		{
-			name:                "failed tenant",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(_ *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, tenant *maasv1alpha1.AITenant) {
-				tenant.Status.Phase = "Failed"
-			},
-			wantReason: string(maasv1alpha1.ReasonGovernanceParentFailed),
-		},
-		{
-			name:                "inactive subscription",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				sub.Status.Phase = maasv1alpha1.PhasePending
-			},
-			wantReason: string(maasv1alpha1.ReasonGovernanceParentInactive),
-		},
-		{
-			name:                "inactive auth policy",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(_ *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				auth.Status.Phase = maasv1alpha1.PhasePending
-			},
-			wantReason: string(maasv1alpha1.ReasonGovernanceParentInactive),
-		},
-		{
 			name:                "tenant mismatch",
 			includeSubscription: true,
 			includeAuthPolicy:   true,
@@ -1798,6 +1699,158 @@ func TestMaaSModelRef_GovernanceRequiresActiveParents(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMaaSModelRef_GovernancePairsParentsInAnyPhase(t *testing.T) {
+	const kind = "_test_governance_any_phase"
+	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
+		return &fakeHandler{
+			endpoint: "https://maas.apps.example.com/model", ready: true, routeLookupReady: true,
+		}
+	}
+	defer delete(backendHandlerFactories, kind)
+
+	tests := []struct {
+		name   string
+		modify func(sub *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, tenant *maasv1alpha1.AITenant)
+	}{
+		{
+			name: "subscription not reconciled yet",
+			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
+				sub.Status.Phase = ""
+			},
+		},
+		{
+			name: "pending subscription",
+			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
+				sub.Status.Phase = maasv1alpha1.PhasePending
+			},
+		},
+		{
+			name: "failed subscription",
+			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
+				sub.Status.Phase = maasv1alpha1.PhaseFailed
+			},
+		},
+		{
+			name: "invalid subscription",
+			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
+				sub.Status.Phase = maasv1alpha1.PhaseInvalid
+			},
+		},
+		{
+			name: "auth policy not reconciled yet",
+			modify: func(_ *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
+				auth.Status.Phase = ""
+			},
+		},
+		{
+			name: "pending auth policy",
+			modify: func(_ *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
+				auth.Status.Phase = maasv1alpha1.PhasePending
+			},
+		},
+		{
+			name: "failed auth policy",
+			modify: func(_ *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
+				auth.Status.Phase = maasv1alpha1.PhaseFailed
+			},
+		},
+		{
+			name: "invalid auth policy",
+			modify: func(_ *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
+				auth.Status.Phase = maasv1alpha1.PhaseInvalid
+			},
+		},
+		{
+			name: "pending tenant",
+			modify: func(_ *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, tenant *maasv1alpha1.AITenant) {
+				tenant.Status.Phase = "Pending"
+			},
+		},
+		{
+			name: "failed tenant",
+			modify: func(_ *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, tenant *maasv1alpha1.AITenant) {
+				tenant.Status.Phase = "Failed"
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			model := newMaaSModelRef(
+				"governance-any-phase-"+strings.ReplaceAll(test.name, " ", "-"),
+				"default", kind, "backend")
+			model.Generation = 1
+			model.Finalizers = []string{maasModelFinalizer}
+			model.Spec.TenantRef = "tenant-b"
+			subscription := newMaaSSubscription("sub1", "tenant-b", "team-a", model.Name, 100)
+			subscription.Spec.ModelRefs[0].Namespace = model.Namespace
+			authPolicy := newMaaSAuthPolicy("auth1", "tenant-b", "team-a",
+				maasv1alpha1.ModelRef{Name: model.Name, Namespace: model.Namespace})
+			tenant := namedTestAITenant("tenant-b", "tenant-b")
+			test.modify(subscription, authPolicy, tenant)
+			r, c := newTestReconciler(model, subscription, authPolicy, tenant)
+			request := types.NamespacedName{Namespace: model.Namespace, Name: model.Name}
+
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: request}); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+			updated := &maasv1alpha1.MaaSModelRef{}
+			if err := c.Get(t.Context(), request, updated); err != nil {
+				t.Fatalf("Get model: %v", err)
+			}
+			if updated.Status.Phase != "Ready" ||
+				updated.Status.Endpoint != "https://maas.apps.example.com/model" {
+				t.Fatalf("Status = (%q, %q), want Ready with endpoint",
+					updated.Status.Phase, updated.Status.Endpoint)
+			}
+			assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached,
+				metav1.ConditionTrue, string(maasv1alpha1.ReasonGovernancePaired))
+		})
+	}
+}
+
+// The default AITenant is Pending while the maas-api Deployment rolls out.
+func TestMaaSModelRef_GovernanceIgnoresDefaultAITenantPhase(t *testing.T) {
+	const kind = "_test_governance_default_tenant_phase"
+	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
+		return &fakeHandler{
+			endpoint: "https://maas.apps.example.com/model", ready: true, routeLookupReady: true,
+		}
+	}
+	defer delete(backendHandlerFactories, kind)
+
+	model := newMaaSModelRef("governance-default-tenant-phase", "default", kind, "backend")
+	subscription := newMaaSSubscription("sub1", "admin-ns", "team-a", model.Name, 100)
+	subscription.Spec.ModelRefs[0].Namespace = model.Namespace
+	authPolicy := newMaaSAuthPolicy("auth1", "admin-ns", "team-a",
+		maasv1alpha1.ModelRef{Name: model.Name, Namespace: model.Namespace})
+	r, c := newTestReconciler(model, subscription, authPolicy)
+	tenant := &maasv1alpha1.AITenant{}
+	tenantKey := client.ObjectKey{Name: tenantreconcile.DefaultAITenantName, Namespace: r.AITenantNamespace}
+	if err := c.Get(t.Context(), tenantKey, tenant); err != nil {
+		t.Fatalf("Get default AITenant: %v", err)
+	}
+	tenant.Status.Phase = "Pending"
+	if err := c.Update(t.Context(), tenant); err != nil {
+		t.Fatalf("Update default AITenant: %v", err)
+	}
+	request := types.NamespacedName{Namespace: model.Namespace, Name: model.Name}
+
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: request}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	updated := &maasv1alpha1.MaaSModelRef{}
+	if err := c.Get(t.Context(), request, updated); err != nil {
+		t.Fatalf("Get model: %v", err)
+	}
+	if updated.Status.Phase != "Ready" ||
+		updated.Status.Endpoint != "https://maas.apps.example.com/model" {
+		t.Fatalf("Status = (%q, %q), want Ready with endpoint",
+			updated.Status.Phase, updated.Status.Endpoint)
+	}
+	assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached,
+		metav1.ConditionTrue, string(maasv1alpha1.ReasonGovernancePaired))
 }
 
 func TestMaaSModelRef_GovernanceUsesConfiguredDefaultTenantNamespace(t *testing.T) {
@@ -1883,7 +1936,6 @@ func TestMaaSModelRef_GovernanceFollowsDefaultAITenantTeardown(t *testing.T) {
 	tenant.Finalizers = []string{"maas.example.com/test"}
 	now := metav1.Now()
 	tenant.DeletionTimestamp = &now
-	activateGovernanceObjects([]client.Object{model, subscription, authPolicy})
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(model, subscription, authPolicy, tenant).
@@ -2606,7 +2658,6 @@ func TestReconcile_EndpointOverride(t *testing.T) {
 			sub.Spec.ModelRefs[0].Namespace = "default"
 			auth := newMaaSAuthPolicy("auth1", "admin-ns", "team-a",
 				maasv1alpha1.ModelRef{Name: "test-model", Namespace: "default"})
-			activateGovernanceObjects([]client.Object{sub, auth})
 
 			c := fake.NewClientBuilder().
 				WithScheme(scheme).
@@ -3536,7 +3587,6 @@ func TestMaaSModelRefReconciler_DuplicateReconciliation(t *testing.T) {
 	sub.Spec.ModelRefs[0].Namespace = "default"
 	auth := newMaaSAuthPolicy("auth1", "admin-ns", "team-a",
 		maasv1alpha1.ModelRef{Name: "dup-model", Namespace: "default"})
-	activateGovernanceObjects([]client.Object{sub, auth})
 
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).

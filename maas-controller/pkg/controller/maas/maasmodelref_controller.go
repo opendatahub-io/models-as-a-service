@@ -925,7 +925,7 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 	}
 
 	subscriptionNamespaces := make(map[string]struct{})
-	var terminating, failed, invalid, inactive bool
+	var terminating bool
 	for _, subscription := range subscriptions {
 		matchesTenant, err := r.governanceNamespaceMatchesModelTenant(ctx, subscription.Namespace, model)
 		if err != nil {
@@ -934,20 +934,11 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		if !matchesTenant {
 			continue
 		}
-		if governanceParentPairable(subscription.DeletionTimestamp, subscription.Status.Phase) {
-			subscriptionNamespaces[subscription.Namespace] = struct{}{}
-		}
-		switch governanceParentReason(subscription.DeletionTimestamp, string(subscription.Status.Phase)) {
-		case maasv1alpha1.ReasonGovernanceParentTerminating:
+		if governanceParentTerminating(subscription.DeletionTimestamp, string(subscription.Status.Phase)) {
 			terminating = true
-		case maasv1alpha1.ReasonGovernanceParentFailed:
-			failed = true
-		case maasv1alpha1.ReasonInvalidSpec:
-			invalid = true
-		case maasv1alpha1.ReasonGovernanceParentInactive:
-			inactive = true
-		default:
+			continue
 		}
+		subscriptionNamespaces[subscription.Namespace] = struct{}{}
 	}
 	for _, policy := range policies {
 		matchesTenant, err := r.governanceNamespaceMatchesModelTenant(ctx, policy.Namespace, model)
@@ -957,25 +948,16 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		if !matchesTenant {
 			continue
 		}
-		if governanceParentPairable(policy.DeletionTimestamp, policy.Status.Phase) {
-			if _, paired := subscriptionNamespaces[policy.Namespace]; paired {
-				return governanceEvaluation{
-					attached: true,
-					reason:   maasv1alpha1.ReasonGovernancePaired,
-					message:  "Active or degraded governance pairing found",
-				}, nil
-			}
-		}
-		switch governanceParentReason(policy.DeletionTimestamp, string(policy.Status.Phase)) {
-		case maasv1alpha1.ReasonGovernanceParentTerminating:
+		if governanceParentTerminating(policy.DeletionTimestamp, string(policy.Status.Phase)) {
 			terminating = true
-		case maasv1alpha1.ReasonGovernanceParentFailed:
-			failed = true
-		case maasv1alpha1.ReasonInvalidSpec:
-			invalid = true
-		case maasv1alpha1.ReasonGovernanceParentInactive:
-			inactive = true
-		default:
+			continue
+		}
+		if _, paired := subscriptionNamespaces[policy.Namespace]; paired {
+			return governanceEvaluation{
+				attached: true,
+				reason:   maasv1alpha1.ReasonGovernancePaired,
+				message:  "Governance pairing found",
+			}, nil
 		}
 	}
 
@@ -983,24 +965,6 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		return governanceEvaluation{
 			reason:  maasv1alpha1.ReasonGovernanceParentTerminating,
 			message: governanceReasonMessage(maasv1alpha1.ReasonGovernanceParentTerminating),
-		}, nil
-	}
-	if invalid {
-		return governanceEvaluation{
-			reason:  maasv1alpha1.ReasonInvalidSpec,
-			message: governanceReasonMessage(maasv1alpha1.ReasonInvalidSpec),
-		}, nil
-	}
-	if failed {
-		return governanceEvaluation{
-			reason:  maasv1alpha1.ReasonGovernanceParentFailed,
-			message: governanceReasonMessage(maasv1alpha1.ReasonGovernanceParentFailed),
-		}, nil
-	}
-	if inactive {
-		return governanceEvaluation{
-			reason:  maasv1alpha1.ReasonGovernanceParentInactive,
-			message: governanceReasonMessage(maasv1alpha1.ReasonGovernanceParentInactive),
 		}, nil
 	}
 	if len(subscriptions) == 0 || len(policies) == 0 {
@@ -1015,27 +979,15 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 	}, nil
 }
 
-func governanceParentReason(deletionTimestamp *metav1.Time, phase string) maasv1alpha1.ConditionReason {
-	if deletionTimestamp != nil && !deletionTimestamp.IsZero() {
-		return maasv1alpha1.ReasonGovernanceParentTerminating
-	}
-	switch phase {
-	case "Terminating":
-		return maasv1alpha1.ReasonGovernanceParentTerminating
-	case string(maasv1alpha1.PhaseFailed):
-		return maasv1alpha1.ReasonGovernanceParentFailed
-	case string(maasv1alpha1.PhaseInvalid):
-		return maasv1alpha1.ReasonInvalidSpec
-	case string(maasv1alpha1.PhaseActive):
-		return ""
-	default:
-		return maasv1alpha1.ReasonGovernanceParentInactive
-	}
-}
-
-func governanceParentPairable(deletionTimestamp *metav1.Time, phase maasv1alpha1.Phase) bool {
-	return deletionTimestamp.IsZero() &&
-		(phase == maasv1alpha1.PhaseActive || phase == maasv1alpha1.PhaseDegraded)
+// governanceParentTerminating reports whether a MaaSSubscription,
+// MaaSAuthPolicy or AITenant is being deleted (only an AITenant has a
+// Terminating phase, set by its controller during deletion). Only deletion
+// breaks a pairing:
+// a parent that is Pending or Failed (a gateway AuthPolicy rollout, the legacy
+// AuthPolicy cutover, a transient Kuadrant error) still governs a model that
+// is being served, so hiding the model from /v1/models would be wrong.
+func governanceParentTerminating(deletionTimestamp *metav1.Time, phase string) bool {
+	return !deletionTimestamp.IsZero() || phase == "Terminating"
 }
 
 func governanceReasonMessage(reason maasv1alpha1.ConditionReason) string {
@@ -1044,12 +996,6 @@ func governanceReasonMessage(reason maasv1alpha1.ConditionReason) string {
 		return "No governance parent found"
 	case maasv1alpha1.ReasonGovernanceParentTerminating:
 		return "Governance parent is terminating"
-	case maasv1alpha1.ReasonGovernanceParentFailed:
-		return "Governance parent is failed"
-	case maasv1alpha1.ReasonInvalidSpec:
-		return "Governance parent is invalid"
-	case maasv1alpha1.ReasonGovernanceParentInactive:
-		return "Governance parent is inactive"
 	case maasv1alpha1.ReasonGovernanceTenantMismatch:
 		return "Governance parent does not match the model tenant"
 	default:
@@ -1095,7 +1041,7 @@ func (r *MaaSModelRefReconciler) governanceTenantState(
 		if err != nil {
 			return "", fmt.Errorf("evaluate default AITenant: %w", err)
 		}
-		return governanceParentReason(tenant.DeletionTimestamp, tenant.Status.Phase), nil
+		return governanceTenantReason(tenant.DeletionTimestamp, tenant.Status.Phase), nil
 	}
 
 	var tenants maasv1alpha1.AITenantList
@@ -1107,9 +1053,19 @@ func (r *MaaSModelRefReconciler) governanceTenantState(
 		if tenant.Name != effectiveTenant {
 			continue
 		}
-		return governanceParentReason(tenant.DeletionTimestamp, tenant.Status.Phase), nil
+		return governanceTenantReason(tenant.DeletionTimestamp, tenant.Status.Phase), nil
 	}
 	return maasv1alpha1.ReasonGovernanceParentMissing, nil
+}
+
+// governanceTenantReason ignores the AITenant phase. The tenant is Pending
+// while maas-api rolls out and stays Pending while an IPP migration is
+// blocked, and neither changes whether its models are governed.
+func governanceTenantReason(deletionTimestamp *metav1.Time, phase string) maasv1alpha1.ConditionReason {
+	if governanceParentTerminating(deletionTimestamp, phase) {
+		return maasv1alpha1.ReasonGovernanceParentTerminating
+	}
+	return ""
 }
 
 func (r *MaaSModelRefReconciler) governanceNamespaceMatchesModelTenant(
@@ -1152,9 +1108,7 @@ func (r *MaaSModelRefReconciler) governanceNamespaceMatchesModelTenant(
 			"evaluate AITenants for governance namespace %s: %w", namespace, err)
 	}
 	for _, tenant := range tenants.Items {
-		if !tenant.DeletionTimestamp.IsZero() ||
-			tenant.Status.Phase != "Active" ||
-			tenant.Status.TenantNamespace == "" {
+		if !tenant.DeletionTimestamp.IsZero() || tenant.Status.TenantNamespace == "" {
 			continue
 		}
 		if tenant.Name == effectiveTenant {
@@ -1199,7 +1153,7 @@ func (r *MaaSModelRefReconciler) setGovernanceCondition(
 	if governance.attached {
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = string(maasv1alpha1.ReasonGovernancePaired)
-		cond.Message = "Active or degraded governance pairing found"
+		cond.Message = "Governance pairing found"
 	} else {
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = string(governance.reason)

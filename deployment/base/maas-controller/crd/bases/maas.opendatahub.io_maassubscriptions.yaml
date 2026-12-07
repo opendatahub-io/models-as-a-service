@@ -508,8 +508,6 @@ spec:
                       - GovernanceGap
                       - GovernanceParentMissing
                       - GovernanceParentTerminating
-                      - GovernanceParentFailed
-                      - GovernanceParentInactive
                       - GovernanceTenantMismatch
                       - RuntimeHealthy
                       - RuntimeHealthFailure
@@ -592,8 +590,6 @@ spec:
                       - GovernanceGap
                       - GovernanceParentMissing
                       - GovernanceParentTerminating
-                      - GovernanceParentFailed
-                      - GovernanceParentInactive
                       - GovernanceTenantMismatch
                       - RuntimeHealthy
                       - RuntimeHealthFailure
