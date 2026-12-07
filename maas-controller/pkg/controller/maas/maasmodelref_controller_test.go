@@ -280,31 +280,6 @@ func (c *flakyListClient) List(ctx context.Context, list client.ObjectList, opts
 	return c.Client.List(ctx, list, opts...)
 }
 
-type refreshingSubscriptionClient struct {
-	client.Client
-	subscriptionLists int
-}
-
-func (c *refreshingSubscriptionClient) List(
-	ctx context.Context,
-	list client.ObjectList,
-	opts ...client.ListOption,
-) error {
-	subscriptions, ok := list.(*maasv1alpha1.MaaSSubscriptionList)
-	if !ok {
-		return c.Client.List(ctx, list, opts...)
-	}
-	c.subscriptionLists++
-	if err := c.Client.List(ctx, list, opts...); err != nil {
-		return err
-	}
-	if c.subscriptionLists == 1 {
-		// The subscription is created after the first read.
-		subscriptions.Items = nil
-	}
-	return nil
-}
-
 func (w *failingModelRefStatusWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
 	updated, ok := obj.DeepCopyObject().(client.Object)
 	if !ok {
@@ -1383,44 +1358,6 @@ func TestMaaSModelRef_GovernanceExplicitTenantRefTakesPrecedence(t *testing.T) {
 		metav1.ConditionTrue, "GovernancePaired")
 }
 
-func TestMaaSModelRef_GovernanceRefreshesSubscriptionsAfterPolicyRead(t *testing.T) {
-	const kind = "_test_governance_subscription_refresh"
-	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
-		return &fakeHandler{
-			endpoint: "https://maas.apps.example.com/model", ready: true, routeLookupReady: true,
-		}
-	}
-	defer delete(backendHandlerFactories, kind)
-
-	model := newMaaSModelRef("governance-subscription-refresh", "default", kind, "backend")
-	model.Generation = 1
-	model.Finalizers = []string{maasModelFinalizer}
-	model.Spec.TenantRef = "tenant-b"
-	subscription := newMaaSSubscription("sub1", "tenant-b", "team-a", model.Name, 100)
-	subscription.Spec.ModelRefs[0].Namespace = model.Namespace
-	authPolicy := newMaaSAuthPolicy("auth1", "tenant-b", "team-a",
-		maasv1alpha1.ModelRef{Name: model.Name, Namespace: model.Namespace})
-	tenant := namedTestAITenant("tenant-b", "tenant-b")
-	r, backingClient := newTestReconciler(model, subscription, authPolicy, tenant)
-	r.Client = &refreshingSubscriptionClient{Client: backingClient}
-	request := types.NamespacedName{Namespace: model.Namespace, Name: model.Name}
-
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: request}); err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	updated := &maasv1alpha1.MaaSModelRef{}
-	if err := backingClient.Get(context.Background(), request, updated); err != nil {
-		t.Fatalf("Get model: %v", err)
-	}
-	if updated.Status.Phase != "Ready" ||
-		updated.Status.Endpoint != "https://maas.apps.example.com/model" {
-		t.Fatalf("Status = (%q, %q), want Ready with endpoint",
-			updated.Status.Phase, updated.Status.Endpoint)
-	}
-	assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionGovernanceAttached,
-		metav1.ConditionTrue, "GovernancePaired")
-}
-
 func TestMaaSModelRef_GovernanceRetainsDegradedParentPairing(t *testing.T) {
 	const kind = "_test_governance_degraded_parents"
 	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
@@ -1504,7 +1441,7 @@ func TestMaaSModelRef_GovernancePairingMatchesResolvedTenant(t *testing.T) {
 }
 
 func TestMaaSModelRef_GovernanceReportsUnpairedParents(t *testing.T) {
-	const kind = "_test_governance_active_parents"
+	const kind = "_test_governance_unpaired_parents"
 	backendHandlerFactories[kind] = func(_ *MaaSModelRefReconciler) BackendHandler {
 		return &fakeHandler{
 			endpoint: "https://maas.apps.example.com/model", ready: true, routeLookupReady: true,
@@ -1577,35 +1514,15 @@ func TestMaaSModelRef_GovernanceReportsUnpairedParents(t *testing.T) {
 			wantReason: string(maasv1alpha1.ReasonGovernanceParentTerminating),
 		},
 		{
-			name:                "terminating auth policy",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(_ *maasv1alpha1.MaaSSubscription, auth *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				auth.Status.Phase = "Terminating"
-			},
-			wantReason: string(maasv1alpha1.ReasonGovernanceParentTerminating),
-		},
-		{
-			name:                "terminating subscription with missing policy",
+			name:                "deleting subscription with missing policy",
 			includeSubscription: true,
 			includeAuthPolicy:   false,
 			includeTenant:       true,
 			tenantNamespace:     "tenant-b",
 			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				sub.Status.Phase = "Terminating"
-			},
-			wantReason: string(maasv1alpha1.ReasonGovernanceParentTerminating),
-		},
-		{
-			name:                "terminating subscription",
-			includeSubscription: true,
-			includeAuthPolicy:   true,
-			includeTenant:       true,
-			tenantNamespace:     "tenant-b",
-			modify: func(sub *maasv1alpha1.MaaSSubscription, _ *maasv1alpha1.MaaSAuthPolicy, _ *maasv1alpha1.AITenant) {
-				sub.Status.Phase = "Terminating"
+				now := metav1.Now()
+				sub.Finalizers = []string{"maas.example.com/test"}
+				sub.DeletionTimestamp = &now
 			},
 			wantReason: string(maasv1alpha1.ReasonGovernanceParentTerminating),
 		},
@@ -1647,7 +1564,7 @@ func TestMaaSModelRef_GovernanceReportsUnpairedParents(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			model := newMaaSModelRef(
-				"governance-active-"+strings.ToLower(strings.ReplaceAll(test.name, " ", "-")),
+				"governance-unpaired-"+strings.ToLower(strings.ReplaceAll(test.name, " ", "-")),
 				"default", kind, "backend")
 			model.Generation = 1
 			model.Finalizers = []string{maasModelFinalizer}
@@ -5052,8 +4969,8 @@ func TestGovernanceParentPredicates(t *testing.T) {
 		oldSub := &maasv1alpha1.MaaSSubscription{}
 		newSub := oldSub.DeepCopy()
 		newSub.Status.Phase = maasv1alpha1.PhaseActive
-		if !maaSSubscriptionGovernanceChanged(event.UpdateEvent{ObjectOld: oldSub, ObjectNew: newSub}) {
-			t.Error("expected phase changes to requeue models")
+		if maaSSubscriptionGovernanceChanged(event.UpdateEvent{ObjectOld: oldSub, ObjectNew: newSub}) {
+			t.Error("expected phase changes to be filtered")
 		}
 	})
 
@@ -5089,8 +5006,8 @@ func TestGovernanceParentPredicates(t *testing.T) {
 		oldPolicy := &maasv1alpha1.MaaSAuthPolicy{}
 		newPolicy := oldPolicy.DeepCopy()
 		newPolicy.Status.Phase = maasv1alpha1.PhaseActive
-		if !maaSAuthPolicyGovernanceChanged(event.UpdateEvent{ObjectOld: oldPolicy, ObjectNew: newPolicy}) {
-			t.Error("expected phase changes to requeue models")
+		if maaSAuthPolicyGovernanceChanged(event.UpdateEvent{ObjectOld: oldPolicy, ObjectNew: newPolicy}) {
+			t.Error("expected phase changes to be filtered")
 		}
 	})
 

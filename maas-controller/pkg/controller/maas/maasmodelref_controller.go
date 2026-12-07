@@ -856,18 +856,6 @@ func (r *MaaSModelRefReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return requeueWhileBackendNotReady(runtimeReady), nil
 }
 
-// checkGovernanceAttached returns true if there is at least one active
-// MaaSSubscription AND at least one active MaaSAuthPolicy referencing this model.
-// No admin CR names, namespaces, or UIDs are propagated to status.
-func (r *MaaSModelRefReconciler) checkGovernanceAttached(ctx context.Context, model *maasv1alpha1.MaaSModelRef) bool {
-	sub := r.findAnySubscriptionForModel(ctx, model.Namespace, model.Name)
-	if sub == nil {
-		return false
-	}
-	ap := r.findAnyAuthPolicyForModel(ctx, model.Namespace, model.Name)
-	return ap != nil
-}
-
 type governanceEvaluation struct {
 	attached bool
 	reason   maasv1alpha1.ConditionReason
@@ -905,14 +893,6 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		return governanceEvaluation{}, fmt.Errorf("evaluate MaaSAuthPolicies for model %s/%s: %w",
 			model.Namespace, model.Name, err)
 	}
-	if len(subscriptions) > 0 || len(policies) > 0 {
-		subscriptions, err = findAllSubscriptionsForModelIncludingDeleting(ctx, r.Client, model.Namespace, model.Name)
-		if err != nil {
-			return governanceEvaluation{}, fmt.Errorf("evaluate MaaSSubscriptions for model %s/%s: %w",
-				model.Namespace, model.Name, err)
-		}
-	}
-
 	tenantReason, err := r.governanceTenantState(ctx, model)
 	if err != nil {
 		return governanceEvaluation{}, err
@@ -924,6 +904,10 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		}, nil
 	}
 
+	// Only deletion breaks a pairing. A MaaSSubscription or MaaSAuthPolicy that
+	// is Pending or Failed (a gateway AuthPolicy rollout, the legacy AuthPolicy
+	// cutover, a transient Kuadrant error) still governs a model that is being
+	// served, so hiding the model from /v1/models would be wrong.
 	subscriptionNamespaces := make(map[string]struct{})
 	var terminating bool
 	for _, subscription := range subscriptions {
@@ -934,7 +918,7 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		if !matchesTenant {
 			continue
 		}
-		if governanceParentTerminating(subscription.DeletionTimestamp, string(subscription.Status.Phase)) {
+		if !subscription.DeletionTimestamp.IsZero() {
 			terminating = true
 			continue
 		}
@@ -948,7 +932,7 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 		if !matchesTenant {
 			continue
 		}
-		if governanceParentTerminating(policy.DeletionTimestamp, string(policy.Status.Phase)) {
+		if !policy.DeletionTimestamp.IsZero() {
 			terminating = true
 			continue
 		}
@@ -979,27 +963,14 @@ func (r *MaaSModelRefReconciler) checkGovernanceAttachedReliably(
 	}, nil
 }
 
-// governanceParentTerminating reports whether a MaaSSubscription,
-// MaaSAuthPolicy or AITenant is being deleted (only an AITenant has a
-// Terminating phase, set by its controller during deletion). Only deletion
-// breaks a pairing:
-// a parent that is Pending or Failed (a gateway AuthPolicy rollout, the legacy
-// AuthPolicy cutover, a transient Kuadrant error) still governs a model that
-// is being served, so hiding the model from /v1/models would be wrong.
-func governanceParentTerminating(deletionTimestamp *metav1.Time, phase string) bool {
-	return !deletionTimestamp.IsZero() || phase == "Terminating"
-}
-
 func governanceReasonMessage(reason maasv1alpha1.ConditionReason) string {
 	switch reason {
-	case maasv1alpha1.ReasonGovernanceParentMissing:
-		return "No governance parent found"
 	case maasv1alpha1.ReasonGovernanceParentTerminating:
 		return "Governance parent is terminating"
 	case maasv1alpha1.ReasonGovernanceTenantMismatch:
 		return "Governance parent does not match the model tenant"
 	default:
-		return "No active governance pairing found"
+		return "No governance pairing found"
 	}
 }
 
@@ -1058,11 +1029,12 @@ func (r *MaaSModelRefReconciler) governanceTenantState(
 	return maasv1alpha1.ReasonGovernanceParentMissing, nil
 }
 
-// governanceTenantReason ignores the AITenant phase. The tenant is Pending
-// while maas-api rolls out and stays Pending while an IPP migration is
-// blocked, and neither changes whether its models are governed.
+// governanceTenantReason ignores the AITenant phase except Terminating, which
+// its controller sets during deletion. The tenant is Pending while maas-api
+// rolls out and stays Pending while an IPP migration is blocked, and neither
+// changes whether its models are governed.
 func governanceTenantReason(deletionTimestamp *metav1.Time, phase string) maasv1alpha1.ConditionReason {
-	if governanceParentTerminating(deletionTimestamp, phase) {
+	if !deletionTimestamp.IsZero() || phase == "Terminating" {
 		return maasv1alpha1.ReasonGovernanceParentTerminating
 	}
 	return ""
@@ -1116,30 +1088,6 @@ func (r *MaaSModelRefReconciler) governanceNamespaceMatchesModelTenant(
 		}
 	}
 	return false, nil
-}
-
-func (r *MaaSModelRefReconciler) findAnySubscriptionForModel(ctx context.Context, modelNamespace, modelName string) *maasv1alpha1.MaaSSubscription {
-	subs, err := findAllSubscriptionsForModel(ctx, r.Client, modelNamespace, modelName)
-	if err != nil {
-		return nil
-	}
-	subs = filterSubscriptionsByTenantNamespace(ctx, r.Client, subs, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
-	if len(subs) == 0 {
-		return nil
-	}
-	return &subs[0]
-}
-
-func (r *MaaSModelRefReconciler) findAnyAuthPolicyForModel(ctx context.Context, modelNamespace, modelName string) *maasv1alpha1.MaaSAuthPolicy {
-	policies, err := findAllAuthPoliciesForModel(ctx, r.Client, modelNamespace, modelName)
-	if err != nil {
-		return nil
-	}
-	policies = filterAuthPoliciesByTenantNamespace(ctx, r.Client, policies, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
-	if len(policies) == 0 {
-		return nil
-	}
-	return &policies[0]
 }
 
 func (r *MaaSModelRefReconciler) setGovernanceCondition(
@@ -1676,9 +1624,8 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	c, err := b.
-		// Watch MaaSSubscriptions so we re-reconcile when governance state changes
-		// (spec, status/phase, or deletion). No predicate filter — the reconciler's
-		// equality.Semantic.DeepEqual check gates unnecessary status writes.
+		// Watch MaaSSubscriptions so we re-reconcile when governance state changes:
+		// model references or deletion. The phase doesn't affect governance.
 		Watches(&maasv1alpha1.MaaSSubscription{}, &handler.Funcs{
 			CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 				if sub, ok := e.Object.(*maasv1alpha1.MaaSSubscription); ok {
@@ -2453,8 +2400,7 @@ func maaSSubscriptionGovernanceChanged(e event.UpdateEvent) bool {
 		return true
 	}
 	return !equality.Semantic.DeepEqual(oldSub.Spec.ModelRefs, newSub.Spec.ModelRefs) ||
-		!equality.Semantic.DeepEqual(oldSub.DeletionTimestamp, newSub.DeletionTimestamp) ||
-		oldSub.Status.Phase != newSub.Status.Phase
+		!equality.Semantic.DeepEqual(oldSub.DeletionTimestamp, newSub.DeletionTimestamp)
 }
 
 func maaSAuthPolicyGovernanceChanged(e event.UpdateEvent) bool {
@@ -2464,8 +2410,7 @@ func maaSAuthPolicyGovernanceChanged(e event.UpdateEvent) bool {
 		return true
 	}
 	return !equality.Semantic.DeepEqual(oldPolicy.Spec.ModelRefs, newPolicy.Spec.ModelRefs) ||
-		!equality.Semantic.DeepEqual(oldPolicy.DeletionTimestamp, newPolicy.DeletionTimestamp) ||
-		oldPolicy.Status.Phase != newPolicy.Status.Phase
+		!equality.Semantic.DeepEqual(oldPolicy.DeletionTimestamp, newPolicy.DeletionTimestamp)
 }
 
 // mapAITenantToMaaSModelRefs returns reconcile requests for MaaSModelRefs that

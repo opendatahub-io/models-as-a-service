@@ -910,7 +910,7 @@ func TestOpenShiftRouteLookupFailureSignalsRecovery(t *testing.T) {
 	wantConditions[1].Status = metav1.ConditionTrue
 	wantConditions[1].Reason = string(maasv1alpha1.ReasonRuntimeHealthy)
 	wantConditions[1].Message = "Backend is healthy"
-	wantConditions[2].Message = "Active governance pairing found"
+	wantConditions[2].Message = "Governance pairing found"
 	llmisvc := newReadyLLMISvc("ready-provider", "default", []duckv1.Addressable{{
 		Name: strPtr("gateway-external"),
 		URL:  mustParseURL("https://maas-default-gateway.openshift-ingress.svc.cluster.local"),
