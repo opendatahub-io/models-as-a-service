@@ -30,11 +30,14 @@ const (
 	// defaultHandoverDrain and maxHandoverDrain bound how long IPP runs after the gateway left it.
 	defaultHandoverDrain = 2 * time.Minute
 	maxHandoverDrain     = 30 * time.Minute
-	// handoverPollInterval paces the waits that no watched object ends: the EnvoyFilter takeover
-	// and the IPP pods terminating. The waits for ai-gateway-controller's annotations end with
-	// its write, which the tenant config watch admits.
+	// handoverPollInterval paces the wait for the IPP pods to terminate after the drain, which
+	// no watched object ends. The other waits end with an annotation write on the tenant config,
+	// which its watch admits: ai-gateway-controller's answer, and the praxis-standby value it
+	// writes right after it has taken the EnvoyFilter over. Those waits leave the tenant pending,
+	// and the tenant controller reconciles a pending tenant again on its own interval, so a
+	// write that is missed delays them and does not end them.
 	handoverPollInterval = 5 * time.Second
-	// stalledPollInterval paces the same waits once they have taken longer than they should.
+	// stalledPollInterval paces the same wait once it has taken longer than it should.
 	stalledPollInterval = time.Minute
 )
 
@@ -82,14 +85,6 @@ func (s handoverState) stalledHint(gatewayNamespace string) string {
 	}
 	return fmt.Sprintf(". The handover has taken more than %s: check the Praxis ExtProc Deployments in namespace %s and the ai-gateway-controller logs",
 		handoverStalledAfter, gatewayNamespace)
-}
-
-// pollInterval is how soon a wait that no watched object ends looks again.
-func (s handoverState) pollInterval() time.Duration {
-	if s.elapsed() < handoverStalledAfter {
-		return handoverPollInterval
-	}
-	return stalledPollInterval
 }
 
 func handoverInProgress(tenant client.Object) bool {
@@ -157,11 +152,11 @@ func endHandover(ctx context.Context, c client.Client, tenant client.Object) err
 
 // staleTenantOutcome is the pending outcome of a pass whose cached tenant predates a status
 // write. Acting on it would block the migration, delete IPP or overwrite the status on behalf
-// of a state that is already over.
+// of a state that is already over. The write reaches the cache as an annotation change, which
+// starts the next pass.
 func staleTenantOutcome() payloadProcessingSwitchOutcome {
 	return payloadProcessingSwitchOutcome{
 		handoverDetail: "waiting to observe the latest payload-processing status",
-		retryAfter:     handoverPollInterval,
 	}
 }
 
@@ -260,9 +255,9 @@ func beginHandover(
 			return outcome, false, err
 		}
 		if !fellBack {
-			late := waiting("waiting to observe ai-gateway-controller's answer to the handover request")
-			late.retryAfter = handoverPollInterval
-			return late, false, nil
+			// The answer, or a switch back to IPP, is an annotation write, which starts the
+			// next pass.
+			return waiting("waiting to observe the change to the tenant config that arrived as the handover request timed out"), false, nil
 		}
 		log.Info("ai-gateway-controller did not answer the handover request; deleting the legacy IPP before Praxis starts",
 			"waited", handoverAckTimeout.String())
@@ -270,10 +265,16 @@ func beginHandover(
 	case PraxisStandbyReady:
 		// The writers stop before the status invites ai-gateway-controller's ExternalModel
 		// reconciler in, so the two never write the same routes and status.
-		if err := revokeIPPWriters(ctx, c, *params, cfgUID, log); err != nil {
+		stopped, err := revokeIPPWriters(ctx, c, apiReader, *params, cfgUID, log)
+		if err != nil {
 			return outcome, false, err
 		}
-		err := patchTenantAnnotations(ctx, c, tenant, func(annotations map[string]string) {
+		if !stopped {
+			return waiting(fmt.Sprintf("the Praxis standby is ready, but ClusterRoleBinding %s still grants the IPP controllers their writes, "+
+				"and maas-controller removes only a binding it manages: delete it to continue the handover",
+				PayloadProcessingReaderClusterRoleBindingNameForTenant(params.TenantIdentifier))), false, nil
+		}
+		err = patchTenantAnnotations(ctx, c, tenant, func(annotations map[string]string) {
 			annotations[AnnotationPayloadProcessingStatus] = PayloadProcessingStatusCleanupComplete
 		})
 		if err != nil {
@@ -291,12 +292,14 @@ func beginHandover(
 // deleting IPP then would open the gap the standby exists to close. The write therefore names
 // the version of the tenant config it has just read from the API server: if the answer is in
 // it, or lands before the write, nothing is recorded and the next pass acts on the answer.
+// The same holds for a switch back to IPP that this pass has not seen: IPP is what the tenant
+// then runs on.
 func fallBackUnlessAnswered(ctx context.Context, c client.Client, apiReader client.Reader, tenant client.Object) (bool, error) {
 	latest := &maasv1alpha1.MaasTenantConfig{}
 	if err := apiReader.Get(ctx, client.ObjectKeyFromObject(tenant), latest); err != nil {
 		return false, fmt.Errorf("read tenant config before the handover fallback: %w", err)
 	}
-	if state := readHandover(latest.GetAnnotations()); state.phase != PayloadProcessingHandoverRequested || state.standby != "" {
+	if state := readHandover(latest.GetAnnotations()); state.phase != PayloadProcessingHandoverRequested || state.standby != "" || !resolveSkipIPP(latest) {
 		return false, nil
 	}
 	base := latest.DeepCopy()
@@ -312,11 +315,14 @@ func fallBackUnlessAnswered(ctx context.Context, c client.Client, apiReader clie
 	return true, nil
 }
 
+// waitingForTakeover is the pending outcome until ai-gateway-controller has applied the tenant's
+// EnvoyFilter over maas-controller's. It asks for no retry: ai-gateway-controller writes the
+// next praxis-standby value right after that apply, and the annotation write starts the pass
+// that finds its field manager on the EnvoyFilter.
 func waitingForTakeover(state handoverState, gatewayNamespace string) payloadProcessingSwitchOutcome {
 	return payloadProcessingSwitchOutcome{
 		handoverDetail: "the Praxis standby is ready; waiting for ai-gateway-controller to move the gateway to it. " +
 			"The legacy IPP keeps serving, and its controllers are stopped" + state.stalledHint(gatewayNamespace),
-		retryAfter: state.pollInterval(),
 	}
 }
 
@@ -398,12 +404,19 @@ func continueHandover(
 
 // revokeIPPWriters deletes the tenant's payload-processing-reader ClusterRoleBinding, the only
 // grant the IPP controllers write HTTPRoutes, provider transport and ExternalModel status
-// through. The pods keep running and keep answering ext_proc calls from what they hold.
-func revokeIPPWriters(ctx context.Context, c client.Client, params PlatformParams, cfgUID types.UID, log logr.Logger) error {
-	return deleteIPPResourceIfManaged(ctx, c, ippResourceRef{
-		gvk:  GVKClusterRoleBinding,
-		name: PayloadProcessingReaderClusterRoleBindingNameForTenant(params.TenantIdentifier),
-	}, cfgUID, log)
+// through. The pods keep running and keep answering ext_proc calls from what they hold. It
+// reports whether the binding is gone: one that maas-controller does not manage is left where
+// it is, and the IPP controllers keep their grant.
+func revokeIPPWriters(ctx context.Context, c client.Client, reader client.Reader, params PlatformParams, cfgUID types.UID, log logr.Logger) (bool, error) {
+	name := PayloadProcessingReaderClusterRoleBindingNameForTenant(params.TenantIdentifier)
+	if err := deleteIPPResourceIfManaged(ctx, c, ippResourceRef{gvk: GVKClusterRoleBinding, name: name}, cfgUID, log); err != nil {
+		return false, err
+	}
+	binding, err := liveIPPObject(ctx, reader, GVKClusterRoleBinding, "", name)
+	if err != nil {
+		return false, err
+	}
+	return binding == nil, nil
 }
 
 // restoreIPPWriters returns the tenant's payload-processing-reader ClusterRoleBinding for the

@@ -233,7 +233,7 @@ func TestHandoverKeepsIPPWhenTheAnswerArrivesAsTheRequestTimesOut(t *testing.T) 
 	keepsIPP := func(t *testing.T, f *handoverFixture, outcome payloadProcessingSwitchOutcome) {
 		t.Helper()
 		assert.True(t, outcome.keepLegacyEnvoyFilter)
-		assert.Equal(t, handoverPollInterval, outcome.retryAfter)
+		assert.Zero(t, outcome.retryAfter, "the answer is an annotation write, which starts the next pass")
 		assert.True(t, f.ippDeploymentExists())
 		stored := f.stored()
 		assert.Equal(t, PayloadProcessingHandoverRequested, stored.Annotations[AnnotationPayloadProcessingHandover])
@@ -307,6 +307,23 @@ func TestHandoverStopsWritersOnceStandbyIsReady(t *testing.T) {
 	assert.Equal(t, PayloadProcessingHandoverRequested, stored.Annotations[AnnotationPayloadProcessingHandover])
 }
 
+// A reader binding that maas-controller does not manage is not deleted, so the IPP controllers
+// keep their grant. The status must not tell ai-gateway-controller that they have stopped.
+func TestHandoverWaitsWhileTheIPPWritersKeepTheirGrant(t *testing.T) {
+	binding := unstructuredIPPObject(GVKClusterRoleBinding, "", PayloadProcessingReaderClusterRoleBindingNameForTenant(handoverTenantName), nil)
+	f := newHandoverFixture(t, requestedAt(handoverStart, PraxisStandbyReady), time.Minute, binding)
+
+	outcome := f.reconcile()
+
+	assert.Contains(t, outcome.handoverDetail, "ClusterRoleBinding "+binding.GetName())
+	assert.True(t, outcome.keepLegacyEnvoyFilter, "IPP serves with its own EnvoyFilter until the handover goes on")
+	assert.True(t, f.exists(GVKClusterRoleBinding, "", binding.GetName()), "a binding maas-controller does not manage is left alone")
+	assert.True(t, f.ippDeploymentExists())
+	stored := f.stored()
+	assert.Empty(t, stored.Annotations[AnnotationPayloadProcessingStatus], "the IPP writers still hold their grant")
+	assert.Equal(t, PayloadProcessingHandoverRequested, stored.Annotations[AnnotationPayloadProcessingHandover])
+}
+
 func TestHandoverWaitsForTheTakeoverBeforeTheStatusIsClaimed(t *testing.T) {
 	annotations := requestedAt(handoverStart, PraxisStandbyReady)
 	annotations[AnnotationPayloadProcessingStatus] = PayloadProcessingStatusCleanupComplete
@@ -316,7 +333,7 @@ func TestHandoverWaitsForTheTakeoverBeforeTheStatusIsClaimed(t *testing.T) {
 	outcome := f.reconcile()
 
 	assert.Contains(t, outcome.handoverDetail, "waiting for ai-gateway-controller to move the gateway")
-	assert.Equal(t, handoverPollInterval, outcome.retryAfter, "no watched object reports the EnvoyFilter takeover")
+	assert.Zero(t, outcome.retryAfter, "ai-gateway-controller's praxis-standby write after the takeover starts the next pass")
 	assert.True(t, f.ippDeploymentExists(), "during a handover cleanup-complete does not mean IPP is gone")
 	assert.Equal(t, PayloadProcessingHandoverRequested, f.stored().Annotations[AnnotationPayloadProcessingHandover])
 }
@@ -361,7 +378,6 @@ func TestHandoverWarnsWhenTheTakeoverDoesNotCome(t *testing.T) {
 	assert.Contains(t, outcome.handoverDetail, "waiting for ai-gateway-controller to move the gateway")
 	assert.True(t, f.ippDeploymentExists())
 	assert.Contains(t, outcome.pendingWith(""), "check the Praxis ExtProc Deployments in namespace "+handoverGatewayNS)
-	assert.Equal(t, stalledPollInterval, outcome.retryAfter, "a stalled takeover is looked for less often")
 }
 
 func TestHandoverStartsDrainAfterTakeover(t *testing.T) {
@@ -524,6 +540,25 @@ func TestHandoverDrainAnnotation(t *testing.T) {
 	}
 }
 
+// The tenant can be switched back to IPP after the pass read it. The fallback would then delete
+// the IPP the tenant is going back to.
+func TestHandoverKeepsIPPWhenTheTenantSwitchesBackAsTheRequestTimesOut(t *testing.T) {
+	f := newHandoverFixture(t, requestedAt(handoverStart, ""), handoverAckTimeout)
+	cached := f.stored()
+	live := f.stored()
+	live.Annotations[AnnotationPayloadProcessingType] = PayloadProcessingTypeIPP
+	require.NoError(t, f.cl.Update(context.Background(), live))
+
+	outcome, err := reconcilePayloadProcessingSwitch(context.Background(), f.cl, f.cl, cached, &f.params, f.config, logr.Discard())
+
+	require.NoError(t, err)
+	assert.True(t, outcome.keepLegacyEnvoyFilter)
+	assert.True(t, f.ippDeploymentExists(), "the fallback must not delete the IPP the tenant is going back to")
+	stored := f.stored()
+	assert.Equal(t, PayloadProcessingHandoverRequested, stored.Annotations[AnnotationPayloadProcessingHandover], "no fallback is recorded")
+	assert.Empty(t, stored.Annotations[AnnotationPayloadProcessingStatus])
+}
+
 func TestHandoverIgnoresStatusTheCacheHasNotSeen(t *testing.T) {
 	f := newHandoverFixture(t, requestedAt(handoverStart, PraxisStandbyReady), handoverAckTimeout)
 	cached := f.stored()
@@ -535,6 +570,7 @@ func TestHandoverIgnoresStatusTheCacheHasNotSeen(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.NotEmpty(t, outcome.handoverDetail)
+	assert.Zero(t, outcome.retryAfter, "the status write reaches the cache as an annotation change, which starts the next pass")
 	assert.True(t, f.ippDeploymentExists(), "a stale tenant must not delete IPP")
 	assert.Equal(t, PayloadProcessingStatusSteady, f.stored().Annotations[AnnotationPayloadProcessingStatus],
 		"a stale tenant must not overwrite the status ai-gateway-controller claimed")
@@ -648,7 +684,7 @@ func TestRunPlatformKeepsLegacyEnvoyFilterDuringHandover(t *testing.T) {
 
 		assert.True(t, result.DeploymentPending)
 		assert.Contains(t, result.Detail, "waiting for ai-gateway-controller to move the gateway")
-		assert.Equal(t, handoverPollInterval, result.RetryAfter, "the takeover is polled for")
+		assert.Zero(t, result.RetryAfter, "the takeover ends with an annotation write, so it is not polled for")
 		assert.NotContains(t, applied, legacyEnvoyFilter, "applying it again would undo the takeover")
 	})
 }
