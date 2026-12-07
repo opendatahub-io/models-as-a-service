@@ -426,10 +426,10 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(batchRouteChanged()),
 		).
 		// Tenants that share a Batch API route report it when their creation limits
-		// differ, so a change of one tenant's limit reaches the others.
+		// differ, so a change of one tenant's limit reaches the others on such a route.
 		Watches(
 			&maasv1alpha1.MaasTenantConfig{},
-			handler.EnqueueRequestsFromMapFunc(r.mapMaasTenantConfigToOthers),
+			handler.EnqueueRequestsFromMapFunc(r.mapMaasTenantConfigToRouteSharers),
 			builder.WithPredicates(batchCreationRateChanged()),
 		)
 
@@ -539,18 +539,43 @@ func batchCreationRateChanged() predicate.Predicate {
 	}
 }
 
-// mapMaasTenantConfigToOthers maps a tenant to every other tenant. Which of them share a
-// Batch API route with it is decided in their reconcile.
-func (r *TenantReconciler) mapMaasTenantConfigToOthers(ctx context.Context, obj client.Object) []reconcile.Request {
-	var tenants maasv1alpha1.MaasTenantConfigList
-	if err := r.List(ctx, &tenants); err != nil {
-		oteljson.FromContext(ctx).Error(err, "failed to list MaasTenantConfigs for a batch creation limit change")
+// mapMaasTenantConfigToRouteSharers maps a tenant to the other tenants on a shared Batch
+// API route: one that more than one Gateway accepted, or whose Gateway more than one
+// tenant uses. Only those tenants report another tenant's limit, so without such a route
+// a tenant event reconciles no other tenant. Whether the limits differ is decided in
+// their reconcile.
+//
+// The Gateways are counted as well as the tenants because a deleted tenant may no longer
+// resolve to its Gateway, and the tenant it shared the route with still has to drop its
+// warning.
+func (r *TenantReconciler) mapMaasTenantConfigToRouteSharers(ctx context.Context, obj client.Object) []reconcile.Request {
+	var routes gatewayapiv1.HTTPRouteList
+	if err := r.List(ctx, &routes); err != nil {
+		oteljson.FromContext(ctx).Error(err, "failed to list HTTPRoutes for a batch creation limit change")
 		return nil
 	}
 	var requests []reconcile.Request
-	for i := range tenants.Items {
-		if tenants.Items[i].Namespace != obj.GetNamespace() {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&tenants.Items[i])})
+	for i := range routes.Items {
+		route := &routes.Items[i]
+		if !isBatchRoute(route) {
+			continue
+		}
+		gateways := acceptedRouteParents(route)
+		var tenants []reconcile.Request
+		for gateway := range gateways {
+			for _, request := range r.maasTenantConfigsForGateway(ctx, gateway) {
+				if !slices.Contains(tenants, request) {
+					tenants = append(tenants, request)
+				}
+			}
+		}
+		if gateways.Len() < 2 && len(tenants) < 2 {
+			continue
+		}
+		for _, request := range tenants {
+			if request.Namespace != obj.GetNamespace() && !slices.Contains(requests, request) {
+				requests = append(requests, request)
+			}
 		}
 	}
 	return requests

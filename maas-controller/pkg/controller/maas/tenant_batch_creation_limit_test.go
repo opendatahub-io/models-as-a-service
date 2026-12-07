@@ -523,18 +523,114 @@ func TestBatchCreationRateChanged(t *testing.T) {
 	g.Expect(p.Update(event.UpdateEvent{ObjectOld: raised, ObjectNew: raised.DeepCopy()})).To(BeFalse())
 }
 
-func TestMapMaasTenantConfigToOthers(t *testing.T) {
-	g := NewWithT(t)
-	changed := batchTestTenant(nil)
-	redteam := batchTestTenant(nil)
-	redteam.Namespace = "ai-tenant-redteam"
-	blueteam := batchTestTenant(nil)
-	blueteam.Namespace = "ai-tenant-blueteam"
-	cl := fake.NewClientBuilder().WithScheme(batchTestScheme(t)).WithObjects(changed, redteam, blueteam).Build()
-	r := &TenantReconciler{Client: cl, TenantNamespace: batchTestTenantNamespace}
+// A tenant event reaches the other tenants on a shared Batch API route, and no tenant when
+// no route is shared.
+func TestMapMaasTenantConfigToRouteSharers(t *testing.T) {
+	ctx := context.Background()
+	aiTenant := func(name string) *maasv1alpha1.AITenant {
+		return &maasv1alpha1.AITenant{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: tenantreconcile.DefaultAITenantNamespace},
+			Status: maasv1alpha1.AITenantStatus{
+				GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: testTenantGatewayNamespace, Name: name + "-gateway"},
+			},
+		}
+	}
+	tenant := func(name string) *maasv1alpha1.MaasTenantConfig {
+		config := batchTestTenant(nil)
+		config.Namespace = tenantreconcile.TenantNamespaceForAITenant(name, batchTestTenantNamespace)
+		return config
+	}
+	request := func(config *maasv1alpha1.MaasTenantConfig) reconcile.Request {
+		return reconcile.Request{NamespacedName: client.ObjectKeyFromObject(config)}
+	}
+	// routeOn is a route the named Gateways accepted.
+	routeOn := func(route *gatewayapiv1.HTTPRoute, gateways ...string) *gatewayapiv1.HTTPRoute {
+		route.Spec.ParentRefs = nil
+		for _, gateway := range gateways {
+			route.Spec.ParentRefs = append(route.Spec.ParentRefs, gatewayParentRef(gateway))
+		}
+		setRouteAccepted(route, metav1.ConditionTrue)
+		return route
+	}
+	defaultTenant, redteam := batchTestTenant(nil), tenant("redteam")
+	const redteamGateway, blueteamGateway = "redteam-gateway", "blueteam-gateway"
+	shared := func() *gatewayapiv1.HTTPRoute {
+		return routeOn(batchGatewayRoute("batch-api", "shared"), testTenantGatewayName, redteamGateway)
+	}
+	notAccepted := shared()
+	notAccepted.Status.Parents[1].Conditions[0].Status = metav1.ConditionFalse
 
-	g.Expect(r.mapMaasTenantConfigToOthers(context.Background(), changed)).To(ConsistOf(
-		reconcile.Request{NamespacedName: client.ObjectKeyFromObject(redteam)},
-		reconcile.Request{NamespacedName: client.ObjectKeyFromObject(blueteam)},
-	))
+	for _, tc := range []struct {
+		name      string
+		aiTenants []string
+		routes    []*gatewayapiv1.HTTPRoute
+		changed   *maasv1alpha1.MaasTenantConfig
+		want      []reconcile.Request
+	}{
+		{
+			name:      "a batch route for each tenant",
+			aiTenants: []string{"redteam", "blueteam"},
+			routes: []*gatewayapiv1.HTTPRoute{
+				batchGatewayRoute("batch-api", "batch-gateway-apiserver"),
+				routeOn(batchGatewayRoute("redteam-batch", "batch-gateway-apiserver"), redteamGateway),
+				routeOn(batchGatewayRoute("blueteam-batch", "batch-gateway-apiserver"), blueteamGateway),
+			},
+			changed: redteam,
+		},
+		{
+			name:      "the shared route's other tenant, not the tenant with a route of its own",
+			aiTenants: []string{"redteam", "blueteam"},
+			routes: []*gatewayapiv1.HTTPRoute{
+				shared(),
+				routeOn(batchGatewayRoute("blueteam-batch", "batch-gateway-apiserver"), blueteamGateway),
+			},
+			changed: redteam,
+			want:    []reconcile.Request{request(defaultTenant)},
+		},
+		{
+			name:      "the changed tenant is not mapped to itself",
+			aiTenants: []string{"redteam"},
+			routes:    []*gatewayapiv1.HTTPRoute{shared()},
+			changed:   defaultTenant,
+			want:      []reconcile.Request{request(redteam)},
+		},
+		{
+			name:      "a deleted tenant that no longer resolves to its Gateway",
+			aiTenants: nil,
+			routes:    []*gatewayapiv1.HTTPRoute{shared()},
+			changed:   redteam,
+			want:      []reconcile.Request{request(defaultTenant)},
+		},
+		{
+			name:      "the other Gateway did not accept the route",
+			aiTenants: []string{"redteam"},
+			routes:    []*gatewayapiv1.HTTPRoute{notAccepted},
+			changed:   redteam,
+		},
+		{
+			name:      "a model route on two Gateways",
+			aiTenants: []string{"redteam"},
+			routes: []*gatewayapiv1.HTTPRoute{routeOn(
+				batchTestRoute("llm", "model-a", pathMatch(gatewayapiv1.PathMatchPathPrefix, "/llm/model-a"), modelHeaderMatch()),
+				testTenantGatewayName, redteamGateway)},
+			changed: redteam,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			builder := fake.NewClientBuilder().WithScheme(batchTestScheme(t))
+			for _, name := range tc.aiTenants {
+				builder = builder.WithObjects(aiTenant(name)).WithStatusSubresource(aiTenant(name))
+			}
+			for _, route := range tc.routes {
+				builder = builder.WithObjects(route)
+			}
+			r := &TenantReconciler{
+				Client: builder.Build(), TenantNamespace: batchTestTenantNamespace,
+				GatewayName: testTenantGatewayName, GatewayNamespace: testTenantGatewayNamespace,
+			}
+
+			g.Expect(r.mapMaasTenantConfigToRouteSharers(ctx, tc.changed)).To(ConsistOf(tc.want))
+		})
+	}
 }
