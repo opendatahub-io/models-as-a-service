@@ -567,7 +567,7 @@ func TestMaaSSubscriptionReconciler_DuplicateNameIsolation(t *testing.T) {
 	ids := []string{idA, idB}
 	sort.Strings(ids)
 	expectedPred := `(auth.identity.selected_subscription_id == "` + ids[0] + `" || ` +
-		`auth.identity.selected_subscription_id == "` + ids[1] + `") && !request.path.endsWith("/v1/models")`
+		`auth.identity.selected_subscription_id == "` + ids[1] + `") && !(request.method == "GET" && request.url_path.endsWith("/v1/models"))`
 	if pred != expectedPred {
 		t.Errorf("grouped predicate = %q, want %q", pred, expectedPred)
 	}

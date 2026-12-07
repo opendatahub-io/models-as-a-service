@@ -690,6 +690,8 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 				"x-maas-subscription": "gold",
 			},
 			wantNoHeaders: []string{"x-maas-subscription-rate-limit-id", "x-maas-cost-center"},
+			// Creating a job or a file publishes the identity the batch creation limit counts on.
+			wantRateLimitIdentity: true,
 		},
 		{
 			name:        "TokenReview identity on a batch path",
@@ -700,6 +702,7 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 				"x-maas-username": "system:serviceaccount:ns:sa",
 				"x-maas-group":    `["system:authenticated","dev"]`,
 			},
+			wantRateLimitIdentity: true,
 		},
 		{
 			name:        "OIDC identity on a batch path",
