@@ -140,15 +140,25 @@ Verify the MaaSSubscription is active (TokenRateLimitPolicy created and enforced
 # List generated TokenRateLimitPolicy (may take a moment for controller to reconcile)
 kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/model=${MODEL_NAME}-ref
 
-# Wait for TokenRateLimitPolicy to be enforced (re-run if the controller has not reconciled yet)
+# Wait for this model's TokenRateLimitPolicy to be accepted by the controller, then
+# confirm that some policy targeting the same HTTPRoute is enforced at the gateway. On
+# a shared route (see the note below) the enforced policy may be a sibling's, with this
+# one Accepted but Overridden — that is benign, so do not wait for Enforced on it.
+# (kubectl wait cannot check the route-wide Enforced condition: overridden policies are
+# never Enforced, so check with jq instead — re-run until it prints true.)
 TRLP=$(kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/model=${MODEL_NAME}-ref -o jsonpath='{.items[0].metadata.name}')
-[[ -n "$TRLP" ]] && kubectl wait --for=condition=Enforced=true tokenratelimitpolicy/${TRLP} -n ${MODEL_NS} --timeout=120s
+[[ -n "$TRLP" ]] && kubectl wait --for=condition=Accepted=true tokenratelimitpolicy/${TRLP} -n ${MODEL_NS} --timeout=120s
+ROUTE=$(kubectl get tokenratelimitpolicy ${TRLP} -n ${MODEL_NS} -o jsonpath='{.spec.targetRef.name}')
+kubectl get tokenratelimitpolicy -n ${MODEL_NS} -o json | jq --arg route "${ROUTE}" \
+  '[.items[] | select(.spec.targetRef.name == $route) | .status.conditions[]? | select(.type == "Enforced" and .status == "True")] | length > 0' 
 ```
 
-!!! warning "Multiple model references on one HTTPRoute"
-    More than one **MaaSModelRef** on the same route can break independent per-subscription limits. Only one **TokenRateLimitPolicy** is fully effective at the gateway. For **MaaSSubscription** readiness, the controller checks each TRLP's **`Accepted`** condition; Kuadrant may still show **`Enforced`** and **`Overridden`** (or similar **`reason`**) when policies conflict on one route.
+!!! note "Multiple model references on one HTTPRoute"
+    When more than one **MaaSModelRef** resolves to the same **HTTPRoute** (for example, per-tenant model refs for one shared model), the controller still creates one **TokenRateLimitPolicy** per model ref, but every policy on that route carries the limit groups of **all** model refs on it. Per-subscription limits therefore stay independent regardless of which policy the gateway enforces (RHAI-135613).
     
-    **Detection:**
+    Kuadrant applies only one **TokenRateLimitPolicy** per route (oldest wins, ties by name), so the other policies on the route can show an **`Enforced`** condition with reason **`Overridden`** (or similar). That is expected and benign: the enforced policy carries the same limits as the overridden ones. For **MaaSSubscription** readiness, the controller checks each TRLP's **`Accepted`** condition.
+    
+    **Inspection:**
     
     List TRLPs that target an HTTPRoute, then inspect **`Accepted`** (controller readiness) and **`Enforced`** (gateway application):
     
@@ -172,17 +182,7 @@ TRLP=$(kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/mo
         ] | @tsv'
     ```
     
-    **How to recognize it:** Several TRLPs share the same `spec.targetRef.name`. Compare **`Accepted`** (what the MaaS controller uses for subscription readiness) and **`Enforced`** / **`reason`** (for example **`Overridden`**) on each policy—one route may show one TRLP fully effective and others superseded.
-    
-    **Workarounds:**
-    
-    - **Dedicated routes per model** — Deploy each model with its own HTTPRoute to ensure independent rate limiting
-    - **Shared subscription design** — If models share an **HTTPRoute**, use **one** **MaaSSubscription** that lists every **MaaSModelRef** on that route so you are not applying **different** subscription limits to the same route. The controller may still create **one TRLP per model ref**; **prefer dedicated routes** when each subscription must enforce limits independently until **Tracking** below ships.
-    - **Shared route limitations** — If **multiple** **MaaSModelRef** resources target the **same** **HTTPRoute**, you still get **multiple TRLPs**; grouping models on shared routes does **not** avoid this limitation. This pattern is **only** appropriate when **every** model on the route is meant to share **one** **MaaSSubscription** (and access policy)—**not** when different teams or subscriptions each register their own model refs on one route. If you need **separate** subscriptions with **separate** limits on the same route, use **dedicated routes per model**.
-    
-    **Status:** This limitation **remains in Models-as-a-Service v3.4**. The fix requiring merge strategy support for TokenRateLimitPolicy is not included. Plan your model deployment topology accordingly.
-    
-    **Tracking:** [opendatahub-io/models-as-a-service#585](https://github.com/opendatahub-io/models-as-a-service/pull/585) proposes the controller change for coexisting token rate limit policies on a shared route.
+    **How to interpret it:** Several TRLPs sharing the same `spec.targetRef.name` is expected on a shared route. `Overridden` on the younger policies is benign; every policy on the route lists the same subscriptions in its **`maas.opendatahub.io/shared-route-subscriptions`** annotation and the same limit groups in **`spec.limits`**.
     
 !!! warning "Token rate limiting and API format"
     **TokenRateLimitPolicy** enforcement applies to **`/v1/chat/completions`** and **`/v1/embeddings`** endpoints (OpenAI format). Requests using **`/v1/messages`** (Anthropic Messages API) or **`/v1/responses`** (OpenAI Responses API) are **not** subject to token rate limits.
