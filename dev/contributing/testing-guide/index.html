@@ -4079,6 +4079,21 @@
 <td><code>test_external_oidc.py</code>, <code>test_external_model_routing.py</code>, Grid governance modules</td>
 <td>Externally gated OIDC/routing/admin tests</td>
 </tr>
+<tr>
+<td><code>oidc_condition</code></td>
+<td><code>test_oidc_ready_condition.py</code></td>
+<td>AITenant <code>OIDCReady</code> condition: happy path, failure reasons, recovery, removal (<code>serial</code>, <code>nightly</code>; skipped unless <code>EXTERNAL_OIDC=true</code>)</td>
+</tr>
+<tr>
+<td><code>oidc_tenant_inference</code></td>
+<td><code>test_oidc_tenant_inference.py</code></td>
+<td>Both-tenant happy path: realm-token API key mint and inference through each tenant's own gateway (<code>nightly</code>; skipped unless <code>EXTERNAL_OIDC=true</code>)</td>
+</tr>
+<tr>
+<td><code>oidc_portal_stack</code></td>
+<td><code>test_portal_stack_convergence.py</code></td>
+<td>Consumer portal stack convergence: routes Accepted, auth proxy available (<code>nightly</code>; skipped unless <code>EXTERNAL_OIDC=true</code> and <code>MAAS_PORTAL=true</code>)</td>
+</tr>
 </tbody>
 </table>
 <p>Each test file declares exactly one <code>xdist_group</code> (see module-level <code>pytestmark</code>). Pass 1 runs parallel groups; <code>@serial_exclusive</code> runs alone in pass 2a; <code>@serial</code> and <code>@legacy_ipp_pass2b</code> run in pass 2b. Opt-in <code>@legacy_ipp</code> suites are excluded from default CI passes.</p>
@@ -4214,6 +4229,10 @@ database topology.</p>
 <td>pytest-xdist worker count for pass 1 (default <code>5</code>). Set to <code>1</code> for single-worker pass 1 without xdist; the serial passes are unaffected.</td>
 </tr>
 <tr>
+<td><code>E2E_NIGHTLY_WORKERS</code></td>
+<td>pytest-xdist worker count for the nightly pass (defaults to <code>E2E_PARALLEL_WORKERS</code>, i.e. <code>5</code>). The nightly pass splits like passes 1–2: non-serial nightly tests run in their <code>xdist_group</code>s, and <code>@serial</code>/<code>@serial_exclusive</code> nightly tests run afterwards on one worker. Set <code>1</code> for the historical single-worker nightly pass.</td>
+</tr>
+<tr>
 <td><code>E2E_SERIAL_WORKERS</code></td>
 <td>pytest-xdist lane count for serial pass 2b (default <code>1</code> everywhere, including CI). Lanes above 1 are implemented and were measured at 2 and 3 lanes, but they are <strong>not enabled by default</strong>: pass-2b files share the stored auth state of common models even across different <code>xdist_group</code>s, so concurrent lanes race (measured failure: <code>test_models_endpoint::test_empty_model_list</code>). Pass 2a is always one worker.</td>
 </tr>
@@ -4250,7 +4269,7 @@ model, while <code>E2E_MODEL_NAME</code> sets the ID sent in the inference reque
 does not identify the model route. SSE parsing is centralized in
 <code>test_helper.assert_openai_sse_chat_stream</code>.</p>
 <h3 id="parallel-e2e-pytest-xdist">Parallel E2E (pytest-xdist)</h3>
-<p><code>run_e2e_tests.sh</code> and <code>run-tests-quick.sh</code> run <strong>three marker-filtered passes</strong> by default (default <code>E2E_PARALLEL_WORKERS=5</code>). Use <code>--serial-only</code> to run passes <strong>2a and 2b</strong> only; that mode skips pass 1. Direct <code>pytest</code> invocations must use the same selectors when a module mixes <code>@serial</code> and worker-tenant tests.</p>
+<p><code>run_e2e_tests.sh</code> and <code>run-tests-quick.sh</code> run <strong>three marker-filtered passes</strong> by default (default <code>E2E_PARALLEL_WORKERS=5</code>). Use <code>--serial-only</code> to run passes <strong>2a and 2b</strong> only; that mode skips pass 1. The nightly pass (pass 3) splits the same way by default (<code>E2E_NIGHTLY_WORKERS</code>, default <code>E2E_PARALLEL_WORKERS</code>): non-serial nightly tests run in their <code>xdist_group</code>s, and <code>@serial</code>/<code>@serial_exclusive</code> nightly tests run afterwards on one worker. Direct <code>pytest</code> invocations must use the same selectors when a module mixes <code>@serial</code> and worker-tenant tests.</p>
 <ol>
 <li><strong>Pass 1</strong>: <code>-m "not serial and not serial_exclusive and not legacy_ipp and not legacy_ipp_pass2b"</code></li>
 <li><strong>Pass 2a (<code>serial_exclusive</code>)</strong>: <code>-m "serial_exclusive and not legacy_ipp"</code></li>
@@ -4556,7 +4575,7 @@ does not identify the model route. SSE parsing is centralized in
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 2, 2026 15:27:32 UTC">December 2, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 7, 2026 13:55:14 UTC">December 7, 2026</span>
   </span>
 
     
