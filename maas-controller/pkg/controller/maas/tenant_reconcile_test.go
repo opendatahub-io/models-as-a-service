@@ -1224,6 +1224,14 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 			wantMessage:       "batch creation limit not applied: boom",
 		},
 		{
+			name:              "batch creation limit warning with usage logging warning",
+			usageLogsWarning:  "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
+			batchLimitWarning: "batch creation limit not applied: boom",
+			wantReason:        "MultipleWarnings",
+			wantStatus:        metav1.ConditionTrue,
+			wantMessage:       "Usage-logs EnvoyFilter not deployed: manifest or CRD not available; batch creation limit not applied: boom",
+		},
+		{
 			name:             "usage logging warning with prerequisite warning",
 			prereqWarnings:   []string{"DSCI monitoring stack not available"},
 			usageLogsWarning: "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
