@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: sebrandon1/tls-config-lint@03bba30890c2d9fa659e85c0d9ec2aeb11f76bb0 # v1.2.5
+      - uses: sebrandon1/tls-config-lint@10d4238ddcad52fd5b3f468d776bda44933c2a11 # v1.3.0
         id: lint
         with:
           severity-threshold: high
