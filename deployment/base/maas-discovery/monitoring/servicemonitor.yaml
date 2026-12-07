@@ -1,0 +1,40 @@
+# Secure scrape contract for maas-discovery metrics.
+#
+# Rendered by maas-controller into the platform monitoring namespace
+# (like the Limitador ServiceMonitor), so the Prometheus there discovers it;
+# the target Service lives in the discovery namespace, hence
+# namespaceSelector any: true.
+#
+# The scraper identity (bearerTokenFile + service-ca CA bundle) still needs
+# the /metrics ClusterRole from RHAI-60200; without it Prometheus receives
+# 401/403 from the TokenReview-authenticated endpoint.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: maas-discovery-metrics
+  labels:
+    app.opendatahub.io/modelsasservice: "true"
+    app.kubernetes.io/part-of: maas
+    app.kubernetes.io/component: monitoring
+    monitoring.opendatahub.io/scrape: "true"
+spec:
+  namespaceSelector:
+    any: true
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: maas-discovery
+      maas.opendatahub.io/metrics: "true"
+  endpoints:
+    - path: /metrics
+      port: https
+      scheme: https
+      interval: 30s
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        ca:
+          configMap:
+            name: openshift-service-ca.crt
+            key: service-ca.crt
+        # maas-discovery-metrics.<discovery-namespace>.svc — the controller
+        # patches this at render time from the discovery namespace.
+        serverName: maas-discovery-metrics.opendatahub.svc
