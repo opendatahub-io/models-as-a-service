@@ -693,13 +693,20 @@ func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.C
 		log.Info("Rebuilding sibling TokenRateLimitPolicy on shared route",
 			"model", modelNamespace+"/"+sibling.Name, "trigger", modelNamespace+"/"+modelName)
 		if err := r.reconcileTRLPForModel(ctx, log, modelNamespace, sibling.Name); err != nil {
-			// The sibling's own build can fail on that tenant's lifecycle
-			// state (AITenant gateway not ready yet, or already gone); that
-			// must not block this subscription's reconcile. See
-			// isSiblingTenantGatewayStateError.
 			if isSiblingTenantGatewayStateError(err) {
-				log.Info("Skipping sibling TokenRateLimitPolicy rebuild: tenant gateway cannot be resolved",
-					"model", modelNamespace+"/"+sibling.Name, "error", err.Error())
+				// The sibling's own build fails on that tenant's lifecycle
+				// state (AITenant gateway not ready yet, or already gone). The
+				// policy this reconcile just built carries the union of every
+				// ready contributor on the route, but the sibling's older
+				// policy may be the enforced one (oldest wins) and is now
+				// stale — new subscriptions would fall to default-deny. Remove
+				// the stale policy so the healthy replacement is enforced; the
+				// sibling's own reconciles recreate it once its state settles.
+				log.Info("Removing stale sibling TokenRateLimitPolicy on shared route: sibling tenant gateway cannot be resolved",
+					"model", modelNamespace+"/"+sibling.Name, "trigger", modelNamespace+"/"+modelName, "error", err.Error())
+				if delErr := r.deleteModelTRLP(ctx, log, modelNamespace, sibling.Name); delErr != nil {
+					return fmt.Errorf("failed to remove stale sibling TokenRateLimitPolicy for model %s/%s: %w", modelNamespace, sibling.Name, delErr)
+				}
 				continue
 			}
 			return fmt.Errorf("failed to reconcile sibling TokenRateLimitPolicy for model %s/%s: %w", modelNamespace, sibling.Name, err)
@@ -820,9 +827,10 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	// policy is not written without a sibling's limits — the enforced policy
 	// on a shared route must never be replaced with incomplete content (a
 	// retry re-enters with fresh data). Sibling tenants whose gateway cannot
-	// be resolved from their own state are skipped instead (see below), and
-	// the tenant-namespace filter can also drop a sibling's subscriptions on
-	// a transient namespace read error, matching the own-build path.
+	// be resolved from their own state are skipped per namespace by the
+	// tolerant sibling validator, and the tenant-namespace filter can also
+	// drop a sibling's subscriptions on a transient namespace read error,
+	// matching the own-build path.
 	siblingRefs, err := findSiblingModelRefsForRoute(ctx, r.Client, modelNamespace, modelName, httpRouteName, httpRouteNS)
 	if err != nil {
 		return fmt.Errorf("failed to list sibling modelrefs for route %s/%s: %w", httpRouteNS, httpRouteName, err)
@@ -835,19 +843,12 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 				modelNamespace, sibling.Name, httpRouteNS, httpRouteName, sibErr)
 		}
 		sibSubs = filterSubscriptionsByTenantNamespace(ctx, r.Client, sibSubs, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
-		sibSubs, _, sibErr = r.validateSubscriptionTenantGatewaysForRoute(ctx, sibSubs, httpRouteName, httpRouteNS, modelNamespace, sibling.Name)
+		sibSubs, _, sibErr = r.validateSiblingSubscriptionTenantGatewaysForRoute(ctx, sibSubs, httpRouteName, httpRouteNS, modelNamespace, sibling.Name)
 		if sibErr != nil {
-			// A sibling tenant's own lifecycle state (onboarding before
-			// AITenant status.gatewayRef is populated, or teardown after the
-			// AITenant is gone) must not fail this tenant's TRLP build: its
-			// subscriptions would go without limits and deletion would stick
-			// on the finalizer. Skip those siblings and let their own
-			// reconciles converge later. Real API errors still fail the build.
-			if isSiblingTenantGatewayStateError(sibErr) {
-				log.Info("Skipping sibling modelref on shared route: tenant gateway cannot be resolved",
-					"model", modelNamespace+"/"+sibling.Name, "error", sibErr.Error())
-				continue
-			}
+			// Only real API errors reach here: tenant namespaces whose gateway
+			// cannot be resolved from their own state (onboarding, teardown)
+			// are skipped per namespace by the tolerant validator, so ready
+			// tenants on this sibling keep contributing their limits.
 			return fmt.Errorf("gateway validation failed for sibling modelref %s/%s on shared route %s/%s: %w",
 				modelNamespace, sibling.Name, httpRouteNS, httpRouteName, sibErr)
 		}
@@ -1143,6 +1144,35 @@ func (r *MaaSSubscriptionReconciler) validateSubscriptionTenantGatewaysForRoute(
 	modelNamespace string,
 	modelName string,
 ) ([]maasv1alpha1.MaaSSubscription, map[string]string, error) {
+	return r.validateSubscriptionTenantGateways(ctx, subscriptions, httpRouteName, httpRouteNS, modelNamespace, modelName, false)
+}
+
+// validateSiblingSubscriptionTenantGatewaysForRoute is the shared-route
+// sibling variant: a tenant namespace whose gateway cannot be resolved from
+// its own state (onboarding, teardown) is skipped like an established
+// non-contributor instead of failing the whole sibling modelref's
+// contribution, so ready tenants on the same modelref keep their limits.
+// Real API errors are still returned.
+func (r *MaaSSubscriptionReconciler) validateSiblingSubscriptionTenantGatewaysForRoute(
+	ctx context.Context,
+	subscriptions []maasv1alpha1.MaaSSubscription,
+	httpRouteName string,
+	httpRouteNS string,
+	modelNamespace string,
+	modelName string,
+) ([]maasv1alpha1.MaaSSubscription, map[string]string, error) {
+	return r.validateSubscriptionTenantGateways(ctx, subscriptions, httpRouteName, httpRouteNS, modelNamespace, modelName, true)
+}
+
+func (r *MaaSSubscriptionReconciler) validateSubscriptionTenantGateways(
+	ctx context.Context,
+	subscriptions []maasv1alpha1.MaaSSubscription,
+	httpRouteName string,
+	httpRouteNS string,
+	modelNamespace string,
+	modelName string,
+	tolerateTenantState bool,
+) ([]maasv1alpha1.MaaSSubscription, map[string]string, error) {
 	// Every effective subscription for this model must come from a tenant whose
 	// Gateway matches the model HTTPRoute. This preserves the existing one
 	// TRLP-per-route behavior while preventing a tenant namespace from attaching
@@ -1167,7 +1197,8 @@ func (r *MaaSSubscriptionReconciler) validateSubscriptionTenantGatewaysForRoute(
 			r.TenantNamespaceDiscoveryEnabled,
 		)
 		if err != nil {
-			if errors.Is(err, ErrDiscoveredTenantConfigNotFound) {
+			if errors.Is(err, ErrDiscoveredTenantConfigNotFound) ||
+				(tolerateTenantState && isSiblingTenantGatewayStateError(err)) {
 				skippedNamespaces[sub.Namespace] = fmt.Sprintf("model %s/%s is skipping subscription %s: %v",
 					modelNamespace, modelName, qualifiedName(sub.Namespace, sub.Name), err)
 				continue
