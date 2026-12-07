@@ -14,7 +14,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+
+	"github.com/opendatahub-io/models-as-a-service/maas-discovery/internal/metrics"
 )
 
 func TestFetchTLSSettingsWithRetryAuthorizationErrorsFailImmediately(t *testing.T) {
@@ -128,4 +131,31 @@ func TestNewServer_AES256OnlyTLS12DisablesHTTP2AndStarts(t *testing.T) {
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
+}
+
+func TestNewMetricsServer_StartsWithoutCerts(t *testing.T) {
+	m := metrics.New()
+
+	// The service-ca Secret can appear after the pod starts (the cert
+	// volume is optional), so the metrics server must be constructible
+	// without the certificate files: TLS handshakes fail until the
+	// certificate exists, and the tenant API is unaffected either way.
+	srv := newMetricsServer(testLogger(), m, metrics.ServerOptions{
+		Addr:       "127.0.0.1:0",
+		Secure:     true,
+		CertDir:    t.TempDir(), // empty: no tls.crt/tls.key yet
+		KubeClient: kubefake.NewSimpleClientset(),
+	})
+	assert.NotNil(t, srv)
+}
+
+func TestNewMetricsServer_InsecureWithoutKubeRequirements(t *testing.T) {
+	m := metrics.New()
+
+	srv := newMetricsServer(testLogger(), m, metrics.ServerOptions{
+		Addr:   "127.0.0.1:0",
+		Secure: false,
+	})
+	assert.NotNil(t, srv)
+	require.NoError(t, srv.Close())
 }
