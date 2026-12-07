@@ -815,10 +815,14 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	// gateway validation as its own TRLP build, so the copies converge to
 	// identical content. A sibling that cannot be resolved at all (missing
 	// model, deleting, no route yet) contributes no limits to its own TRLP
-	// either and is skipped by findSiblingModelRefsForRoute; but unexpected
-	// lookup failures are propagated so this policy is not written without a
-	// sibling's limits — the enforced policy on a shared route must never be
-	// replaced with incomplete content (a retry re-enters with fresh data).
+	// either and is skipped by findSiblingModelRefsForRoute; unexpected
+	// subscription-list and gateway-lookup failures are propagated so this
+	// policy is not written without a sibling's limits — the enforced policy
+	// on a shared route must never be replaced with incomplete content (a
+	// retry re-enters with fresh data). Sibling tenants whose gateway cannot
+	// be resolved from their own state are skipped instead (see below), and
+	// the tenant-namespace filter can also drop a sibling's subscriptions on
+	// a transient namespace read error, matching the own-build path.
 	siblingRefs, err := findSiblingModelRefsForRoute(ctx, r.Client, modelNamespace, modelName, httpRouteName, httpRouteNS)
 	if err != nil {
 		return fmt.Errorf("failed to list sibling modelrefs for route %s/%s: %w", httpRouteNS, httpRouteName, err)
@@ -935,10 +939,6 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	return nil
 }
 
-// subInfosForModelRef turns the subscriptions referencing one modelref into
-// the (subscription, modelref) pairs the TRLP builder groups by rate set.
-// Subscriptions with an invalid token budget are skipped so they cannot
-// poison the aggregated TRLP.
 // sortedUniqueSubNames returns the sorted, deduplicated qualified names of the
 // subscriptions in infos. Mirrors the name list buildGroupedLimits returns, so
 // the direct-contributor annotation stays consistent with the limit groups.
@@ -957,6 +957,10 @@ func sortedUniqueSubNames(infos []subInfo) []string {
 	return names
 }
 
+// subInfosForModelRef turns the subscriptions referencing one modelref into
+// the (subscription, modelref) pairs the TRLP builder groups by rate set.
+// Subscriptions with an invalid token budget are skipped so they cannot
+// poison the aggregated TRLP.
 func subInfosForModelRef(log logr.Logger, subs []maasv1alpha1.MaaSSubscription, modelNamespace, modelName string) []subInfo {
 	var infos []subInfo
 	for _, sub := range subs {
@@ -1012,12 +1016,12 @@ func isSiblingTenantGatewayStateError(err error) bool {
 // skipped: they contribute no limits to their own TRLP either.
 //
 // Modelrefs referencing a different underlying service are skipped before any
-// route lookup: routes are keyed by the referenced service name (the llmisvc
-// resolver selects routes labeled app.kubernetes.io/name=<spec.modelRef.name>,
-// and the external resolver derives maas-<spec.modelRef.name>), so only refs
-// with the same service name can share a route. The kind string is not
-// compared because it varies for the same object ("llmisvc" vs
-// "LLMInferenceService").
+// route lookup: the llmisvc resolver selects routes labeled
+// app.kubernetes.io/name=<spec.modelRef.name> and the external resolver reads
+// the route from the ExternalModel status (with maas-<spec.modelRef.name> as
+// the legacy fallback), so only refs with the same service name can share a
+// route. The kind string is not compared because it varies for the same
+// object ("llmisvc" vs "LLMInferenceService").
 func findSiblingModelRefsForRoute(ctx context.Context, c client.Reader, modelNamespace, modelName, httpRouteName, httpRouteNS string) ([]maasv1alpha1.MaaSModelRef, error) {
 	own := &maasv1alpha1.MaaSModelRef{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: modelNamespace, Name: modelName}, own); err != nil {
