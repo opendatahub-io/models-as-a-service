@@ -141,13 +141,16 @@ Verify the MaaSSubscription is active (TokenRateLimitPolicy created and enforced
 kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/model=${MODEL_NAME}-ref
 
 # Wait for this model's TokenRateLimitPolicy to be accepted by the controller, then
-# confirm that a policy targeting the same HTTPRoute is enforced at the gateway. On a
-# shared route (see the note below) the enforced policy may be a sibling's, with this
+# confirm that some policy targeting the same HTTPRoute is enforced at the gateway. On
+# a shared route (see the note below) the enforced policy may be a sibling's, with this
 # one Accepted but Overridden — that is benign, so do not wait for Enforced on it.
+# (kubectl wait cannot check the route-wide Enforced condition: overridden policies are
+# never Enforced, so check with jq instead — re-run until it prints true.)
 TRLP=$(kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/model=${MODEL_NAME}-ref -o jsonpath='{.items[0].metadata.name}')
-[[ -n "$TRLP" ]] && kubectl wait --for=condition/Accepted=true tokenratelimitpolicy/${TRLP} -n ${MODEL_NS} --timeout=120s
+[[ -n "$TRLP" ]] && kubectl wait --for=condition=Accepted=true tokenratelimitpolicy/${TRLP} -n ${MODEL_NS} --timeout=120s
 ROUTE=$(kubectl get tokenratelimitpolicy ${TRLP} -n ${MODEL_NS} -o jsonpath='{.spec.targetRef.name}')
-kubectl wait --for=condition/Enforced=true tokenratelimitpolicy -n ${MODEL_NS} --field-selector=spec.targetRef.name=${ROUTE} --timeout=120s
+kubectl get tokenratelimitpolicy -n ${MODEL_NS} -o json | jq --arg route "${ROUTE}" \
+  '[.items[] | select(.spec.targetRef.name == $route) | .status.conditions[]? | select(.type == "Enforced" and .status == "True")] | length > 0' 
 ```
 
 !!! note "Multiple model references on one HTTPRoute"

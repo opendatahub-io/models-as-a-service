@@ -645,13 +645,14 @@ func (r *MaaSSubscriptionReconciler) reconcileTokenRateLimitPolicies(ctx context
 			continue
 		}
 		seen[k] = struct{}{}
-		if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
+		policyWritten, err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name)
+		if err != nil {
 			return err
 		}
 		// The enforced policy on a shared route may belong to a sibling
 		// modelref (oldest wins); rebuild the siblings so they pick up this
 		// subscription's changes too.
-		if err := r.reconcileSiblingTRLPsForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
+		if err := r.reconcileSiblingTRLPsForModel(ctx, log, modelRef.Namespace, modelRef.Name, policyWritten); err != nil {
 			return err
 		}
 	}
@@ -674,7 +675,13 @@ func (r *MaaSSubscriptionReconciler) reconcileTokenRateLimitPolicies(ctx context
 // of all modelrefs on the route, so each rebuild converges to identical
 // content and the no-op update check in updateExistingTRLP keeps repeated
 // rebuilds from fighting.
-func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.Context, log logr.Logger, modelNamespace, modelName string) error {
+//
+// ownPolicyWritten reports whether this reconcile wrote a managed policy for
+// modelNamespace/modelName itself. A sibling rebuild that fails on tenant
+// lifecycle state only removes the sibling's stale policy when a healthy
+// replacement is actually in place; otherwise the route could be left with no
+// TRLP at all and ready tenants would fall to the gateway default-deny.
+func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.Context, log logr.Logger, modelNamespace, modelName string, ownPolicyWritten bool) error {
 	httpRouteName, httpRouteNS, err := findHTTPRouteForModel(ctx, r.Client, modelNamespace, modelName)
 	if err != nil {
 		// A missing model or route was already handled by this model's own
@@ -692,8 +699,21 @@ func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.C
 		sibling := siblingRefs[i]
 		log.Info("Rebuilding sibling TokenRateLimitPolicy on shared route",
 			"model", modelNamespace+"/"+sibling.Name, "trigger", modelNamespace+"/"+modelName)
-		if err := r.reconcileTRLPForModel(ctx, log, modelNamespace, sibling.Name); err != nil {
+		if _, err := r.reconcileTRLPForModel(ctx, log, modelNamespace, sibling.Name); err != nil {
 			if isSiblingTenantGatewayStateError(err) {
+				if !ownPolicyWritten {
+					// This reconcile did not write a replacement policy for
+					// its own modelref — it deleted it (the modelref's last
+					// subscription was just removed) or skipped it. Removing
+					// the sibling's policy too would leave the route with no
+					// TRLP at all, and ready tenants would fall to the
+					// gateway default-deny limit. Keep the sibling's existing
+					// policy: it is stale but still covers the route's
+					// contributors from before this change.
+					log.Info("Keeping sibling TokenRateLimitPolicy: tenant gateway cannot be resolved and this reconcile wrote no replacement policy",
+						"model", modelNamespace+"/"+sibling.Name, "trigger", modelNamespace+"/"+modelName, "error", err.Error())
+					continue
+				}
 				// The sibling's own build fails on that tenant's lifecycle
 				// state (AITenant gateway not ready yet, or already gone). The
 				// policy this reconcile just built carries the union of every
@@ -717,11 +737,13 @@ func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.C
 
 // reconcileTRLPForModel builds or updates the aggregated TokenRateLimitPolicy for a specific model.
 // It finds all active subscriptions for the model and creates a single TRLP covering all of them.
-func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, log logr.Logger, modelNamespace, modelName string) error {
+// The returned boolean reports whether a managed policy was written (created or updated);
+// false means the model's policy was deleted or skipped, so no replacement exists on the route.
+func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, log logr.Logger, modelNamespace, modelName string) (bool, error) {
 	// Find ALL subscriptions for this model (not just the current one)
 	allSubs, err := findAllSubscriptionsForModel(ctx, r.Client, modelNamespace, modelName)
 	if err != nil {
-		return fmt.Errorf("failed to list subscriptions for model %s/%s: %w", modelNamespace, modelName, err)
+		return false, fmt.Errorf("failed to list subscriptions for model %s/%s: %w", modelNamespace, modelName, err)
 	}
 	allSubs = filterSubscriptionsByTenantNamespace(ctx, r.Client, allSubs, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
 
@@ -733,20 +755,20 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		if errors.Is(err, ErrModelNotFound) || len(allSubs) == 0 {
 			log.Info("model/route not found during cleanup, deleting TokenRateLimitPolicy via labels", "model", modelNamespace+"/"+modelName, "error", err.Error())
 			if delErr := r.deleteModelTRLP(ctx, log, modelNamespace, modelName); delErr != nil {
-				return fmt.Errorf("failed to clean up TokenRateLimitPolicy for missing model %s/%s: %w", modelNamespace, modelName, delErr)
+				return false, fmt.Errorf("failed to clean up TokenRateLimitPolicy for missing model %s/%s: %w", modelNamespace, modelName, delErr)
 			}
-			return nil
+			return false, nil
 		}
 		if errors.Is(err, ErrHTTPRouteNotFound) {
 			// HTTPRoute doesn't exist yet - skip for now. HTTPRoute watch will trigger reconciliation when route is created.
 			log.Info("HTTPRoute not found for model, skipping TokenRateLimitPolicy creation", "model", modelNamespace+"/"+modelName)
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("failed to resolve HTTPRoute for model %s/%s: %w", modelNamespace, modelName, err)
+		return false, fmt.Errorf("failed to resolve HTTPRoute for model %s/%s: %w", modelNamespace, modelName, err)
 	}
 	allSubs, skipped, err := r.validateSubscriptionTenantGatewaysForRoute(ctx, allSubs, httpRouteName, httpRouteNS, modelNamespace, modelName)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(skipped) > 0 {
 		log.Info("Skipping subscriptions not attached to the model route tenant gateway",
@@ -763,31 +785,31 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	if err := r.Get(ctx, client.ObjectKeyFromObject(existingCheck), existingCheck); err == nil {
 		if !isManaged(existingCheck) {
 			log.Info("TokenRateLimitPolicy opted out, skipping reconciliation", "name", policyName, "namespace", httpRouteNS, "model", modelNamespace+"/"+modelName)
-			return nil
+			return false, nil
 		}
 	} else if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to check existing TokenRateLimitPolicy: %w", err)
+		return false, fmt.Errorf("failed to check existing TokenRateLimitPolicy: %w", err)
 	}
 
 	// If no subscriptions remain, delete the TRLP
 	if len(allSubs) == 0 {
 		log.Info("no active subscriptions for model, deleting TokenRateLimitPolicy", "model", modelNamespace+"/"+modelName)
 		if delErr := r.deleteModelTRLP(ctx, log, modelNamespace, modelName); delErr != nil {
-			return fmt.Errorf("failed to delete TokenRateLimitPolicy for model %s/%s: %w", modelNamespace, modelName, delErr)
+			return false, fmt.Errorf("failed to delete TokenRateLimitPolicy for model %s/%s: %w", modelNamespace, modelName, delErr)
 		}
-		return nil
+		return false, nil
 	}
 
 	// Fetch the HTTPRoute to set as owner for garbage collection
 	route := &gatewayapiv1.HTTPRoute{}
 	if err := r.Get(ctx, types.NamespacedName{Name: httpRouteName, Namespace: httpRouteNS}, route); err != nil {
-		return fmt.Errorf("failed to fetch HTTPRoute %s/%s: %w", httpRouteNS, httpRouteName, err)
+		return false, fmt.Errorf("failed to fetch HTTPRoute %s/%s: %w", httpRouteNS, httpRouteName, err)
 	}
 
 	trlpGatewayName := ""
 	trlpGatewayNamespace := ""
 	if gateway, ok, err := gatewayIdentityForTRLP(ctx, r.Client, modelNamespace, modelName, route); err != nil {
-		return fmt.Errorf("failed to resolve selected gateway for model %s/%s: %w", modelNamespace, modelName, err)
+		return false, fmt.Errorf("failed to resolve selected gateway for model %s/%s: %w", modelNamespace, modelName, err)
 	} else if ok {
 		trlpGatewayName = gateway.Name
 		trlpGatewayNamespace = gateway.Namespace
@@ -808,7 +830,7 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	if len(subs) == 0 && len(allSubs) > 0 {
 		log.Info("All subscriptions for model have invalid rate limits — deleting TRLP",
 			"model", modelNamespace+"/"+modelName, "invalidCount", len(allSubs))
-		return r.deleteModelTRLP(ctx, log, modelNamespace, modelName)
+		return false, r.deleteModelTRLP(ctx, log, modelNamespace, modelName)
 	}
 
 	// Kuadrant enforces only one TokenRateLimitPolicy per target (GEP-713
@@ -833,13 +855,13 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	// matching the own-build path.
 	siblingRefs, err := findSiblingModelRefsForRoute(ctx, r.Client, modelNamespace, modelName, httpRouteName, httpRouteNS)
 	if err != nil {
-		return fmt.Errorf("failed to list sibling modelrefs for route %s/%s: %w", httpRouteNS, httpRouteName, err)
+		return false, fmt.Errorf("failed to list sibling modelrefs for route %s/%s: %w", httpRouteNS, httpRouteName, err)
 	}
 	for i := range siblingRefs {
 		sibling := siblingRefs[i]
 		sibSubs, sibErr := findAllSubscriptionsForModel(ctx, r.Client, modelNamespace, sibling.Name)
 		if sibErr != nil {
-			return fmt.Errorf("failed to list subscriptions for sibling modelref %s/%s on shared route %s/%s: %w",
+			return false, fmt.Errorf("failed to list subscriptions for sibling modelref %s/%s on shared route %s/%s: %w",
 				modelNamespace, sibling.Name, httpRouteNS, httpRouteName, sibErr)
 		}
 		sibSubs = filterSubscriptionsByTenantNamespace(ctx, r.Client, sibSubs, r.DefaultTenantNamespace, r.TenantNamespaceDiscoveryEnabled)
@@ -849,7 +871,7 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 			// cannot be resolved from their own state (onboarding, teardown)
 			// are skipped per namespace by the tolerant validator, so ready
 			// tenants on this sibling keep contributing their limits.
-			return fmt.Errorf("gateway validation failed for sibling modelref %s/%s on shared route %s/%s: %w",
+			return false, fmt.Errorf("gateway validation failed for sibling modelref %s/%s on shared route %s/%s: %w",
 				modelNamespace, sibling.Name, httpRouteNS, httpRouteName, sibErr)
 		}
 		subs = append(subs, subInfosForModelRef(log, sibSubs, modelNamespace, sibling.Name)...)
@@ -904,7 +926,7 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 
 	// Set HTTPRoute as owner for garbage collection (TRLP deleted when route is deleted)
 	if err := setHTTPRouteControllerOwner(route, policy, r.Scheme); err != nil {
-		return fmt.Errorf("failed to set owner reference on TokenRateLimitPolicy %s/%s: %w", policy.GetNamespace(), policy.GetName(), err)
+		return false, fmt.Errorf("failed to set owner reference on TokenRateLimitPolicy %s/%s: %w", policy.GetNamespace(), policy.GetName(), err)
 	}
 
 	spec := map[string]any{
@@ -916,7 +938,7 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 		"limits": limitsMap,
 	}
 	if err := unstructured.SetNestedMap(policy.Object, spec, "spec"); err != nil {
-		return fmt.Errorf("failed to set spec: %w", err)
+		return false, fmt.Errorf("failed to set spec: %w", err)
 	}
 
 	// Create or update TokenRateLimitPolicy
@@ -925,19 +947,19 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	err = r.Get(ctx, client.ObjectKeyFromObject(policy), existing)
 	if apierrors.IsNotFound(err) {
 		if err := r.Create(ctx, policy); err != nil {
-			return fmt.Errorf("failed to create TokenRateLimitPolicy for model %s: %w", modelName, err)
+			return false, fmt.Errorf("failed to create TokenRateLimitPolicy for model %s: %w", modelName, err)
 		}
 		log.Info("TokenRateLimitPolicy created", "name", policyName, "model", modelName, "subscriptionCount", len(subNames), "subscriptions", subNames)
 	} else if err != nil {
-		return fmt.Errorf("failed to get existing TokenRateLimitPolicy: %w", err)
+		return false, fmt.Errorf("failed to get existing TokenRateLimitPolicy: %w", err)
 	} else {
 		// Double-check managed status as a safety check for races (TRLP could have been
 		// opted-out between the early check and now).
 		if err := r.updateExistingTRLP(ctx, log, route, policy, spec, policyName, modelNamespace, modelName, subNames); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // sortedUniqueSubNames returns the sorted, deduplicated qualified names of the
@@ -1410,13 +1432,17 @@ func (r *MaaSSubscriptionReconciler) handleDeletion(ctx context.Context, log log
 			}
 			seen[k] = struct{}{}
 			log.Info("Rebuilding TokenRateLimitPolicy without deleted subscription", "model", modelRef.Namespace+"/"+modelRef.Name, "subscription", subscription.Name)
-			if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
+			policyWritten, err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name)
+			if err != nil {
 				log.Error(err, "failed to reconcile TokenRateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
 				return ctrl.Result{}, err
 			}
 			// The deleted subscription also contributed limits to the sibling
 			// modelrefs' TRLPs on the same route; rebuild those without it.
-			if err := r.reconcileSiblingTRLPsForModel(ctx, log, modelRef.Namespace, modelRef.Name); err != nil {
+			// policyWritten is passed through so a sibling whose rebuild fails
+			// on tenant state keeps its existing policy when this modelref's
+			// own policy was deleted rather than replaced.
+			if err := r.reconcileSiblingTRLPsForModel(ctx, log, modelRef.Namespace, modelRef.Name, policyWritten); err != nil {
 				log.Error(err, "failed to reconcile sibling TokenRateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
 				return ctrl.Result{}, err
 			}

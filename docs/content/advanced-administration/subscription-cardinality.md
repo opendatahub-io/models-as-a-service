@@ -215,7 +215,7 @@ kubectl get tokenratelimitpolicy -A -o json | \
   sort | uniq -d -f2
 ```
 
-**Fix:** Touch (re-save) the affected subscription to rebuild the policies on its route, and confirm the enforced TRLP's limits include the subscription's identity. Dedicated HTTPRoutes per model are no longer required for correct rate limiting on shared routes.
+**Fix:** Re-save the model's MaaSModelRef (any metadata change triggers a rebuild of the policies on its route), or delete the stale TokenRateLimitPolicy and let the controller recreate it; then confirm the enforced TRLP's limits include the subscription's identity. Dedicated HTTPRoutes per model are no longer required for correct rate limiting on shared routes.
 
 ## Reduce LLMInferenceService route matches
 

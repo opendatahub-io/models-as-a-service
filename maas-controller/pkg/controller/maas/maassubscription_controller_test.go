@@ -1343,6 +1343,206 @@ func TestMaaSSubscriptionReconciler_SharedRouteSiblingMixedTenantReadiness(t *te
 	}
 }
 
+// TestMaaSSubscriptionReconciler_SharedRouteKeepsSiblingTRLPWhenNoReplacement
+// covers the deletion side of the stale-sibling guard: when this reconcile
+// deleted rather than wrote its own modelref's TRLP — here because the
+// subscription being deleted was ref-a's last — a sibling whose rebuild fails
+// on tenant lifecycle state must KEEP its existing policy. Removing it too
+// would leave the shared route with no TRLP at all, and ready tenants would
+// fall to the gateway default-deny limit until the failing tenant recovers.
+// It fails if the sibling delete is not gated on the own policy being written.
+func TestMaaSSubscriptionReconciler_SharedRouteKeepsSiblingTRLPWhenNoReplacement(t *testing.T) {
+	const (
+		namespace   = "default"
+		tenantD     = "tenant-d"
+		aitenantNS  = "ai-tenants"
+		llmisvcName = "shared-llm"
+	)
+	route := &gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-route", Namespace: namespace, Labels: map[string]string{
+			"app.kubernetes.io/name":      llmisvcName,
+			"app.kubernetes.io/component": "llminferenceservice-router",
+			"app.kubernetes.io/part-of":   "llminferenceservice",
+		}},
+	}
+	refA := newMaaSModelRefForLLMISvc("ref-a", namespace, llmisvcName)
+	refB := newMaaSModelRefForLLMISvc("ref-b", namespace, llmisvcName)
+	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
+	subA.Finalizers = []string{maasSubscriptionFinalizer}
+	// sub-d (onboarding tenant, gateway not yet resolvable) is ref-b's only
+	// subscription, so ref-b's rebuild fails on tenant state.
+	subD := newMaaSSubscription("sub-d", tenantD, "team-d", "ref-b", 300)
+	subD.Spec.ModelRefs[0].Namespace = namespace
+
+	tenantDNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantD, Labels: map[string]string{
+		tenantreconcile.LabelManagedByAITenant: "true",
+	}}}
+	tenantConfigD := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+			Namespace: tenantD,
+			Labels: map[string]string{
+				tenantreconcile.LabelManagedByAITenant: "true",
+				tenantreconcile.LabelTenantName:        tenantD,
+			},
+			Annotations: map[string]string{
+				tenantreconcile.AnnotationAITenantName:      "tenant-d-ai",
+				tenantreconcile.AnnotationAITenantNamespace: aitenantNS,
+			},
+		},
+	}
+	aitenantD := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Name: "tenant-d-ai", Namespace: aitenantNS}}
+
+	// The sibling's existing policy, as it would exist from before tenant-d
+	// began onboarding.
+	staleTRLPB := &unstructured.Unstructured{}
+	staleTRLPB.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+	staleTRLPB.SetName("maas-trlp-ref-b")
+	staleTRLPB.SetNamespace(namespace)
+	staleTRLPB.SetLabels(map[string]string{
+		"maas.opendatahub.io/model":           "ref-b",
+		"maas.opendatahub.io/model-namespace": namespace,
+		"app.kubernetes.io/managed-by":        "maas-controller",
+		"app.kubernetes.io/part-of":           "maas-subscription",
+	})
+
+	// Deletion-flow fixtures: the default tenant config for the revocation
+	// job, and the completed revocation job itself.
+	defaultTenant := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: namespace},
+	}
+	cleanupJob := subscriptionAPIKeyRevocationJob(subA, "models-as-a-service", "", "odh-ai-gateway-infra")
+	cleanupJob.Status.Conditions = []batcv1.JobCondition{{Type: batcv1.JobComplete, Status: corev1.ConditionTrue}}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(route, refA, refB, subA, subD, tenantDNS, tenantConfigD, aitenantD,
+			defaultTenant, cleanupJob, staleTRLPB).
+		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}, &maasv1alpha1.AITenant{}, &batcv1.Job{}).
+		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
+		Build()
+
+	r := &MaaSSubscriptionReconciler{
+		Client:                          c,
+		APIReader:                       c,
+		Scheme:                          scheme,
+		DefaultTenantNamespace:          namespace,
+		TenantNamespaceDiscoveryEnabled: true,
+		AppNamespace:                    "odh-ai-gateway-infra",
+	}
+	ctx := context.Background()
+
+	// Deleting sub-a removes ref-a's last subscription: its own reconcile
+	// deletes TRLP-a instead of writing a replacement.
+	if err := c.Delete(ctx, subA); err != nil {
+		t.Fatalf("Delete MaaSSubscription: %v", err)
+	}
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-a", Namespace: namespace}}
+	if _, err := r.Reconcile(ctx, reqA); err != nil {
+		t.Fatalf("Reconcile sub-a deletion must not fail on sibling tenant-d's unready gateway: %v", err)
+	}
+
+	// The sibling's policy must survive: this reconcile wrote no replacement.
+	trlpB := &unstructured.Unstructured{}
+	trlpB.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-b", Namespace: namespace}, trlpB); err != nil {
+		t.Errorf("sibling TRLP maas-trlp-ref-b must be kept when this reconcile deleted its own policy, got err=%v", err)
+	}
+	// The deleted subscription's own policy must not have been (re)created.
+	trlpA := &unstructured.Unstructured{}
+	trlpA.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-a", Namespace: namespace}, trlpA); !apierrors.IsNotFound(err) {
+		t.Errorf("TRLP maas-trlp-ref-a must not exist after sub-a's deletion, got err=%v", err)
+	}
+}
+
+// TestMaaSSubscriptionReconciler_SharedRouteSiblingGatewayValidationErrorFailsBuild
+// verifies that a real API error while resolving a sibling contributor's
+// tenant gateway fails the TRLP build instead of silently writing a policy
+// without the sibling's limits, so the reconcile retries with the existing
+// policy intact. It fails if the sibling gateway-validation return is changed
+// to a skip (continue).
+func TestMaaSSubscriptionReconciler_SharedRouteSiblingGatewayValidationErrorFailsBuild(t *testing.T) {
+	const (
+		namespace   = "default"
+		tenantC     = "tenant-c"
+		aitenantNS  = "ai-tenants"
+		llmisvcName = "shared-llm"
+	)
+	route := &gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-route", Namespace: namespace, Labels: map[string]string{
+			"app.kubernetes.io/name":      llmisvcName,
+			"app.kubernetes.io/component": "llminferenceservice-router",
+			"app.kubernetes.io/part-of":   "llminferenceservice",
+		}},
+	}
+	gwNS := gatewayapiv1.Namespace("openshift-ingress")
+	route.Spec.ParentRefs = []gatewayapiv1.ParentReference{{Name: "tenant-c-gw", Namespace: &gwNS}}
+	refA := newMaaSModelRefForLLMISvc("ref-a", namespace, llmisvcName)
+	refB := newMaaSModelRefForLLMISvc("ref-b", namespace, llmisvcName)
+	subA := newMaaSSubscription("sub-a", namespace, "team-a", "ref-a", 100)
+	subC := newMaaSSubscription("sub-c", tenantC, "team-c", "ref-b", 200)
+	subC.Spec.ModelRefs[0].Namespace = namespace
+
+	tenantCNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantC, Labels: map[string]string{
+		tenantreconcile.LabelManagedByAITenant: "true",
+	}}}
+	tenantConfigC := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+			Namespace: tenantC,
+			Labels: map[string]string{
+				tenantreconcile.LabelManagedByAITenant: "true",
+				tenantreconcile.LabelTenantName:        tenantC,
+			},
+			Annotations: map[string]string{
+				tenantreconcile.AnnotationAITenantName:      "tenant-c-ai",
+				tenantreconcile.AnnotationAITenantNamespace: aitenantNS,
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(route, refA, refB, subA, subC, tenantCNS, tenantConfigC).
+		WithStatusSubresource(&maasv1alpha1.MaaSSubscription{}).
+		WithIndex(&maasv1alpha1.MaaSSubscription{}, "spec.modelRef", subscriptionModelRefIndexer).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*maasv1alpha1.MaasTenantConfig); ok && key.Namespace == tenantC {
+					return errors.New("injected tenant gateway lookup failure")
+				}
+				return cc.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &MaaSSubscriptionReconciler{
+		Client:                          c,
+		APIReader:                       c,
+		Scheme:                          scheme,
+		DefaultTenantNamespace:          namespace,
+		TenantNamespaceDiscoveryEnabled: true,
+	}
+	ctx := context.Background()
+
+	reqA := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sub-a", Namespace: namespace}}
+	_, err := r.Reconcile(ctx, reqA)
+	if err == nil {
+		t.Fatalf("Reconcile sub-a must fail when the sibling gateway validation hits a real API error")
+	}
+	if !strings.Contains(err.Error(), "gateway validation failed for sibling modelref default/ref-b") {
+		t.Errorf("error must identify the sibling gateway validation failure, got: %v", err)
+	}
+	trlpA := &unstructured.Unstructured{}
+	trlpA.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"})
+	if err := c.Get(ctx, types.NamespacedName{Name: "maas-trlp-ref-a", Namespace: namespace}, trlpA); !apierrors.IsNotFound(err) {
+		t.Errorf("TRLP maas-trlp-ref-a must not be written when the sibling gateway validation fails, got err=%v", err)
+	}
+}
+
 // TestMaaSSubscriptionReconciler_SharedRouteAnnotationOnlyWhenShared verifies
 // the union annotation is only written for actually-shared routes, so
 // single-modelref TRLPs stay byte-identical to pre-shared-route output, and
