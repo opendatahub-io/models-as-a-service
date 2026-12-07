@@ -32,6 +32,20 @@ const (
 	MaxGatewayBodyBufferLimitMB               int64 = 64
 	GatewayBodyBufferLimitEnvoyFilterBaseName       = "maas-gateway-body-buffer-limit"
 
+	// GatewayContentEncodingEnvoyFilterBaseName names the EnvoyFilter that keeps provider
+	// responses uncompressed where Kuadrant's wasm filter reads token usage from them,
+	// and compresses them for clients that asked for it.
+	GatewayContentEncodingEnvoyFilterBaseName = "maas-gateway-encoding"
+	// GatewayContentEncodingEnvoyFilterPriority orders that EnvoyFilter after every other
+	// one that inserts HTTP filters on the gateway: Kuadrant's (0), payload-processing
+	// (PayloadProcessingEnvoyFilterPriority; maas-controller's for legacy IPP and
+	// ai-gateway-controller's for praxis) and usage logs (20). Those insert first and in
+	// front of the router too, and all of their filters have to end up between the
+	// compressor and the decompressor, where responses are decoded. Istio orders equal
+	// priorities by creation time, so the value has to be strictly higher; it is well
+	// above the others so that a filter added between them does not have to move this one.
+	GatewayContentEncodingEnvoyFilterPriority int64 = 100
+
 	// AnnotationMaaSAPIReplicas overrides the maas-api Deployment replica count for a tenant.
 	// spec.maasApi.replicas takes precedence when both are set.
 	AnnotationMaaSAPIReplicas = "maas.opendatahub.io/maas-api-replicas"
@@ -221,6 +235,10 @@ const (
 	ConditionDeploymentsAvailable       = "DeploymentsAvailable"
 	ConditionTypeDegraded               = "Degraded"
 	ReadyConditionType                  = "Ready"
+
+	// ConditionTypeIPPResponseModesApplied reports the ipp response modes of the tenant's
+	// payload-processing EnvoyFilter. It is informational: Ready, Degraded and the phase ignore it.
+	ConditionTypeIPPResponseModesApplied = "IPPResponseModesApplied"
 )
 
 // maasAPIDashboardDeploymentLabelValues lists deployment labels for pods that call maas-api
@@ -234,6 +252,7 @@ var (
 	GVKCronJob              = schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "CronJob"}
 	GVKAuthPolicy           = schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"}
 	GVKTokenRateLimitPolicy = schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "TokenRateLimitPolicy"}
+	GVKRateLimitPolicy      = schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "RateLimitPolicy"}
 	GVKDestinationRule      = schema.GroupVersionKind{Group: "networking.istio.io", Version: "v1", Kind: "DestinationRule"}
 	GVKServiceEntry         = schema.GroupVersionKind{Group: "networking.istio.io", Version: "v1", Kind: "ServiceEntry"}
 	GVKTelemetryPolicy      = schema.GroupVersionKind{Group: "extensions.kuadrant.io", Version: "v1alpha1", Kind: "TelemetryPolicy"}
@@ -250,6 +269,8 @@ var (
 	GVKPersesDatasource     = schema.GroupVersionKind{Group: "perses.dev", Version: "v1alpha1", Kind: "PersesDatasource"}
 	GVKCertificate          = schema.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "Certificate"}
 	GVKHPA                  = schema.GroupVersionKind{Group: "autoscaling", Version: "v2", Kind: "HorizontalPodAutoscaler"}
+	GVKServiceMonitor       = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"}
+	GVKPodMonitor           = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "PodMonitor"}
 )
 
 // Resource naming functions for multi-tenant deployment.
@@ -287,6 +308,12 @@ func GatewayBodyBufferLimitEnvoyFilterName(tenantID string) string {
 	return resourceNameForTenant("maas-gateway-buffer", tenantID)
 }
 
+// GatewayContentEncodingEnvoyFilterName returns the name of the compressor/decompressor
+// EnvoyFilter serving one tenant Gateway.
+func GatewayContentEncodingEnvoyFilterName(tenantID string) string {
+	return resourceNameForTenant(GatewayContentEncodingEnvoyFilterBaseName, tenantID)
+}
+
 func GatewayTokenRateLimitDefaultDenyPolicyName(tenantID string) string {
 	return resourceNameForTenant(baseGatewayTokenRateLimitDefaultDenyPolicyName, tenantID)
 }
@@ -300,10 +327,14 @@ func MaaSAPIRouteName(tenantID string) string {
 }
 
 func MaaSAPIKeyCleanupCronJobName(tenantID string) string {
-	if tenantID == "" {
-		return baseMaaSAPIKeyCleanupCronJobName
+	name := resourceNameForTenant(baseMaaSAPIKeyCleanupCronJobName, tenantID)
+	if len(name) <= maxCronJobNameLength {
+		return name
 	}
-	return BoundedName(baseMaaSAPIKeyCleanupCronJobName+"-", tenantID, "", maxCronJobNameLength)
+	// AITenant names cannot start with a "-". Using a double minus ("--")
+	// prevents name collisions between resourceNameForTenant() (invoked above)
+	// and BoundedName().
+	return BoundedName(baseMaaSAPIKeyCleanupCronJobName+"--", tenantID, "", maxCronJobNameLength)
 }
 
 func GatewayDestinationRuleName(tenantID string) string {

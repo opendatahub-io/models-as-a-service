@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,6 +38,10 @@ type RunResult struct {
 	Warnings []string
 	// KuadrantDetectionWarning reports that Kuadrant auth on the gateway could not be verified.
 	KuadrantDetectionWarning string
+	// IPPEnvoyFilter is the tenant's payload-processing EnvoyFilter as the apply left it. Only
+	// results returned after ApplyRendered carry it; nil leaves the IPPResponseModesApplied
+	// condition as it is.
+	IPPEnvoyFilter *IPPEnvoyFilterState
 }
 
 // CheckDependencies verifies required CRDs (AuthConfig) are registered on the cluster.
@@ -127,18 +133,8 @@ func RunPlatformWithReader(
 	}
 
 	if !params.SkipIPP {
-		wasmPresent, warning, err := gatewayHasKuadrantWasmAuth(ctx, c, platformContext.GatewayRef.Namespace, platformContext.GatewayRef.Name)
-		if err != nil {
-			return nil, fmt.Errorf("detect gateway kuadrant wasm: %w", err)
-		}
-		if warning != "" {
-			log.Info(warning, "gateway", platformContext.GatewayRef.Namespace+"/"+platformContext.GatewayRef.Name)
-			params.KuadrantDetectionWarning = warning
-		}
-		params.PayloadProcessingRouterExtProcFallback = !wasmPresent
-		if params.PayloadProcessingRouterExtProcFallback {
-			log.Info("Kuadrant WASM auth not found on gateway; enabling ext_proc router fallback patches",
-				"gateway", platformContext.GatewayRef.Namespace+"/"+platformContext.GatewayRef.Name)
+		if err := resolvePayloadProcessingAnchors(ctx, log, c, platformContext.GatewayRef, &params); err != nil {
+			return nil, err
 		}
 	}
 
@@ -148,6 +144,23 @@ func RunPlatformWithReader(
 	}
 	if err := applyMaaSAPIPreserveEgressConfig(ctx, c, &params, mcfg, appNs, rendered); err != nil {
 		return nil, fmt.Errorf("resolve maas-api egress preserve-on-upgrade: %w", err)
+	}
+
+	var (
+		legacyEnvoyFilter *unstructured.Unstructured
+		ippResponseOff    bool
+		ippResponseReason string
+	)
+	if params.SkipIPP {
+		// Kept for a blocked migration, where the legacy IPP still serves the tenant.
+		legacyEnvoyFilter = renderedPayloadProcessingEnvoyFilter(rendered)
+	} else {
+		ippResponseOff, ippResponseReason, err = resolveIPPResponseOff(ctx, apiReader, rendered, params, configUID(mcfg), false)
+		if err != nil {
+			return nil, fmt.Errorf("resolve ipp response processing: %w", err)
+		}
+		params.IPPResponseOff = ippResponseOff
+		log.V(1).Info("Resolved ipp response processing", "off", ippResponseOff, "reason", ippResponseReason)
 	}
 
 	resources, err := PostRender(ctx, log, tenant, rendered, params)
@@ -179,13 +192,40 @@ func RunPlatformWithReader(
 			KuadrantDetectionWarning: params.KuadrantDetectionWarning,
 		}, nil
 	}
+	if switchOutcome.blockedReason != "" && legacyEnvoyFilter != nil {
+		ef, decision, err := renderEnvoyFilterWhileMigrationBlocked(ctx, log, c, apiReader, legacyEnvoyFilter, &params,
+			platformContext.GatewayRef, configUID(mcfg))
+		if err != nil {
+			return nil, err
+		}
+		if ef != nil {
+			ippResponseOff, ippResponseReason = decision.off, decision.reason
+			resources = append(resources, *ef)
+		}
+	}
+
+	ippEnvoyFilter := inspectIPPEnvoyFilter(ctx, log, apiReader, resources, params, ippResponseOff, ippResponseReason, configUID(mcfg))
 
 	if err := ApplyRendered(ctx, c, scheme, tenant, appNs, mcfg, resources); err != nil {
 		return nil, fmt.Errorf("apply: %w", err)
 	}
+	// applied builds the result of a reconcile that got past ApplyRendered.
+	applied := func(res RunResult) *RunResult {
+		res.Warnings = params.Warnings
+		res.KuadrantDetectionWarning = params.KuadrantDetectionWarning
+		res.IPPEnvoyFilter = ippEnvoyFilter
+		return &res
+	}
 
 	if err := cleanupLegacyMaaSAPIGatewayNetworkPolicy(ctx, c, appNs, mcfg.UID, log); err != nil {
 		return nil, fmt.Errorf("cleanup legacy maas-api gateway networkpolicy: %w", err)
+	}
+
+	if rendersMaaSAPIServiceMonitor(resources) {
+		// Best effort: nothing the tenant serves depends on it.
+		if err := cleanupLegacyMaaSAPIPodMonitor(ctx, c, appNs, mcfg.UID, log); err != nil {
+			log.Error(err, "Cleanup of the legacy maas-api PodMonitor failed; retrying on the next reconcile")
+		}
 	}
 
 	if err := syncMaaSParametersConfigMap(ctx, c, appNs, params, log); err != nil {
@@ -201,8 +241,7 @@ func RunPlatformWithReader(
 		return nil, fmt.Errorf("deployment status: %w", err)
 	}
 	if !ready {
-		return &RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason), Warnings: params.Warnings,
-			KuadrantDetectionWarning: params.KuadrantDetectionWarning}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason)}), nil
 	}
 	// Shared EnvoyFilter shape check for both legacy IPP and praxis (AGC).
 	// Praxis tenants skip *applying* IPP resources (SkipIPP) but still wait on
@@ -213,14 +252,12 @@ func RunPlatformWithReader(
 		return nil, fmt.Errorf("payload-processing EnvoyFilter status: %w", err)
 	}
 	if !ready {
-		return &RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason), Warnings: params.Warnings,
-			KuadrantDetectionWarning: params.KuadrantDetectionWarning}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: withMigrationBlockedDetail(detail, switchOutcome.blockedReason)}), nil
 	}
 	if switchOutcome.blockedReason != "" {
-		return &RunResult{DeploymentPending: true, Detail: switchOutcome.blockedReason, Warnings: params.Warnings,
-			KuadrantDetectionWarning: params.KuadrantDetectionWarning}, nil
+		return applied(RunResult{DeploymentPending: true, Detail: switchOutcome.blockedReason}), nil
 	}
-	return &RunResult{Warnings: params.Warnings, KuadrantDetectionWarning: params.KuadrantDetectionWarning}, nil
+	return applied(RunResult{}), nil
 }
 
 // resolveLokiReadEndpoint sets params.LokiReadEndpoint (and the token
@@ -1218,7 +1255,7 @@ func applyMaaSAPIPreserveEgressConfig(ctx context.Context, c client.Client, para
 		}
 		return fmt.Errorf("get NetworkPolicy %s/%s: %w", appNs, baseMaaSAPIEgressRestrictNetworkPolicyName, err)
 	}
-	if !isMaaSManagedNetworkPolicy(np, mcfg.UID) || !networkPolicyDeclaresEgress(np) {
+	if !isMaaSManagedObject(np, mcfg.UID) || !networkPolicyDeclaresEgress(np) {
 		return nil
 	}
 
@@ -1249,18 +1286,18 @@ func applyMaaSAPIPreserveEgressConfig(ctx context.Context, c client.Client, para
 	return nil
 }
 
-// isMaaSManagedNetworkPolicy reports whether maas-controller may delete a
-// rendered NetworkPolicy during cleanup. External controller ownership wins.
-func isMaaSManagedNetworkPolicy(np *unstructured.Unstructured, configUID types.UID) bool {
-	for _, ref := range np.GetOwnerReferences() {
+// isMaaSManagedObject reports whether maas-controller may delete an object it
+// rendered during cleanup. External controller ownership wins.
+func isMaaSManagedObject(obj *unstructured.Unstructured, configUID types.UID) bool {
+	for _, ref := range obj.GetOwnerReferences() {
 		if ref.Controller != nil && *ref.Controller && ref.UID != configUID {
 			return false
 		}
 	}
-	if hasConfigControllerOwner(np, configUID) {
+	if hasConfigControllerOwner(obj, configUID) {
 		return true
 	}
-	return hasSSAFieldManager(np, ssaFieldOwner)
+	return hasSSAFieldManager(obj, ssaFieldOwner)
 }
 
 // cleanupMaaSAPIEgressNetworkPolicy deletes maas-api-egress-restrict when
@@ -1278,7 +1315,7 @@ func cleanupMaaSAPIEgressNetworkPolicy(ctx context.Context, c client.Client, app
 		return fmt.Errorf("get NetworkPolicy %s/%s: %w", appNs, baseMaaSAPIEgressRestrictNetworkPolicyName, err)
 	}
 
-	if !isMaaSManagedNetworkPolicy(np, configUID) {
+	if !isMaaSManagedObject(np, configUID) {
 		log.V(1).Info("Skipping maas-api egress NetworkPolicy cleanup; not managed by maas-controller",
 			"name", baseMaaSAPIEgressRestrictNetworkPolicyName, "namespace", appNs)
 		return nil
@@ -1313,7 +1350,7 @@ func cleanupLegacyMaaSAPIGatewayNetworkPolicy(
 		}
 		return fmt.Errorf("get NetworkPolicy %s/%s: %w", appNs, baseMaaSAPIGatewayNetworkPolicyName, err)
 	}
-	if !isMaaSManagedNetworkPolicy(np, configUID) {
+	if !isMaaSManagedObject(np, configUID) {
 		log.V(1).Info("Skipping legacy maas-api gateway NetworkPolicy cleanup; not managed by maas-controller",
 			"name", baseMaaSAPIGatewayNetworkPolicyName, "namespace", appNs)
 		return nil
@@ -1348,7 +1385,7 @@ func cleanupLegacyMaaSAPIGatewayNetworkPolicy(
 			}
 			return fmt.Errorf("get tenant scoped NetworkPolicy %s/%s: %w", appNs, scopedName, err)
 		}
-		if !isMaaSManagedNetworkPolicy(scopedPolicy, configUID) {
+		if !isMaaSManagedObject(scopedPolicy, configUID) {
 			log.Info("Deferring legacy maas-api gateway NetworkPolicy cleanup; tenant scoped policy is not managed by maas-controller",
 				"sharedName", baseMaaSAPIGatewayNetworkPolicyName,
 				"scopedName", scopedName,
@@ -1367,6 +1404,48 @@ func cleanupLegacyMaaSAPIGatewayNetworkPolicy(
 	}
 	if err := c.Delete(ctx, np, deleteOptions...); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete NetworkPolicy %s/%s: %w", appNs, baseMaaSAPIGatewayNetworkPolicyName, err)
+	}
+	return nil
+}
+
+// rendersMaaSAPIServiceMonitor reports whether resources hold the maas-api-metrics
+// ServiceMonitor that replaced the 3.5.x PodMonitor; overlays without it (xKS) never
+// rendered the PodMonitor.
+func rendersMaaSAPIServiceMonitor(resources []unstructured.Unstructured) bool {
+	return slices.ContainsFunc(resources, func(r unstructured.Unstructured) bool {
+		return r.GroupVersionKind() == GVKServiceMonitor && r.GetName() == maasAPIMetricsServiceMonitorName
+	})
+}
+
+// cleanupLegacyMaaSAPIPodMonitor deletes the maas-api-metrics PodMonitor that 3.5.x
+// rendered in the app namespace. Applying the render never deletes, so it would keep
+// scraping over plain HTTP next to the ServiceMonitor that replaced it. No later
+// release renders a PodMonitor of that name, so maas-controller ownership identifies it.
+// One annotated opendatahub.io/managed=false is kept.
+func cleanupLegacyMaaSAPIPodMonitor(ctx context.Context, c client.Client, appNs string, configUID types.UID, log logr.Logger) error {
+	pm := &unstructured.Unstructured{}
+	pm.SetGroupVersionKind(GVKPodMonitor)
+	key := types.NamespacedName{Namespace: appNs, Name: maasAPIMetricsServiceMonitorName}
+	if err := c.Get(ctx, key, pm); err != nil {
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("get PodMonitor %s: %w", key, err)
+	}
+	if !isMaaSManagedObject(pm, configUID) || pm.GetAnnotations()[AnnotationManaged] == "false" {
+		log.V(1).Info("Skipping legacy maas-api PodMonitor cleanup; not managed by maas-controller",
+			"name", maasAPIMetricsServiceMonitorName, "namespace", appNs)
+		return nil
+	}
+
+	log.Info("Deleting legacy maas-api PodMonitor; the maas-api-metrics ServiceMonitor replaced it",
+		"name", maasAPIMetricsServiceMonitorName, "namespace", appNs)
+	deleteOptions, err := validatedDeleteOptions(pm)
+	if err != nil {
+		return fmt.Errorf("prepare PodMonitor %s deletion: %w", key, err)
+	}
+	if err := c.Delete(ctx, pm, deleteOptions...); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete PodMonitor %s: %w", key, err)
 	}
 	return nil
 }

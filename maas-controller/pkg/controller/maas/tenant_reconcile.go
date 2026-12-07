@@ -184,8 +184,13 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return *result, err
 	}
 
+	// The Batch API routes get their creation limit whatever the state of the platform
+	// workloads, so this runs before the platform reconcile can return early.
+	batchLimitWarning := r.ensureBatchCreationLimits(ctx, log, &tenant, platformContext.GatewayRef, mcfg)
+
 	// Run platform reconciliation
-	runRes, result, err := r.reconcilePlatform(ctx, log, &tenant, platformContext, mcfg)
+	storedIPP := storedIPPResponseModesCondition(&tenant)
+	runRes, result, err := r.reconcilePlatform(ctx, log, &tenant, platformContext, mcfg, storedIPP)
 	if result != nil {
 		return *result, err
 	}
@@ -199,13 +204,13 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Aggregate all warnings and set Degraded condition once
-	r.aggregateWarningsAndSetDegraded(&tenant, prereqReport, runRes, usageLogsWarning)
+	r.aggregateWarningsAndSetDegraded(&tenant, prereqReport, runRes, usageLogsWarning, batchLimitWarning)
 
 	// Cleanup legacy resources
 	r.attemptLegacyCleanup(ctx, log)
 
 	// Set final status
-	return r.setFinalStatus(ctx, &tenant)
+	return r.setFinalStatus(ctx, &tenant, storedIPP)
 }
 
 func (r *TenantReconciler) handleDeletion(ctx context.Context, log logr.Logger, tenant *maasv1alpha1.MaasTenantConfig) (ctrl.Result, error) {
@@ -410,6 +415,7 @@ func (r *TenantReconciler) reconcilePlatform(
 	tenant *maasv1alpha1.MaasTenantConfig,
 	platformContext tenantreconcile.PlatformContext,
 	mcfg *maasv1alpha1.Config,
+	storedIPP *metav1.Condition,
 ) (*tenantreconcile.RunResult, *ctrl.Result, error) {
 	appNs := r.appNamespaceForTenant()
 	runRes, err := tenantreconcile.RunPlatformWithReader(
@@ -426,6 +432,10 @@ func (r *TenantReconciler) reconcilePlatform(
 		res := ctrl.Result{RequeueAfter: 45 * time.Second}
 		return nil, &res, nil
 	}
+	// The apply has happened. The status write in the DeploymentPending branch or in
+	// setFinalStatus stores the condition and records its transition event; the early returns
+	// in between store neither, and the next reconcile sets both again.
+	setIPPResponseModesCondition(tenant, runRes.IPPEnvoyFilter)
 
 	if err := r.ensureGatewayManagementAuth(ctx, log, tenant); err != nil {
 		log.Error(err, "failed to ensure gateway management auth, will retry")
@@ -447,6 +457,7 @@ func (r *TenantReconciler) reconcilePlatform(
 		if err := r.Status().Update(ctx, tenant); err != nil {
 			return nil, nil, err
 		}
+		r.recordIPPResponseModesTransition(tenant, storedIPP)
 		res := ctrl.Result{RequeueAfter: 20 * time.Second}
 		return nil, &res, nil
 	}
@@ -459,12 +470,14 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 	prereqReport tenantreconcile.PrerequisiteReport,
 	runRes *tenantreconcile.RunResult,
 	usageLogsWarning string,
+	batchLimitWarning string,
 ) {
 	var allWarnings []string
 	hasPrereqWarnings := len(prereqReport.Warnings) > 0
 	hasPlatformWarnings := runRes != nil && len(runRes.Warnings) > 0
 	hasKuadrantWarning := runRes != nil && runRes.KuadrantDetectionWarning != ""
 	hasUsageLogsWarning := usageLogsWarning != ""
+	hasBatchLimitWarning := batchLimitWarning != ""
 
 	if hasPrereqWarnings {
 		allWarnings = append(allWarnings, prereqReport.Warnings...)
@@ -477,6 +490,9 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 	}
 	if hasUsageLogsWarning {
 		allWarnings = append(allWarnings, usageLogsWarning)
+	}
+	if hasBatchLimitWarning {
+		allWarnings = append(allWarnings, batchLimitWarning)
 	}
 
 	if len(allWarnings) > 0 {
@@ -493,6 +509,9 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 		if hasUsageLogsWarning {
 			warningKinds++
 		}
+		if hasBatchLimitWarning {
+			warningKinds++
+		}
 
 		var reason string
 		switch {
@@ -504,8 +523,10 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 			reason = "InvalidReplicaAnnotation"
 		case hasKuadrantWarning:
 			reason = "KuadrantDetectionUnverified"
-		default:
+		case hasUsageLogsWarning:
 			reason = "UsageLoggingNotProvided"
+		default:
+			reason = "BatchCreationLimitNotApplied"
 		}
 		setTenantCondition(tenant, tenantreconcile.ConditionTypeDegraded, metav1.ConditionTrue,
 			reason, strings.Join(allWarnings, "; "))
@@ -532,7 +553,7 @@ func (r *TenantReconciler) attemptLegacyCleanup(ctx context.Context, log logr.Lo
 	}
 }
 
-func (r *TenantReconciler) setFinalStatus(ctx context.Context, tenant *maasv1alpha1.MaasTenantConfig) (ctrl.Result, error) {
+func (r *TenantReconciler) setFinalStatus(ctx context.Context, tenant *maasv1alpha1.MaasTenantConfig, storedIPP *metav1.Condition) (ctrl.Result, error) {
 	tenant.Status.Phase = "Active"
 	if apimeta.IsStatusConditionTrue(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded) {
 		tenant.Status.Phase = "Degraded"
@@ -549,6 +570,7 @@ func (r *TenantReconciler) setFinalStatus(ctx context.Context, tenant *maasv1alp
 	if err := r.Status().Update(ctx, tenant); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.recordIPPResponseModesTransition(tenant, storedIPP)
 
 	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 }
@@ -821,6 +843,11 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 			namespace: gatewayNs,
 		},
 		{
+			gvk:       tenantreconcile.GVKEnvoyFilter,
+			name:      tenantreconcile.GatewayContentEncodingEnvoyFilterName(tenantID),
+			namespace: gatewayNs,
+		},
+		{
 			gvk:       tenantreconcile.GVKNetworkPolicy,
 			name:      tenantreconcile.PayloadProcessingNetworkPolicyName(tenantID),
 			namespace: gatewayNs,
@@ -858,7 +885,7 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 		log.Info("Deleted tenant resource", "gvk", res.gvk.Kind, "name", res.name, "namespace", res.namespace)
 	}
 
-	return nil
+	return r.deleteBatchCreationLimits(ctx, log, tenant, nil)
 }
 
 // cleanupMaaSSubscriptions deletes all MaaSSubscription CRs in the tenant namespace.
@@ -914,8 +941,11 @@ func (r *TenantReconciler) cleanupMaaSAuthPolicies(ctx context.Context, log logr
 	return true, nil
 }
 
-// ensureGatewayManagementAuth bootstraps maas-gateway-auth when missing so /maas-api/*
-// management endpoints receive Authorino identity headers (RHOAIENG-81214).
+// ensureGatewayManagementAuth ensures the gateway-level AuthPolicy (maas-gateway-auth
+// and per-tenant <gateway>-maas-auth) so /maas-api/* management endpoints receive
+// Authorino identity headers (RHOAIENG-81214). The policy is created when missing and
+// diff-and-updated when present so AITenant OIDC changes propagate without requiring
+// a MaaSAuthPolicy CR to exist (RHAI-27142).
 func (r *TenantReconciler) ensureGatewayManagementAuth(ctx context.Context, log logr.Logger, tenant *maasv1alpha1.MaasTenantConfig) error {
 	tenantID, err := tenantreconcile.TenantIdentifierFor(tenant)
 	if err != nil {
@@ -931,7 +961,6 @@ func (r *TenantReconciler) ensureGatewayManagementAuth(ctx context.Context, log 
 		GatewayNamespace:                r.GatewayNamespace,
 		ClusterAudience:                 r.ClusterAudience,
 		MetadataCacheTTL:                r.MetadataCacheTTL,
-		AuthzCacheTTL:                   r.MetadataCacheTTL,
 		TenantNamespaceDiscoveryEnabled: r.TenantNamespaceDiscoveryEnabled,
 	}
 
@@ -943,7 +972,7 @@ func (r *TenantReconciler) ensureGatewayManagementAuth(ctx context.Context, log 
 		return nil
 	}
 
-	return authR.ensureBaseGatewayAuthPolicy(
+	return authR.ensureGatewayAuthPolicy(
 		ctx, log,
 		authR.fetchOIDCConfig(ctx, log, tenant.Namespace),
 		authR.discoverXAPIKeyNeeded(ctx, log),

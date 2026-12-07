@@ -18,6 +18,8 @@ MULTITENANCY_PHASE_TIMEOUT = int(os.environ.get("E2E_MULTITENANCY_PHASE_TIMEOUT"
 # Parallel workers can create many simulators at once; 180s was flaking on
 # MinimumReplicasUnavailable under Konflux group-test load (see PR #1521 run).
 MODEL_BACKEND_READY_TIMEOUT = int(os.environ.get("E2E_MODEL_BACKEND_READY_TIMEOUT", "300"))
+# Per-tenant Gateway Programmed wait (oc wait); Shepard nightly sets 600 on shared pools.
+GATEWAY_PROGRAMMED_TIMEOUT = int(os.environ.get("E2E_GATEWAY_PROGRAMMED_TIMEOUT", "300"))
 
 from test_helper import (
     DEPLOYMENT_NAMESPACE,
@@ -203,11 +205,9 @@ def is_gateway_auth_denial(response: requests.Response) -> bool:
     """True when a 401/403 is the gateway AuthPolicy's verdict, not a reload gap.
 
     Authorino's denials carry ``x-ext-auth-reason`` and the wasm-shim forwards it
-    even when the body is empty. Unknown API keys get exactly that: maas-api
-    validation returns no groups, the ``subscription-info`` metadata is never
-    fetched, and the policy's unauthorized body expression renders empty. The
-    header's value varies across Authorino versions, so only its presence counts.
-    Empty 401/403 without it stay transient (``_is_transient_gateway_response``).
+    even when the body is empty. The header's value varies across Authorino
+    versions, so only its presence counts. Without it, empty 401/403 and the
+    generic 403 body stay transient (``_is_transient_gateway_response``).
     """
     if response.status_code not in (401, 403):
         return False
@@ -803,10 +803,11 @@ def cluster_domain_from_default_route() -> str:
     raise RuntimeError(f"could not determine cluster apps domain from routes in {GATEWAY_NAMESPACE}")
 
 
-def wait_for_gateway_programmed(gateway_name: str, *, timeout: int = 300) -> None:
-    # 300s: on a fresh cluster the first per-tenant gateway reconcile waits
-    # on cold image pulls and istiod warm-up; the second tenant can exceed
-    # a tighter window even though nothing is wrong.
+def wait_for_gateway_programmed(
+    gateway_name: str, *, timeout: int | None = None
+) -> None:
+    if timeout is None:
+        timeout = GATEWAY_PROGRAMMED_TIMEOUT
     result = _oc_run(
         [
             "wait",
@@ -1661,11 +1662,11 @@ def deployment_log_snapshot(
     return ""
 
 
-def extproc_deployment_uses_praxis(
+def _extproc_deployment_praxis_decision(
     deployment_name: str,
     namespace: str = GATEWAY_NAMESPACE,
-) -> bool:
-    """True when the deployment runs odh-praxis-extproc (not legacy Go IPP)."""
+) -> bool | None:
+    """True when the deployment is praxis, False when legacy IPP, None when lookup failed."""
     image_result = _oc_run(
         [
             "get",
@@ -1690,15 +1691,24 @@ def extproc_deployment_uses_praxis(
         ],
         timeout=60,
     )
-    if image_result.returncode != 0:
-        return False
-    image = (image_result.stdout or "").strip()
+    if image_result.returncode != 0 and args_result.returncode != 0:
+        return None
+    image = (image_result.stdout or "").strip() if image_result.returncode == 0 else ""
     args = (args_result.stdout or "").strip() if args_result.returncode == 0 else ""
     return (
         "odh-praxis-extproc" in image
         or "praxis-extproc" in image
         or "/etc/praxis/extproc.yaml" in args
     )
+
+
+def extproc_deployment_uses_praxis(
+    deployment_name: str,
+    namespace: str = GATEWAY_NAMESPACE,
+) -> bool:
+    """True when the deployment runs odh-praxis-extproc (not legacy Go IPP)."""
+    decision = _extproc_deployment_praxis_decision(deployment_name, namespace)
+    return bool(decision)
 
 
 def ipp_logs_show_recent_activity(log_text: str) -> bool:
@@ -1761,7 +1771,29 @@ def aitenant_cleanup_resource_refs(case: dict[str, str]) -> list[tuple[str, str,
 
 
 def wait_for_aitenant_cleanup_resources(case: dict[str, str], *, timeout: int = 180) -> None:
+    """Wait until the tenant's platform objects exist.
+
+    ``payload-processing-reader`` is the legacy IPP ClusterRoleBinding.
+    A praxis deployment at the same payload-processing name does not get one:
+    maas-controller omits it and deletes any leftover when SkipIPP is set.
+    The delete wait still requires the binding to be gone.
+    """
+    names = per_tenant_ipp_names(case["tenant_label_name"])
     for kind, name, namespace in aitenant_cleanup_resource_refs(case):
+        if kind == "clusterrolebinding" and name == names["clusterrolebinding"]:
+            def _praxis_decision_resolved():
+                decision = _extproc_deployment_praxis_decision(names["processing_deployment"])
+                if decision is None:
+                    return False
+                return (decision,)
+
+            is_praxis = wait_until(
+                _praxis_decision_resolved,
+                timeout,
+                f"praxis detection for {names['processing_deployment']}",
+            )[0]
+            if is_praxis:
+                continue
         wait_for_json(kind, name, namespace, timeout=timeout)
 
 

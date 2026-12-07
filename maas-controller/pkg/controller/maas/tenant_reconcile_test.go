@@ -323,6 +323,7 @@ func TestTenantReconcile_AITenantManagedDefaultDeletionCleansPlatformResources(t
 		tenantTestUnstructured(tenantreconcile.GVKCronJob, appNS, tenantreconcile.MaaSAPIKeyCleanupCronJobName("")),
 		tenantTestUnstructured(tenantreconcile.GVKTokenRateLimitPolicy, gatewayNS, tenantreconcile.GatewayTokenRateLimitDefaultDenyPolicyName("")),
 		tenantTestUnstructured(tenantreconcile.GVKDestinationRule, gatewayNS, tenantreconcile.GatewayDestinationRuleName("")),
+		batchTestPolicy("batch-api", batchCreationLimitPolicyPrefix+"batch-gateway-apiserver", tenantNS),
 	}
 
 	cl := fake.NewClientBuilder().
@@ -1142,14 +1143,15 @@ func TestTenantReconcile_InvalidTenantIdentifierFailsAfterDeletionCheck(t *testi
 
 func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 	tests := []struct {
-		name             string
-		prereqWarnings   []string
-		replicaWarnings  []string
-		kuadrantWarning  string
-		usageLogsWarning string
-		wantReason       string
-		wantStatus       metav1.ConditionStatus
-		wantMessage      string
+		name              string
+		prereqWarnings    []string
+		replicaWarnings   []string
+		kuadrantWarning   string
+		usageLogsWarning  string
+		batchLimitWarning string
+		wantReason        string
+		wantStatus        metav1.ConditionStatus
+		wantMessage       string
 	}{
 		{
 			name:            "no warnings",
@@ -1215,6 +1217,13 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 			wantMessage:      "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
 		},
 		{
+			name:              "batch creation limit warning only",
+			batchLimitWarning: "batch creation limit not applied: boom",
+			wantReason:        "BatchCreationLimitNotApplied",
+			wantStatus:        metav1.ConditionTrue,
+			wantMessage:       "batch creation limit not applied: boom",
+		},
+		{
 			name:             "usage logging warning with prerequisite warning",
 			prereqWarnings:   []string{"DSCI monitoring stack not available"},
 			usageLogsWarning: "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
@@ -1269,7 +1278,7 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 				Scheme: s,
 			}
 
-			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning)
+			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning, tt.batchLimitWarning)
 
 			degradedCond := apimeta.FindStatusCondition(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded)
 			g.Expect(degradedCond).NotTo(BeNil(), "Degraded condition should be set")
@@ -1278,4 +1287,37 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 			g.Expect(degradedCond.Message).To(Equal(tt.wantMessage), "Degraded message mismatch")
 		})
 	}
+}
+
+// The compressor/decompressor EnvoyFilter lives in the gateway namespace, where the
+// tenant's owner references cannot reach it: deleting the tenant has to delete it.
+func TestTenantCleanup_RemovesGatewayContentEncodingEnvoyFilter(t *testing.T) {
+	g := NewWithT(t)
+	s := tenantTestScheme(t)
+	ctx := context.Background()
+
+	const tenantName = "team-encoding-delete"
+	tenant := newAITenantManagedTenantConfig("ai-tenant-"+tenantName, tenantName)
+	key := client.ObjectKey{
+		Name:      tenantreconcile.GatewayContentEncodingEnvoyFilterName(tenantName),
+		Namespace: testTenantGatewayNamespace,
+	}
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
+	existing.SetName(key.Name)
+	existing.SetNamespace(key.Namespace)
+
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(tenant, existing).Build()
+	r := &TenantReconciler{
+		Client:           cl,
+		Scheme:           s,
+		AppNamespace:     "opendatahub",
+		GatewayNamespace: testTenantGatewayNamespace,
+	}
+
+	g.Expect(r.cleanupTenantResources(ctx, ctrl.Log, tenant)).To(Succeed())
+
+	got := &unstructured.Unstructured{}
+	got.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
+	g.Expect(apierrors.IsNotFound(cl.Get(ctx, key, got))).To(BeTrue(), "EnvoyFilter %s should be deleted with its tenant", key)
 }
