@@ -4241,7 +4241,7 @@ func TestGovernance_ActivePairing(t *testing.T) {
 }
 
 // TestGovernance_PairingRemoved verifies that when a previously governed model
-// loses its governance pairing, it transitions away from Ready with reason GovernanceGap.
+// loses its governance pairing, it transitions away from Ready with reason GovernanceParentMissing.
 func TestGovernance_PairingRemoved(t *testing.T) {
 	const testKind = "_test_gov_removed"
 	backendHandlerFactories[testKind] = func(_ *MaaSModelRefReconciler) BackendHandler {

@@ -93,10 +93,10 @@ type ModelReference struct {
 //
 // Phase semantics with governance:
 //   - Pending: the model is not yet ready — either the backend is initializing
-//     or no active MaaSSubscription + MaaSAuthPolicy pairing has been found.
+//     or no MaaSSubscription + MaaSAuthPolicy pairing has been found.
 //   - Ready: the model backend is healthy AND at least one governance pairing
-//     (MaaSSubscription + MaaSAuthPolicy) is active. Authorized inference is possible.
-//   - Unhealthy: the model has active governance but the backend (routes, gateways,
+//     (MaaSSubscription + MaaSAuthPolicy) exists, whatever the parents' phase.
+//   - Unhealthy: the model is governed but the backend (routes, gateways,
 //     or inference service) has a runtime/health failure. GovernanceAttached remains
 //     True while RuntimeReady is False.
 //   - Failed: a non-recoverable reconciliation error occurred.
@@ -104,8 +104,10 @@ type ModelReference struct {
 //
 // Condition types:
 //   - Ready: overall readiness (True only when both governance and runtime are healthy).
-//   - GovernanceAttached: whether the model is covered by at least one active
-//     MaaSSubscription + MaaSAuthPolicy pairing. No admin CR names, namespaces,
+//   - GovernanceAttached: whether the model is covered by at least one
+//     MaaSSubscription + MaaSAuthPolicy pairing in its tenant, whatever the
+//     parents' phase. A parent being deleted doesn't pair, and the model's
+//     AITenant must exist and not be in deletion. No admin CR names, namespaces,
 //     or UIDs appear in any status field.
 //   - RuntimeReady: whether the model backend is healthy and serving, independent
 //     of governance state.
@@ -170,7 +172,8 @@ type MaaSModelStatus struct {
 	// Conditions represent the latest available observations of the model's state.
 	// Condition types include:
 	//   - Ready: overall readiness (governance + runtime).
-	//   - GovernanceAttached: active MaaSSubscription + MaaSAuthPolicy pairing exists.
+	//   - GovernanceAttached: a MaaSSubscription + MaaSAuthPolicy pairing in the
+	//     model's tenant exists, whatever the parents' phase.
 	//   - RuntimeReady: backend is healthy and serving.
 	//   - OpenShiftRouteLookupReady: whether the controller can currently resolve
 	//     the Gateway's OpenShift Route endpoint.

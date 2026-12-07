@@ -32,7 +32,9 @@ const (
 // Condition types for MaaSModelRef status.conditions.
 const (
 	// ConditionGovernanceAttached indicates whether the model is covered by
-	// at least one active MaaSSubscription + MaaSAuthPolicy pairing.
+	// at least one MaaSSubscription + MaaSAuthPolicy pairing in its tenant,
+	// whatever the parents' phase. A parent being deleted doesn't pair, and the
+	// model's AITenant must exist and not be in deletion.
 	ConditionGovernanceAttached = "GovernanceAttached"
 
 	// ConditionRuntimeReady indicates whether the model's backend
@@ -103,19 +105,23 @@ const (
 	// to the current mode or resource shape.
 	ReasonNotApplicable ConditionReason = "NotApplicable"
 
-	// ReasonNoPairingFound indicates no active MaaSSubscription + MaaSAuthPolicy
-	// pairing was found for the model.
+	// ReasonNoPairingFound is no longer set on MaaSModelRef; the
+	// GovernanceParent* and GovernanceTenantMismatch reasons replaced it. Kept so
+	// the reason enum stays compatible.
 	ReasonNoPairingFound ConditionReason = "NoPairingFound"
 
 	// ReasonGovernancePaired indicates the model is covered by at least one
-	// active subscription + auth policy pairing.
+	// subscription + auth policy pairing.
 	ReasonGovernancePaired ConditionReason = "GovernancePaired"
 
-	// ReasonGovernanceGap indicates the model was previously governed but lost
-	// its governance pairing.
+	// ReasonGovernanceGap is no longer set on MaaSModelRef; the
+	// GovernanceParent* and GovernanceTenantMismatch reasons replaced it. Kept so
+	// the reason enum stays compatible.
 	ReasonGovernanceGap ConditionReason = "GovernanceGap"
 
-	// ReasonGovernanceParentMissing indicates that a governance parent is absent.
+	// ReasonGovernanceParentMissing indicates that no MaaSSubscription or no
+	// MaaSAuthPolicy references the model, or that the model's AITenant doesn't
+	// exist.
 	ReasonGovernanceParentMissing ConditionReason = "GovernanceParentMissing"
 
 	// ReasonGovernanceParentTerminating indicates that a governance parent is
