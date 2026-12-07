@@ -4017,14 +4017,14 @@
 <p>If this returns hundreds or more, the <code>user</code> label is driving high cardinality.</p>
 <p><strong>Fix:</strong> Disable <code>captureUser</code> or <code>captureGroup</code> if per-user or per-group metrics are not required for billing. Per-user token data remains available through the MaaS API even with metrics labels disabled.</p>
 <h3 id="symptom-rate-limiting-is-not-applied-consistently">Symptom: Rate limiting is not applied consistently</h3>
-<p><strong>Likely cause:</strong> Multiple TokenRateLimitPolicies targeting the same HTTPRoute (see the <a href="../../configuration-and-management/quota-and-access-configuration/#3-define-subscriptions-maassubscription">shared route warning</a> in the quota configuration guide).</p>
+<p><strong>Likely cause:</strong> A TokenRateLimitPolicy on the route is missing the affected subscription's limit group — for example a policy left stale by an interrupted reconcile. Sharing one HTTPRoute between multiple model references is itself supported: every TRLP on a shared route carries the limit groups of all subscriptions on that route, so whichever policy the gateway enforces covers every tenant (see the note on <a href="../../configuration-and-management/quota-and-access-configuration/#3-define-subscriptions-maassubscription">multiple model references on one HTTPRoute</a> in the quota configuration guide).</p>
 <p><strong>Diagnosis:</strong></p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="c1"># Find TRLPs sharing the same HTTPRoute</span>
 <a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>kubectl<span class="w"> </span>get<span class="w"> </span>tokenratelimitpolicy<span class="w"> </span>-A<span class="w"> </span>-o<span class="w"> </span>json<span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="w">  </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">&#39;.items[] | select(.spec.targetRef.kind==&quot;HTTPRoute&quot;) | &quot;\(.metadata.namespace)/\(.metadata.name) → \(.spec.targetRef.name)&quot;&#39;</span><span class="w"> </span><span class="p">|</span><span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a><span class="w">  </span>sort<span class="w"> </span><span class="p">|</span><span class="w"> </span>uniq<span class="w"> </span>-d<span class="w"> </span>-f2
 </code></pre></div>
-<p><strong>Fix:</strong> Use dedicated HTTPRoutes per model to ensure independent rate limiting.</p>
+<p><strong>Fix:</strong> Re-save the model's MaaSModelRef (any metadata change triggers a rebuild of the policies on its route), or delete the stale TokenRateLimitPolicy and let the controller recreate it; then confirm the enforced TRLP's limits include the subscription's identity. Dedicated HTTPRoutes per model are no longer required for correct rate limiting on shared routes.</p>
 <h2 id="reduce-llminferenceservice-route-matches">Reduce LLMInferenceService route matches</h2>
 <p>Kuadrant's gateway config size scales with <strong>HTTPRoute matches</strong>, not with how many <code>backendRef</code>s share a rule. A default LLMInferenceService HTTPRoute still has about <strong>19 matches</strong> even after Exact paths share a single backend. Ten of those matches are per-model path URLs that body-based OpenAI clients never use once IPP (or Praxis) injects the model-routing header.</p>
 <p>KServe LLMInferenceService supports an opt-in annotation that drops those path matches (<a href="https://github.com/kserve/kserve/pull/6306">kserve/kserve#6306</a>):</p>
@@ -4084,7 +4084,7 @@
 <li><strong>Keep telemetry labels minimal</strong> — leave <code>captureUser</code> and <code>captureGroup</code> disabled unless you have a specific billing or compliance requirement.</li>
 <li><strong>Monitor counter growth</strong> — periodically check the number of TokenRateLimitPolicies and Prometheus time series for MaaS metrics.</li>
 <li><strong>Use Redis for Limitador</strong> in production — persistent storage prevents counter resets on pod restarts and provides better visibility into counter counts. See <a href="../limitador-persistence/">Limitador Persistence</a>.</li>
-<li><strong>Use dedicated routes per model</strong> — avoids TRLP conflicts and simplifies cardinality accounting.</li>
+<li><strong>Prefer dedicated routes per model when practical</strong> — per-tenant model references on a shared HTTPRoute are supported and per-subscription limits stay independent (see the quota configuration guide), but dedicated routes keep TokenRateLimitPolicy and cardinality accounting simpler.</li>
 <li><strong>Reuse a small set of rates</strong> - every distinct rate set on a model adds a limit to the gateway wasm config, while another subscription at an existing rate adds only a predicate clause. See <a href="#gateway-config-size">Gateway Config Size</a>.</li>
 <li><strong>Prefer model-based-routing-only when using body-based routing</strong> — drops unused LLMInferenceService path matches (~19 → ~9) so Kuadrant pays less per limit. See <a href="#reduce-llminferenceservice-route-matches">Reduce LLMInferenceService route matches</a>.</li>
 </ol>
@@ -4118,7 +4118,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="October 29, 2026 21:56:49 UTC">October 29, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 7, 2026 21:54:43 UTC">December 7, 2026</span>
   </span>
 
     
