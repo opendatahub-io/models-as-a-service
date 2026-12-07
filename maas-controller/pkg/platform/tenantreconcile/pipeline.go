@@ -417,6 +417,9 @@ func reconcilePayloadProcessingSwitch(
 			if live[AnnotationPayloadProcessingStatus] != "" {
 				return staleTenantOutcome(), nil
 			}
+			if live[AnnotationPayloadProcessingType] == PayloadProcessingTypeIPP {
+				return switchedBackOutcome(), nil
+			}
 			gate, gateErr := evaluatePluginsConfigMapMigration(ctx, apiReader, *params, tenant)
 			if gateErr != nil {
 				return payloadProcessingSwitchOutcome{}, fmt.Errorf("evaluate plugins ConfigMap migration: %w", gateErr)

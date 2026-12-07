@@ -540,18 +540,70 @@ func TestHandoverDrainAnnotation(t *testing.T) {
 	}
 }
 
-// The tenant can be switched back to IPP after the pass read it. The fallback would then delete
-// the IPP the tenant is going back to.
+// switchBackToIPP selects IPP on the stored tenant config, as an operator does.
+func (f *handoverFixture) switchBackToIPP(ctx context.Context) {
+	f.t.Helper()
+	live := &maasv1alpha1.MaasTenantConfig{}
+	require.NoError(f.t, f.cl.Get(ctx, client.ObjectKeyFromObject(f.tenant), live))
+	live.Annotations[AnnotationPayloadProcessingType] = PayloadProcessingTypeIPP
+	require.NoError(f.t, f.cl.Update(ctx, live))
+}
+
+// A tenant switched back to IPP that the cache still shows on Praxis must be left as it is:
+// the pass would otherwise act for a switch that is over.
+func TestHandoverLeavesIPPAloneOnceTheTenantSwitchedBack(t *testing.T) {
+	stalePass := func(t *testing.T, f *handoverFixture) payloadProcessingSwitchOutcome {
+		t.Helper()
+		cached := f.stored()
+		f.switchBackToIPP(context.Background())
+		outcome, err := reconcilePayloadProcessingSwitch(context.Background(), f.cl, f.cl, cached, &f.params, f.config, logr.Discard())
+		require.NoError(t, err)
+		assert.Contains(t, outcome.handoverDetail, "switch back to IPP")
+		assert.True(t, outcome.keepLegacyEnvoyFilter, "IPP serves with its own EnvoyFilter")
+		assert.Zero(t, outcome.retryAfter, "the switch back is an annotation write, which starts the next pass")
+		assert.True(t, f.ippDeploymentExists())
+		return outcome
+	}
+	t.Run("a ready standby does not stop the IPP writers", func(t *testing.T) {
+		binding := handoverReaderBinding(handoverConfigUID)
+		f := newHandoverFixture(t, requestedAt(handoverStart, PraxisStandbyReady), time.Minute, binding)
+
+		stalePass(t, f)
+
+		assert.True(t, f.exists(GVKClusterRoleBinding, "", binding.GetName()), "the IPP the tenant goes back to needs its grant")
+		assert.Empty(t, f.stored().Annotations[AnnotationPayloadProcessingStatus], "the status would invite ai-gateway-controller in")
+	})
+	t.Run("a plugins ConfigMap the gate does not recognize blocks nothing", func(t *testing.T) {
+		f := newHandoverFixture(t, requestedAt(handoverStart, "staging"), time.Minute, customizedPluginsConfigMap())
+
+		outcome := stalePass(t, f)
+
+		assert.Empty(t, outcome.blockedReason)
+		stored := f.stored()
+		assert.Empty(t, stored.Annotations[AnnotationPayloadProcessingMigration], "an IPP tenant has no migration to block")
+		assert.Equal(t, PayloadProcessingHandoverRequested, stored.Annotations[AnnotationPayloadProcessingHandover], "the IPP pass ends the handover")
+	})
+}
+
+// The switch back to IPP can also land after the pass read the tenant config from the API
+// server. The fallback would then delete the IPP the tenant is going back to.
 func TestHandoverKeepsIPPWhenTheTenantSwitchesBackAsTheRequestTimesOut(t *testing.T) {
 	f := newHandoverFixture(t, requestedAt(handoverStart, ""), handoverAckTimeout)
-	cached := f.stored()
-	live := f.stored()
-	live.Annotations[AnnotationPayloadProcessingType] = PayloadProcessingTypeIPP
-	require.NoError(t, f.cl.Update(context.Background(), live))
+	switchedBack := false
+	apiReader := interceptor.NewClient(f.watchClient(), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			err := cl.Get(ctx, key, obj, opts...)
+			if _, isTenant := obj.(*maasv1alpha1.MaasTenantConfig); isTenant && !switchedBack {
+				switchedBack = true
+				f.switchBackToIPP(ctx)
+			}
+			return err
+		},
+	})
 
-	outcome, err := reconcilePayloadProcessingSwitch(context.Background(), f.cl, f.cl, cached, &f.params, f.config, logr.Discard())
+	outcome := f.reconcileThrough(f.cl, apiReader)
 
-	require.NoError(t, err)
+	require.True(t, switchedBack)
 	assert.True(t, outcome.keepLegacyEnvoyFilter)
 	assert.True(t, f.ippDeploymentExists(), "the fallback must not delete the IPP the tenant is going back to")
 	stored := f.stored()

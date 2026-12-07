@@ -207,7 +207,11 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// Set final status
 	final, err := r.setFinalStatus(ctx, &tenant, storedIPP)
-	return requeueNoLaterThan(final, runRes.RetryAfter), err
+	if err != nil {
+		// The error brings the retry: controller-runtime ignores a requeue delay returned with it.
+		return ctrl.Result{}, err
+	}
+	return requeueNoLaterThan(final, runRes.RetryAfter), nil
 }
 
 // requeueNoLaterThan shortens the requeue to retryAfter when the platform run asked to come

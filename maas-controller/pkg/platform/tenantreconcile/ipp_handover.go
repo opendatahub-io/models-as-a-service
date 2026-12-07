@@ -160,6 +160,17 @@ func staleTenantOutcome() payloadProcessingSwitchOutcome {
 	}
 }
 
+// switchedBackOutcome is the pending outcome of a pass whose cached tenant selects Praxis while
+// the API server already has it back on IPP. Going on would block the migration, stop the IPP
+// writers or delete IPP for a switch that is over. The switch back reaches the cache as an
+// annotation change, which starts the next pass.
+func switchedBackOutcome() payloadProcessingSwitchOutcome {
+	return payloadProcessingSwitchOutcome{
+		handoverDetail:        "waiting to observe the tenant's switch back to IPP; the legacy IPP keeps serving",
+		keepLegacyEnvoyFilter: true,
+	}
+}
+
 // handOverOrTearDown ends the switch of a praxis tenant whose migration gate allows it: by a
 // handover that keeps the legacy IPP serving until Praxis runs, or by deleting IPP now.
 func handOverOrTearDown(
