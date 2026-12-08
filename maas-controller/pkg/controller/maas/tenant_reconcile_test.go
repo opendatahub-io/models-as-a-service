@@ -323,6 +323,7 @@ func TestTenantReconcile_AITenantManagedDefaultDeletionCleansPlatformResources(t
 		tenantTestUnstructured(tenantreconcile.GVKCronJob, appNS, tenantreconcile.MaaSAPIKeyCleanupCronJobName("")),
 		tenantTestUnstructured(tenantreconcile.GVKTokenRateLimitPolicy, gatewayNS, tenantreconcile.GatewayTokenRateLimitDefaultDenyPolicyName("")),
 		tenantTestUnstructured(tenantreconcile.GVKDestinationRule, gatewayNS, tenantreconcile.GatewayDestinationRuleName("")),
+		batchTestPolicy("batch-api", batchCreationLimitPolicyPrefix+"batch-gateway-apiserver", tenantNS),
 	}
 
 	cl := fake.NewClientBuilder().
@@ -1142,14 +1143,15 @@ func TestTenantReconcile_InvalidTenantIdentifierFailsAfterDeletionCheck(t *testi
 
 func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 	tests := []struct {
-		name             string
-		prereqWarnings   []string
-		replicaWarnings  []string
-		kuadrantWarning  string
-		usageLogsWarning string
-		wantReason       string
-		wantStatus       metav1.ConditionStatus
-		wantMessage      string
+		name              string
+		prereqWarnings    []string
+		replicaWarnings   []string
+		kuadrantWarning   string
+		usageLogsWarning  string
+		batchLimitWarning string
+		wantReason        string
+		wantStatus        metav1.ConditionStatus
+		wantMessage       string
 	}{
 		{
 			name:            "no warnings",
@@ -1215,6 +1217,21 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 			wantMessage:      "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
 		},
 		{
+			name:              "batch creation limit warning only",
+			batchLimitWarning: "batch creation limit not applied: boom",
+			wantReason:        "BatchCreationLimitNotApplied",
+			wantStatus:        metav1.ConditionTrue,
+			wantMessage:       "batch creation limit not applied: boom",
+		},
+		{
+			name:              "batch creation limit warning with usage logging warning",
+			usageLogsWarning:  "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
+			batchLimitWarning: "batch creation limit not applied: boom",
+			wantReason:        "MultipleWarnings",
+			wantStatus:        metav1.ConditionTrue,
+			wantMessage:       "Usage-logs EnvoyFilter not deployed: manifest or CRD not available; batch creation limit not applied: boom",
+		},
+		{
 			name:             "usage logging warning with prerequisite warning",
 			prereqWarnings:   []string{"DSCI monitoring stack not available"},
 			usageLogsWarning: "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
@@ -1269,7 +1286,7 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 				Scheme: s,
 			}
 
-			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning)
+			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning, tt.batchLimitWarning)
 
 			degradedCond := apimeta.FindStatusCondition(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded)
 			g.Expect(degradedCond).NotTo(BeNil(), "Degraded condition should be set")
