@@ -157,12 +157,16 @@ def require_opt_in():
 
 
 def require_guardrail_platform():
-    """Skip unless both CRDs the binding needs are installed."""
+    """Fail unless both CRDs the binding needs are installed.
+
+    A fail, not a skip: E2E_RUN_GUARDRAILS declares the platform is there, so a
+    missing CRD is a broken install, and a skip would report it green.
+    """
     require_opt_in()
     if not crd_installed(NEMO_CRD):
-        pytest.skip(f"{NEMO_CRD} is not installed")
+        pytest.fail(f"E2E_RUN_GUARDRAILS is set but {NEMO_CRD} is not installed")
     if not crd_installed(AIGUARDRAIL_CRD):
-        pytest.skip(f"{AIGUARDRAIL_CRD} is not installed")
+        pytest.fail(f"E2E_RUN_GUARDRAILS is set but {AIGUARDRAIL_CRD} is not installed")
 
 
 def create_namespace(name: str):

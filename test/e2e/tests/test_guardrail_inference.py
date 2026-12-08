@@ -217,10 +217,11 @@ def guardrail_platform():
 def guarded_model(gateway_url):
     """An ExternalModel on the default tenant, its subscription, API key and an
     attached, accepted AIGuardrail backed by the stub NeMo provider."""
+    # A fail, not a skip: the run opted in, so a missing dataplane is a broken install.
     if not extproc_deployment_uses_praxis("payload-processing", GATEWAY_NAMESPACE):
-        pytest.skip(
-            "default tenant payload-processing is not praxis-extproc; the AGC "
-            "guardrail dataplane is not active for the default tenant"
+        pytest.fail(
+            "E2E_RUN_GUARDRAILS is set but the default tenant payload-processing is "
+            "not praxis-extproc; the AGC guardrail dataplane is not active"
         )
 
     suffix = uuid.uuid4().hex[:6]
@@ -351,6 +352,31 @@ def guarded_model(gateway_url):
         _delete_crs_and_wait(reversed(tracked))
 
 
+@pytest.fixture
+def restore_provider(gateway_url, guarded_model):
+    """Bring the provider back after a test that deletes it.
+
+    Waits until a benign prompt is served again, not just for the binding and
+    the open check: maas-api's cache and the payload-processing rollout lag
+    both, so the module-scoped guarded_model holds for whichever test runs next.
+    """
+    yield
+    policy = guarded_model["policy"]
+    gr.deploy_stub_provider(_ns(), policy)
+    gr.assert_binding_published(gr.wait_for_accepted_reason(_ns(), "PolicyAccepted", name=policy))
+    _wait_extproc_compiled(guarded_model["header"])
+
+    def _served() -> bool:
+        response = _infer(gateway_url, guarded_model, guarded_model["api_key"], BENIGN_PROMPT)
+        assert response.status_code == 200, (
+            f"benign prompt still refused after restoring the provider: "
+            f"{response.status_code} {response.text[:400]}"
+        )
+        return True
+
+    wait_until(_served, ENFORCEMENT_TIMEOUT, "benign prompt served after restoring the provider")
+
+
 def test_benign_prompt_passes_the_rails(gateway_url, guarded_model):
     """An attached policy must not break ordinary inference."""
     response = _infer(gateway_url, guarded_model, guarded_model["api_key"], BENIGN_PROMPT)
@@ -376,7 +402,7 @@ def test_tripping_prompt_is_not_served(gateway_url, guarded_model):
     )
 
 
-def test_unreachable_provider_fails_closed(gateway_url, guarded_model):
+def test_unreachable_provider_fails_closed(gateway_url, guarded_model, restore_provider):
     """Losing the provider must stop requests, not quietly stop guarding them.
 
     Deleting the NemoGuardrails withdraws the binding and AGC recompiles the
@@ -384,8 +410,6 @@ def test_unreachable_provider_fails_closed(gateway_url, guarded_model):
     after that was served unguarded against a policy the tenant believes is
     enforcing, which is the failure mode the proposal's fail-closed rule
     exists to prevent.
-
-    Runs last: it deletes the provider the fixtures above relied on.
     """
     policy = guarded_model["policy"]
     header = guarded_model["header"]

@@ -30,12 +30,13 @@
 #   MAAS_CONTROLLER_IMAGE - Custom MaaS controller image (optional)
 #   AI_GATEWAY_OPERATOR_IMAGE - Custom ai-gateway-operator image (optional)
 #   AI_GATEWAY_CONTROLLER_IMAGE - AIGC manager image; unset defaults to
-#                                quay.io/opendatahub/odh-ai-gateway-controller:odh-stable.
+#                                quay.io/opendatahub/odh-ai-gateway-controller:latest.
 #                                Set to empty to skip companion install.
 #   AIGC_GIT_URL / AIGC_GIT_REF - Optional overrides for deploy-aigc-companion.sh (defaults live in that script)
 #   E2E_RUN_GUARDRAILS - Install the NemoGuardrails CRD and run the guardrail tests
-#                        (default: true). One switch for both, so the tests never
-#                        run against a cluster that lacks their platform.
+#                        (default: true, false when AI_GATEWAY_CONTROLLER_IMAGE is
+#                        empty). One switch for both, so the tests never run
+#                        against a cluster that lacks their platform.
 #   DEPLOY_MODE - MaaS ownership mode (default: kustomize for presubmits)
 #   POLICY_ENGINE - Rate-limiting policy engine (default: rhcl)
 #   RHCL_STARTING_CSV - Optional RHCL operator startingCSV pin
@@ -103,19 +104,24 @@ EXTERNAL_OIDC=${EXTERNAL_OIDC:-false}
 export MAAS_API_IMAGE=${MAAS_API_IMAGE:-}
 export MAAS_CONTROLLER_IMAGE=${MAAS_CONTROLLER_IMAGE:-}
 export AI_GATEWAY_OPERATOR_IMAGE=${AI_GATEWAY_OPERATOR_IMAGE:-}
-# AIGC's odh-stable channel tag, not the mutable :latest of its main branch:
-# a CI run must not flip behavior because a companion merged overnight (the
-# fwn7x group-test failure was exactly that).
+# Default to AIGC main (Konflux :latest after AIGC #91). odh-stable lags that merge.
 # Unset → install companion; explicit empty → skip.
 if [[ -z "${AI_GATEWAY_CONTROLLER_IMAGE+x}" ]]; then
-    export AI_GATEWAY_CONTROLLER_IMAGE="quay.io/opendatahub/odh-ai-gateway-controller:odh-stable"
+    export AI_GATEWAY_CONTROLLER_IMAGE="quay.io/opendatahub/odh-ai-gateway-controller:latest"
 else
     export AI_GATEWAY_CONTROLLER_IMAGE
 fi
 # Gates both the NemoGuardrails CRD install and the guardrail tests, which read
-# it as their opt-in. Set to false to drop the CRD install and skip them.
+# it as their opt-in and fail when it is set but the platform is missing. Set
+# to false to drop the CRD install and skip them. Defaults to false when the
+# companion is skipped, since the AIGuardrail CRD and praxis come with it.
 # Lowercased so the shell gate below accepts exactly what the tests accept.
-E2E_RUN_GUARDRAILS="$(printf '%s' "${E2E_RUN_GUARDRAILS:-true}" | tr '[:upper:]' '[:lower:]')"
+if [[ -n "${AI_GATEWAY_CONTROLLER_IMAGE}" ]]; then
+    _guardrails_default=true
+else
+    _guardrails_default=false
+fi
+E2E_RUN_GUARDRAILS="$(printf '%s' "${E2E_RUN_GUARDRAILS:-${_guardrails_default}}" | tr '[:upper:]' '[:lower:]')"
 export E2E_RUN_GUARDRAILS
 export OPERATOR_CATALOG=${OPERATOR_CATALOG:-}
 export OPERATOR_IMAGE=${OPERATOR_IMAGE:-}
