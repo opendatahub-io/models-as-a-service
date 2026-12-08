@@ -1329,3 +1329,20 @@ func TestTenantCleanup_RemovesGatewayContentEncodingEnvoyFilter(t *testing.T) {
 	got.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
 	g.Expect(apierrors.IsNotFound(cl.Get(ctx, key, got))).To(BeTrue(), "EnvoyFilter %s should be deleted with its tenant", key)
 }
+
+func TestRequeueNoLaterThan(t *testing.T) {
+	for name, tc := range map[string]struct {
+		requeueAfter, retryAfter, want time.Duration
+	}{
+		"the platform run asks for nothing":  {requeueAfter: 20 * time.Second, want: 20 * time.Second},
+		"sooner than the pending requeue":    {requeueAfter: 20 * time.Second, retryAfter: 5 * time.Second, want: 5 * time.Second},
+		"later than the pending requeue":     {requeueAfter: 20 * time.Second, retryAfter: 2 * time.Minute, want: 20 * time.Second},
+		"a ready tenant with a drain to end": {retryAfter: 2 * time.Minute, want: 2 * time.Minute},
+		"a ready tenant with nothing to do":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := requeueNoLaterThan(ctrl.Result{RequeueAfter: tc.requeueAfter}, tc.retryAfter)
+			NewWithT(t).Expect(got.RequeueAfter).To(Equal(tc.want))
+		})
+	}
+}

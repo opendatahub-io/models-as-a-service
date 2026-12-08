@@ -316,7 +316,7 @@ A change of status or reason also records an event on the `MaasTenantConfig`.
 
 ## Annotations
 
-Optional metadata annotations that control per-tenant horizontal scaling.
+Optional metadata annotations that control per-tenant horizontal scaling and the [IPP to Praxis handover](#ipp-to-praxis-handover).
 
 ### Replica Count Overrides
 
@@ -371,6 +371,31 @@ spec:
   apiKeys:
     maxExpirationDays: 90
 ```
+
+### IPP to Praxis Handover
+
+When a tenant switches from the legacy IPP to Praxis (`maas.opendatahub.io/payload-processing-type: praxis`, once the [migration checks](../../migration/upgrade-to-3.6.md#ipp-praxis-api-translation-migration) allow it), IPP keeps serving until Praxis is running:
+
+1. ai-gateway-controller starts a Praxis standby next to IPP: `payload-processing--praxis-<tenant>` and `payload-pre-processing--praxis-<tenant>` in the gateway namespace (`payload-processing--praxis` and `payload-pre-processing--praxis` for the default tenant). The tenant is `Ready=False` and names what it waits for.
+2. When the standby is available, maas-controller stops the IPP controllers (the IPP pods keep answering from what they have already loaded), and ai-gateway-controller points the tenant's `payload-processing` EnvoyFilter at the standby. The tenant becomes `Ready`.
+3. IPP runs for the drain period, so that the requests it took can finish. Then maas-controller deletes it.
+4. ai-gateway-controller starts Praxis under the tenant's own names, moves the EnvoyFilter to it once it is available, and deletes the standby after one more drain period.
+
+| Annotation | Default | Valid Range | Description |
+|------------|---------|-------------|-------------|
+| `maas.opendatahub.io/payload-processing-handover-drain` | `2m` | `0s`–`30m` | How long a replaced payload processor keeps running after the gateway has left it. Keep it longer than the gateway's listener drain (see Long requests below), because connections opened before the move use the old processor until then. An invalid value is ignored and the default applies; the tenant reports it in a `Degraded` status condition while the legacy IPP drains. |
+
+What to expect:
+
+- **Resources.** The tenant runs two payload processors at a time until the handover ends: IPP and the standby, then the standby and Praxis under the tenant's own names. Leave room in the gateway namespace for one more set of the `payload-processing` and `payload-pre-processing` pods.
+- **Duration.** The time both payload processors need to start, plus two drain periods.
+- **Long requests.** Each move of the gateway (steps 2 and 4) changes the gateway's listener. Connections opened before the move finish on the processor they started with, until the gateway's listener drain ends: 45 seconds with the default OpenShift gateway proxy settings. A request still running then, streamed or not, is cut, whatever the drain annotation says.
+- **ExternalModels** are not covered: their routes and provider transport change owner when the gateway moves to the standby, and their requests can fail until their access and rate-limit policies follow the new routes, typically about a minute. That policy change also changes the gateway's listener once more, shortly after step 2.
+- **Fallback.** maas-controller deletes IPP before Praxis starts, as in earlier releases, when ai-gateway-controller does not answer the request for a standby within 5 minutes, or when the tenant's IPP Services do not select their pods by the `maas.opendatahub.io/tenant-instance` label.
+- **A reader binding maas-controller does not manage.** maas-controller stops the IPP controllers in step 2 by deleting the tenant's `payload-processing-reader` ClusterRoleBinding, and it deletes only a binding it manages. With any other binding of that name the handover waits at step 2 while IPP keeps serving, and the tenant's `Ready` condition names the binding. Delete it to continue.
+- A switch back to IPP still removes Praxis before IPP starts.
+
+The controllers record the progress in `maas.opendatahub.io/payload-processing-handover` and `maas.opendatahub.io/praxis-standby`. Do not edit them.
 
 ---
 
