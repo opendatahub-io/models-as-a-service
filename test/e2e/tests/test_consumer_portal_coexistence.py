@@ -11,7 +11,10 @@ end, and that it does not change authentication on the MaaS model routes:
     session that passes the portal AuthPolicy, reports the user's identity on
     /oauth2/userinfo, and is ended by /oauth2/sign_out.
   - The portal client's tokens carry the flattened MS-0007 identity contract
-    (org_id / org_name / roles, plain groups) that the portal AuthPolicy reads.
+    (org_id / org_name / roles, plain groups) that the portal AuthPolicy reads;
+    users without an organization get no org claims, the tenant-b realm's
+    portal tokens are bound to its issuer and client with plain groups, and
+    the ID token never carries the access-token-only claims.
   - On model paths a portal session grants nothing: the session alone is
     denied, a session plus an API key behaves exactly like the API key, and
     forged x-maas-* identity headers are rejected.
@@ -77,6 +80,9 @@ FORGED_IDENTITY_HEADERS = {
     "x-forwarded-id-token": "forged.id.token",
 }
 ORGANIZATION_CLAIMS = {"org_id", "org_name", "roles"}
+# tenant-b realm user and their groups (plain names).
+TENANT_B_USER = "charlie_sec_lead"
+TENANT_B_USER_GROUPS = ["Product-Security", "Project-Omega"]
 
 pytestmark = [
     pytest.mark.nightly,
@@ -116,10 +122,14 @@ def _audiences(claims: dict) -> list[str]:
     return [aud] if isinstance(aud, str) else aud
 
 
-def _request_portal_client_tokens(username: str) -> dict:
-    """Password-grant the portal client and return the token response."""
+def _request_portal_client_tokens(username: str, token_url_env: str = "OIDC_TOKEN_URL") -> dict:
+    """Password-grant the portal client and return the token response.
+
+    Both test realms register the portal client with the same ID and secret;
+    token_url_env picks the realm (OIDC_TOKEN_URL_TENANT_B for tenant-b).
+    """
     response = requests.post(
-        required_grid_env("OIDC_TOKEN_URL"),
+        required_grid_env(token_url_env),
         data={
             "grant_type": "password",
             "client_id": PORTAL_CLIENT_ID,
@@ -311,6 +321,33 @@ class TestPortalIdentityContract:
             claims = _decode_jwt_payload(tokens[kind])
             assert ORGANIZATION_CLAIMS.isdisjoint(claims), (
                 f"{kind} for grid_no_org must not carry {sorted(ORGANIZATION_CLAIMS & claims.keys())}"
+            )
+
+    @pytest.mark.parametrize(
+        ("username", "token_url_env"),
+        [(PORTAL_USER, "OIDC_TOKEN_URL"), (TENANT_B_USER, "OIDC_TOKEN_URL_TENANT_B")],
+        ids=["tenant-a", "tenant-b"],
+    )
+    def test_id_token_omits_access_token_only_claims(self, username: str, token_url_env: str):
+        """token_use=access and the maas-api audience belong to the access token only.
+
+        An access-token mapper enabled on the ID token would make the ID token
+        look like a maas-api access token.
+        """
+        claims = _decode_jwt_payload(_request_portal_client_tokens(username, token_url_env)["id_token"])
+        assert "token_use" not in claims, f"ID token carries token_use={claims['token_use']!r}"
+        assert "maas-api" not in _audiences(claims), f"ID token is addressed to maas-api: aud={claims.get('aud')!r}"
+
+    def test_tenant_b_tokens_carry_the_portal_client_contract(self):
+        """A second tenant's realm issues portal tokens bound to its issuer and the portal client, with
+        groups as plain names (the shape a second tenant's portal relies on)."""
+        tokens = _request_portal_client_tokens(TENANT_B_USER, "OIDC_TOKEN_URL_TENANT_B")
+        for kind in ("id_token", "access_token"):
+            claims = _decode_jwt_payload(tokens[kind])
+            assert claims.get("azp") == PORTAL_CLIENT_ID, f"{kind}: unexpected azp {claims.get('azp')!r}"
+            assert claims.get("iss", "").endswith("/realms/tenant-b"), f"{kind}: unexpected iss {claims.get('iss')!r}"
+            assert sorted(claims.get("groups", [])) == TENANT_B_USER_GROUPS, (
+                f"{kind}: groups must be plain group names, got {claims.get('groups')!r}"
             )
 
 
