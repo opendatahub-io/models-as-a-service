@@ -127,7 +127,7 @@ func TestRunPlatformPersistsResponseTranslationBeforeCleanupAndRetriesAfterFailu
 		gateway    = "translation-gateway"
 	)
 	scheme := praxisTestScheme(t)
-	tenant := praxisTenantConfig(appNS, tenantName)
+	tenant := teardownFirst(praxisTenantConfig(appNS, tenantName))
 	config := &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("config-uid")}}
 	owner := true
 	plugins := &corev1.ConfigMap{
@@ -205,7 +205,7 @@ func TestRunPlatformGatesOnlyUnsupportedExternalModelHandoffs(t *testing.T) {
 				gateway    = "translation-gateway"
 			)
 			scheme := praxisTestScheme(t)
-			tenant := praxisTenantConfig(appNS, tenantName)
+			tenant := teardownFirst(praxisTenantConfig(appNS, tenantName))
 			if test.setting != nil {
 				tenant.Spec.APITranslation = &maasv1alpha1.TenantAPITranslationConfig{Enabled: test.setting}
 			}
@@ -288,7 +288,7 @@ func TestRunPlatformPersistsAcceptedRiskBeforeCleanupFailureAndKeepsWarningAfter
 		gateway    = "translation-gateway"
 	)
 	scheme := praxisTestScheme(t)
-	tenant := praxisTenantConfig(appNS, tenantName)
+	tenant := teardownFirst(praxisTenantConfig(appNS, tenantName))
 	tenant.Spec.APITranslation = &maasv1alpha1.TenantAPITranslationConfig{Enabled: migrationBoolPtr(false)}
 	config := &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("config-uid")}}
 	owner := true

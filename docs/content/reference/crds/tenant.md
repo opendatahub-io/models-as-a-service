@@ -39,6 +39,7 @@ See [AITenant CRD](ai-tenant.md) for creating additional tenants.
 | maasApi | MaasAPIConfig | No | Replica count and resource configuration for the maas-api Deployment |
 | payloadProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-processing Deployment |
 | payloadPreProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-pre-processing Deployment |
+| batch | TenantBatchConfig | No | Settings for the Batch API paths served through the tenant Gateway; see [TenantBatchConfig](#tenantbatchconfig) |
 
 ---
 
@@ -207,6 +208,51 @@ spec:
 
 ---
 
+## TenantBatchConfig
+
+`spec.batch` holds settings for the Batch API paths, `/v1/batches` and `/v1/files`, that batch-gateway serves through the tenant Gateway.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| creationRateLimit | BatchCreationRateLimit | No | 20 per `1m` | How many batch jobs and files one user may create within a time window |
+
+### BatchCreationRateLimit
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| limit | int32 | Yes | Number of creation requests one user may send within the window. Valid range: 1–1000000. |
+| window | string | Yes | Time window of the limit, as a number from 1 to 9999 and a unit: `s`, `m` or `h` (for example `1m`, `24h`). Days are not supported. |
+
+The limit works as follows:
+
+- `POST /v1/batches` and `POST /v1/files` count against one limit, so a user who uploads a file and creates a job has used two.
+- Listing, polling, downloads, file deletion and `POST /v1/batches/{id}/cancel` are not counted.
+- The limit is counted per user. One user reaching it does not limit another.
+- A request over the limit gets `429 Too Many Requests`. The response does not name the limit or the window; this page does.
+- Each tenant has its own limit, taken from the `MaasTenantConfig` in its namespace.
+
+The controller attaches the limit to every HTTPRoute that the tenant Gateway accepted and that has a path match for `/v1/batches` (`PathPrefix` or `Exact`) with no method or with method `POST`. The route batch-gateway creates is one. The limit is a RateLimitPolicy named `maas-batch-limit-<route name>-<suffix>` in the route's namespace; the suffix is derived from the tenant namespace, so all policies of one tenant end with the same one. A Gateway without such a route gets no policy. A route that serves only `/v1/files`, or whose `/v1/batches` match is for another method such as `GET`, is not limited. If a policy cannot be applied, the `MaasTenantConfig` reports `Degraded` with reason `BatchCreationLimitNotApplied`, or `MultipleWarnings` when it has another warning at the same time. In both cases the condition message contains `batch creation limit not applied` and the cause. The condition reports a policy the controller could not apply. It does not report a policy that Kuadrant accepted but does not enforce: for that, check the `ENFORCED` column below.
+
+To change the limit, set `spec.batch.creationRateLimit`. Do not edit the policy: the controller overwrites it.
+
+```yaml
+spec:
+  batch:
+    creationRateLimit:
+      limit: 100
+      window: 1h
+```
+
+Remove the block to return to the default. To list the policies with the route each one targets and whether it is enforced (the `ENFORCED` column, which only `-o wide` shows):
+
+```bash
+kubectl get ratelimitpolicy -A -l app.kubernetes.io/component=batch-creation-limit -o wide
+```
+
+Keep no other RateLimitPolicy on the batch route: with two on one route, Kuadrant enforces only one of them. For the same reason, tenants that need different limits need a batch route each: a route attached to the Gateways of two tenants gets one of the two limits. While the two limits differ, both tenants report `Degraded` as described above, and the message names the route and the other tenant.
+
+---
+
 ## TenantTelemetryConfig
 
 `spec.telemetry` controls what telemetry data the platform collects.
@@ -270,7 +316,7 @@ A change of status or reason also records an event on the `MaasTenantConfig`.
 
 ## Annotations
 
-Optional metadata annotations that control per-tenant horizontal scaling.
+Optional metadata annotations that control per-tenant horizontal scaling and the [IPP to Praxis handover](#ipp-to-praxis-handover).
 
 ### Replica Count Overrides
 
@@ -325,6 +371,31 @@ spec:
   apiKeys:
     maxExpirationDays: 90
 ```
+
+### IPP to Praxis Handover
+
+When a tenant switches from the legacy IPP to Praxis (`maas.opendatahub.io/payload-processing-type: praxis`, once the [migration checks](../../migration/upgrade-to-3.6.md#ipp-praxis-api-translation-migration) allow it), IPP keeps serving until Praxis is running:
+
+1. ai-gateway-controller starts a Praxis standby next to IPP: `payload-processing--praxis-<tenant>` and `payload-pre-processing--praxis-<tenant>` in the gateway namespace (`payload-processing--praxis` and `payload-pre-processing--praxis` for the default tenant). The tenant is `Ready=False` and names what it waits for.
+2. When the standby is available, maas-controller stops the IPP controllers (the IPP pods keep answering from what they have already loaded), and ai-gateway-controller points the tenant's `payload-processing` EnvoyFilter at the standby. The tenant becomes `Ready`.
+3. IPP runs for the drain period, so that the requests it took can finish. Then maas-controller deletes it.
+4. ai-gateway-controller starts Praxis under the tenant's own names, moves the EnvoyFilter to it once it is available, and deletes the standby after one more drain period.
+
+| Annotation | Default | Valid Range | Description |
+|------------|---------|-------------|-------------|
+| `maas.opendatahub.io/payload-processing-handover-drain` | `2m` | `0s`–`30m` | How long a replaced payload processor keeps running after the gateway has left it. Keep it longer than the gateway's listener drain (see Long requests below), because connections opened before the move use the old processor until then. An invalid value is ignored and the default applies; the tenant reports it in a `Degraded` status condition while the legacy IPP drains. |
+
+What to expect:
+
+- **Resources.** The tenant runs two payload processors at a time until the handover ends: IPP and the standby, then the standby and Praxis under the tenant's own names. Leave room in the gateway namespace for one more set of the `payload-processing` and `payload-pre-processing` pods.
+- **Duration.** The time both payload processors need to start, plus two drain periods.
+- **Long requests.** Each move of the gateway (steps 2 and 4) changes the gateway's listener. Connections opened before the move finish on the processor they started with, until the gateway's listener drain ends: 45 seconds with the default OpenShift gateway proxy settings. A request still running then, streamed or not, is cut, whatever the drain annotation says.
+- **ExternalModels** are not covered: their routes and provider transport change owner when the gateway moves to the standby, and their requests can fail until their access and rate-limit policies follow the new routes, typically about a minute. That policy change also changes the gateway's listener once more, shortly after step 2.
+- **Fallback.** maas-controller deletes IPP before Praxis starts, as in earlier releases, when ai-gateway-controller does not answer the request for a standby within 5 minutes, or when the tenant's IPP Services do not select their pods by the `maas.opendatahub.io/tenant-instance` label.
+- **A reader binding maas-controller does not manage.** maas-controller stops the IPP controllers in step 2 by deleting the tenant's `payload-processing-reader` ClusterRoleBinding, and it deletes only a binding it manages. With any other binding of that name the handover waits at step 2 while IPP keeps serving, and the tenant's `Ready` condition names the binding. Delete it to continue.
+- A switch back to IPP still removes Praxis before IPP starts.
+
+The controllers record the progress in `maas.opendatahub.io/payload-processing-handover` and `maas.opendatahub.io/praxis-standby`. Do not edit them.
 
 ---
 

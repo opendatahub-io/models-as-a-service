@@ -91,11 +91,13 @@ type celPolicyVariant struct {
 	subscriptionKeys []string
 }
 
-// celPolicyVariants are the policy shapes the reconciler generates. Gateway policies
-// always get a guardrail catalog, possibly empty; nil would drop the guardrail rule.
+// celPolicyVariants are the policy shapes the reconciler generates. A reconciled gateway
+// policy gets a guardrail catalog, possibly empty. The bootstrap policy, which the tenant
+// reconcile creates before any MaaSAuthPolicy exists, has none and so no guardrail rule.
 func celPolicyVariants() map[string]celPolicyVariant {
 	noGuardrails := []guardrailHeader{}
 	return map[string]celPolicyVariant{
+		"bootstrap": {},
 		"default":   {guardrails: noGuardrails},
 		"x-api-key": {xAPIKeyEnabled: true, guardrails: noGuardrails},
 		"oidc-audience": {guardrails: noGuardrails, oidc: &oidcConfig{
@@ -206,6 +208,13 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 	bodyRoutedRequest := apiKeyRequest("/v1/chat/completions")
 	bodyRoutedRequest.headers["x-gateway-model-name"] = "llm/model-b"
 	validKey := celTestAPIKeyValidation("system:authenticated")
+	// batch-gateway serves the Batch API paths behind this policy, also on an install
+	// that has only the bootstrap policy.
+	batchVariants := append([]string{"bootstrap"}, everyVariant...)
+	batchIdentityHeaderRequest := apiKeyRequest("/v1/batches")
+	batchIdentityHeaderRequest.headers["x-maas-username"] = "mallory"
+	batchModelHeaderRequest := apiKeyRequest("/v1/batches")
+	batchModelHeaderRequest.headers["x-gateway-model-name"] = "llm/model-a"
 
 	return []gatewayPolicyCase{
 		{
@@ -548,6 +557,36 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 			wantDeniedBy:     "auth-valid",
 		},
 		{
+			name:             "API key whose validation failed is denied on a maas-api route",
+			variants:         everyVariant,
+			request:          apiKeyRequest("/maas-api/v1/models"),
+			maasAPI:          maasAPIReplies{validateEndpoint: maasAPIUnreachable},
+			wantMaaSAPICalls: []string{validateEndpoint},
+			wantDenyBody:     accessDenied,
+			wantReason:       "unauthorized",
+			wantDeniedBy:     "auth-valid",
+		},
+		{
+			name:             "API key whose validation failed is denied without a model",
+			variants:         everyVariant,
+			request:          apiKeyRequest("/v1/models"),
+			maasAPI:          maasAPIReplies{validateEndpoint: maasAPIUnreachable},
+			wantMaaSAPICalls: []string{validateEndpoint},
+			wantDenyBody:     accessDenied,
+			wantReason:       "unauthorized",
+			wantDeniedBy:     "auth-valid",
+		},
+		{
+			name:             "x-api-key whose validation failed is denied without a model",
+			variants:         []string{"x-api-key"},
+			request:          xAPIKeyRequest("/v1/models"),
+			maasAPI:          maasAPIReplies{validateEndpoint: maasAPIUnreachable},
+			wantMaaSAPICalls: []string{validateEndpoint},
+			wantDenyBody:     accessDenied,
+			wantReason:       "unauthorized",
+			wantDeniedBy:     "auth-valid",
+		},
+		{
 			name:             "expired API key is denied",
 			variants:         everyVariant,
 			request:          apiKeyRequest(celTestModelPath),
@@ -665,6 +704,83 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 			wantAllowed:           true,
 			wantMaaSAPICalls:      validateAndSelect,
 			wantRateLimitIdentity: true,
+		},
+		{
+			// A batch path names no model, so the request is authenticated and no
+			// subscription is selected. batch-gateway reads the user from X-MaaS-Username.
+			name:             "valid API key on a batch path",
+			variants:         batchVariants,
+			request:          apiKeyRequest("/v1/batches"),
+			maasAPI:          maasAPIReplies{validateEndpoint: validKey},
+			wantAllowed:      true,
+			wantMaaSAPICalls: []string{validateEndpoint},
+			wantHeaders: map[string]string{
+				"x-maas-username":     "alice",
+				"x-maas-group":        `["system:authenticated"]`,
+				"x-maas-subscription": "gold",
+			},
+			wantNoHeaders: []string{"x-maas-subscription-rate-limit-id", "x-maas-cost-center"},
+			// Creating a job or a file publishes the identity the batch creation limit counts on.
+			wantRateLimitIdentity: true,
+		},
+		{
+			name:        "TokenReview identity on a batch path",
+			variants:    batchVariants,
+			request:     tokenReviewRequest("/v1/files", []string{"dev"}),
+			wantAllowed: true,
+			wantHeaders: map[string]string{
+				"x-maas-username": "system:serviceaccount:ns:sa",
+				"x-maas-group":    `["system:authenticated","dev"]`,
+			},
+			wantRateLimitIdentity: true,
+		},
+		{
+			name:        "OIDC identity on a batch path",
+			variants:    oidcVariants,
+			request:     oidcRequest("/v1/batches/batch_abc", celTestOIDCClaims()),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-username": "alice"},
+		},
+		{
+			name:             "client-supplied identity header on a batch path is denied",
+			variants:         batchVariants,
+			request:          batchIdentityHeaderRequest,
+			maasAPI:          maasAPIReplies{validateEndpoint: validKey},
+			wantMaaSAPICalls: []string{validateEndpoint},
+			wantDenyBody:     accessDenied,
+			wantReason:       "unauthorized",
+			wantDeniedBy:     "deny-client-identity-headers",
+		},
+		{
+			// Where no ext-proc replaces x-gateway-model-name, as on the batch route, a
+			// client can send it. The policy then takes the request for a model request,
+			// which adds that model's subscription check to authentication.
+			name:     "model header on a batch path selects a subscription",
+			variants: batchVariants,
+			request:  batchModelHeaderRequest,
+			maasAPI:  maasAPIReplies{validateEndpoint: validKey, selectEndpoint: celTestSubscriptionInfo()},
+			wantSelectBody: map[string]any{
+				"groups":                []any{"system:authenticated"},
+				"username":              "alice",
+				"requestedSubscription": "gold",
+				"requestedModel":        "llm/model-a",
+			},
+			wantAllowed:           true,
+			wantMaaSAPICalls:      validateAndSelect,
+			wantRateLimitIdentity: true,
+		},
+		{
+			name:     "model header on a batch path for a model without access is denied",
+			variants: batchVariants,
+			request:  batchModelHeaderRequest,
+			maasAPI: maasAPIReplies{
+				validateEndpoint: validKey,
+				selectEndpoint:   subscription(func(info map[string]any) { info["accessAllowed"] = false }),
+			},
+			wantMaaSAPICalls: validateAndSelect,
+			wantDenyBody:     accessDenied,
+			wantReason:       "unauthorized",
+			wantDeniedBy:     "require-group-membership",
 		},
 		{
 			name:         "OIDC token for another client is denied",
@@ -844,8 +960,8 @@ func TestGatewayAuthPolicyCELCompilesForRHCL(t *testing.T) {
 	}
 }
 
-// A request without an Authorization header is unauthenticated, and no authentication
-// `when` fails on the missing header.
+// A request without an Authorization header is unauthenticated, on a model path and on a
+// batch path, and no authentication `when` fails on the missing header.
 func TestGatewayAuthPolicyWithoutAuthorizationHeader(t *testing.T) {
 	variants := celPolicyVariants()
 	oidcVariant, ok := variants["oidc-audience"]
@@ -860,17 +976,19 @@ func TestGatewayAuthPolicyWithoutAuthorizationHeader(t *testing.T) {
 		guardrails:     []guardrailHeader{},
 	}
 	for name, variant := range variants {
-		t.Run(name, func(t *testing.T) {
-			// given
-			gateway := newAuthorinoGateway(t, variant.spec(t), nil)
+		for _, path := range []string{celTestModelPath, "/v1/batches"} {
+			t.Run(name+path, func(t *testing.T) {
+				// given
+				gateway := newAuthorinoGateway(t, variant.spec(t), nil)
 
-			// when
-			outcome := gateway.evaluate(t, gatewayRequest{path: celTestModelPath})
+				// when
+				outcome := gateway.evaluate(t, gatewayRequest{path: path})
 
-			// then
-			if outcome.allowed || outcome.status != envoytype.StatusCode_Unauthorized || outcome.authenticatedBy != "" {
-				t.Errorf("allowed = %v, status = %v, authenticated by %q, want Unauthorized", outcome.allowed, outcome.status, outcome.authenticatedBy)
-			}
-		})
+				// then
+				if outcome.allowed || outcome.status != envoytype.StatusCode_Unauthorized || outcome.authenticatedBy != "" {
+					t.Errorf("allowed = %v, status = %v, authenticated by %q, want Unauthorized", outcome.allowed, outcome.status, outcome.authenticatedBy)
+				}
+			})
+		}
 	}
 }
