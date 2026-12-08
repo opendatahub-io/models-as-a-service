@@ -26,6 +26,7 @@ import time
 import pytest
 
 from multitenancy_helpers import (
+    DEFAULT_AITENANT_NAME,
     _oc_run,
     get_json_or_none,
     wait_for_deployment_available,
@@ -133,6 +134,58 @@ class TestPortalStackConvergence:
         for name in (PORTAL_ROUTE_NAME, OAUTH2_ROUTE_NAME):
             route = _wait_for_route_accepted(name)
             assert route is not None, f"HTTPRoute {name} did not become Accepted"
+
+    def test_portal_route_sets_tenant_headers(self, gateway_host):
+        """The portal route sets x-maas-tenant and x-maas-api-url for the BFF.
+
+        The BFF reads x-maas-tenant to know which tenant it serves and
+        x-maas-api-url for that tenant's maas-api endpoint. Only the
+        /maas-portal PathPrefix rule carries them — the bare-path redirect
+        rule and the oauth2 route must not.
+        """
+        route = _wait_for_route_accepted(PORTAL_ROUTE_NAME)
+        assert route is not None, f"HTTPRoute {PORTAL_ROUTE_NAME} not found"
+
+        def header_sets(rule: dict) -> dict:
+            values = {}
+            for rule_filter in rule.get("filters") or []:
+                if rule_filter.get("type") == "RequestHeaderModifier":
+                    for entry in (rule_filter.get("requestHeaderModifier") or {}).get("set") or []:
+                        values[entry.get("name")] = entry.get("value")
+            return values
+
+        want = {
+            "x-maas-tenant": DEFAULT_AITENANT_NAME,
+            "x-maas-api-url": f"https://{gateway_host}/maas-api",
+        }
+        saw_portal_rule = False
+        for rule in route.get("spec", {}).get("rules", []):
+            match = (rule.get("matches") or [{}])[0].get("path") or {}
+            if match.get("type") == "PathPrefix" and match.get("value") == "/maas-portal":
+                saw_portal_rule = True
+                sets = header_sets(rule)
+                for name, value in want.items():
+                    assert sets.get(name) == value, (
+                        f"Portal rule does not set {name} to {value}: {rule}"
+                    )
+            else:
+                for name in want:
+                    assert name not in header_sets(rule), (
+                        f"Non-portal rule must not set {name}: {rule}"
+                    )
+        assert saw_portal_rule, (
+            f"HTTPRoute {PORTAL_ROUTE_NAME} has no /maas-portal PathPrefix rule: {route['spec']}"
+        )
+
+        # The oauth2 route must not carry the headers either.
+        oauth2 = _wait_for_route_accepted(OAUTH2_ROUTE_NAME)
+        assert oauth2 is not None, f"HTTPRoute {OAUTH2_ROUTE_NAME} not found"
+        for rule in oauth2.get("spec", {}).get("rules", []):
+            sets = header_sets(rule)
+            for name in want:
+                assert name not in sets, (
+                    f"oauth2 rule must not set {name}: {rule}"
+                )
 
     def test_auth_proxy_deployment_available(self):
         """The auth proxy Deployment the routes point at is running.
