@@ -404,6 +404,8 @@ const (
 	celGroups = `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
 		`? (has(auth.metadata.apiKeyValidation.groups) ? auth.metadata.apiKeyValidation.groups : []) : ` +
 		celNonAPIKeyGroups
+	// celGroupsString is celGroups as one comma-separated string, the form metrics labels read.
+	celGroupsString           = `(` + celGroups + `).join(",")`
 	celAPIKeyGroupsHeaderJSON = `(has(auth.metadata.apiKeyValidation.groupsJSON) ` +
 		`? auth.metadata.apiKeyValidation.groupsJSON ` +
 		`: (has(auth.metadata.apiKeyValidation.groups) ` +
@@ -1039,6 +1041,8 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, 
 				},
 			},
 		},
+		// A token identity is an object and an API key identity is a string, so a key whose
+		// validation call failed matches neither allow.
 		"auth-valid": map[string]any{
 			"metrics":  false,
 			"priority": int64(0),
@@ -1050,6 +1054,7 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, 
 }
 allow {
   not input.auth.metadata.apiKeyValidation
+  is_object(input.auth.identity)
 }
 unexpired {
   not input.auth.metadata.apiKeyValidation.expiresAt
@@ -1405,7 +1410,7 @@ allow {
 						"json": map[string]any{
 							"properties": map[string]any{
 								"groups":     map[string]any{"expression": celGroups},
-								"groups_str": map[string]any{"expression": fmt.Sprintf(`(%s).join(",")`, celGroups)},
+								"groups_str": map[string]any{"expression": celGroupsString},
 								"userid": map[string]any{
 									"expression": celUsername,
 								},
@@ -1450,6 +1455,38 @@ allow {
 							},
 						},
 						"metrics": true, "priority": int64(0),
+					},
+					// A Batch API request names no model, so the identity filter above is
+					// skipped and the batch creation limit (ensureBatchCreationLimits)
+					// would have no user to count. This entry publishes auth.identity on
+					// the requests that limit counts. The identity filter is not widened
+					// instead: it reads subscription-info, which these requests do not
+					// fetch. With a client-sent x-gateway-model-name the identity filter
+					// runs and this entry stays out of its way.
+					//
+					// userid is the counter. The other properties are the ones the tenant
+					// TelemetryPolicy labels read: Kuadrant evaluates those labels with
+					// every rate-limit request, and one that cannot be resolved drops the
+					// limit for that request. No subscription is selected on a batch path.
+					//
+					// It has a priority of its own because Authorino cancels the other
+					// response items of a priority when one of them fails.
+					"batch-identity": map[string]any{
+						"when": []any{
+							map[string]any{
+								"predicate": celBatchCreationRequest + ` && !` + celModelIdentityAvailable,
+							},
+						},
+						"key": "identity",
+						"json": map[string]any{
+							"properties": map[string]any{
+								"userid":                map[string]any{"expression": celUsername},
+								"groups_str":            map[string]any{"expression": celGroupsString},
+								"selected_subscription": map[string]any{"expression": `""`},
+								"subscription_info":     map[string]any{"expression": `{}`},
+							},
+						},
+						"metrics": false, "priority": int64(2),
 					},
 				},
 			},
