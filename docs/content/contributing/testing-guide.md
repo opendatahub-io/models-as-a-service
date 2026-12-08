@@ -76,10 +76,13 @@ Tests are organized into **xdist groups** for parallel execution. All tests in a
 | `tenant_ipp_ext_*` | `test_tenant_external_model_*.py` (one group per file, e.g. `tenant_ipp_ext_attach`) | AGC/Praxis external models on tenant gateways (pass 1; split for wall clock) |
 | `tenant_ipp_extproc_*` | `test_praxis_extproc_restart.py`, `test_praxis_extproc_secret_rotation.py` | Praxis extproc lifecycle |
 | `tenant_auto_resolve` | `test_tenant_auto_resolve.py` | MaaSModelRef tenant auto-resolution from gateway parentRef |
-| `inference_priority` | `test_inference_priority.py`, `test_pool_payload_fidelity.py` | Pool-backed models on the default gateway: subscription `inferencePriority` / InferenceObjective, payload fidelity through the EPP (`serial`) |
+| `inference_priority` | `test_inference_priority.py`, `test_pool_payload_fidelity.py`, `test_tenant_ipp_payload_fidelity.py` | Pool-backed models: subscription `inferencePriority` / InferenceObjective and payload fidelity through the EPP on the default gateway, and payload fidelity on a tenant gateway served by the IPP (`serial`; the tenant module also `legacy_ipp_pass2b`) |
 | `echo_io` | `test_echo_large_io.py` | Large payload echo (`serial`) |
 | `large_io` | `test_large_io.py` | Large payload streaming inference (~3.2MB prompt / ~145MB SSE, gated by `E2E_LARGE_IO=1`); validates WASM/ext_proc/Envoy buffer limits and progressive SSE delivery on the streaming path (`serial`) |
 | `external` | `test_external_oidc.py`, `test_external_model_routing.py`, Grid governance modules | Externally gated OIDC/routing/admin tests |
+| `oidc_condition` | `test_oidc_ready_condition.py` | AITenant `OIDCReady` condition: happy path, failure reasons, recovery, removal (`serial`, `nightly`; skipped unless `EXTERNAL_OIDC=true`) |
+| `oidc_tenant_inference` | `test_oidc_tenant_inference.py` | Both-tenant happy path: realm-token API key mint and inference through each tenant's own gateway (`nightly`; skipped unless `EXTERNAL_OIDC=true`) |
+| `oidc_portal_stack` | `test_portal_stack_convergence.py` | Consumer portal stack convergence: routes Accepted, auth proxy available (`nightly`; skipped unless `EXTERNAL_OIDC=true` and `MAAS_PORTAL=true`) |
 
 
 Each test file declares exactly one `xdist_group` (see module-level `pytestmark`). Pass 1 runs parallel groups; `@serial_exclusive` runs alone in pass 2a; `@serial` and `@legacy_ipp_pass2b` run in pass 2b. Opt-in `@legacy_ipp` suites are excluded from default CI passes.
@@ -197,6 +200,7 @@ The E2E framework auto-discovers most values from the cluster. These are the mos
 | `E2E_MODEL_PATH` | Override the model route path used by inference tests (for example, `/llm/facebook-opt-125m-simulated`; omit `/v1`) |
 | `EXTERNAL_OIDC` | Set `true` to enable external OIDC tests |
 | `E2E_PARALLEL_WORKERS` | pytest-xdist worker count for pass 1 (default `5`). Set to `1` for single-worker pass 1 without xdist; the serial passes are unaffected. |
+| `E2E_NIGHTLY_WORKERS` | pytest-xdist worker count for the nightly pass (defaults to `E2E_PARALLEL_WORKERS`, i.e. `5`). The nightly pass splits like passes 1–2: non-serial nightly tests run in their `xdist_group`s, and `@serial`/`@serial_exclusive` nightly tests run afterwards on one worker. Set `1` for the historical single-worker nightly pass. |
 | `E2E_SERIAL_WORKERS` | pytest-xdist lane count for serial pass 2b (default `1` everywhere, including CI). Lanes above 1 are implemented and were measured at 2 and 3 lanes, but they are **not enabled by default**: pass-2b files share the stored auth state of common models even across different `xdist_group`s, so concurrent lanes race (measured failure: `test_models_endpoint::test_empty_model_list`). Pass 2a is always one worker. |
 | `LLMISVC_CONTROLLER_CPU_REQUEST` / `LLMISVC_CONTROLLER_CPU_LIMIT` | CPU that `deploy-platform.sh` gives `llmisvc-controller-manager` on the test cluster (defaults `1` / `2`; shipped is 100m). Set the limit empty to keep the shipped resources. |
 | `E2E_LARGE_IO` | Set `1` or `true` to enable large payload I/O tests. Opt-in because: (1) each request sends and echoes ~3.2MB, making the suite slow (~3 min) and bandwidth-heavy; (2) the `echo-simulator-large-io` fixture requires a 1Gi memory limit which is expensive on shared clusters; (3) these tests validate a specific buffer-limit concern (WASM/ext_proc/Envoy truncation) rather than general model serving correctness, so they are not needed on every PR. Intended for nightly or extended runs. |
@@ -221,11 +225,11 @@ does not identify the model route. SSE parsing is centralized in
 
 ### Parallel E2E (pytest-xdist)
 
-`run_e2e_tests.sh` and `run-tests-quick.sh` run **three marker-filtered passes** by default (default `E2E_PARALLEL_WORKERS=5`). Use `--serial-only` to run passes **2a and 2b** only; that mode skips pass 1. Direct `pytest` invocations must use the same selectors when a module mixes `@serial` and worker-tenant tests.
+`run_e2e_tests.sh` and `run-tests-quick.sh` run **three marker-filtered passes** by default (default `E2E_PARALLEL_WORKERS=5`). Use `--serial-only` to run passes **2a and 2b** only; that mode skips pass 1. The nightly pass (pass 3) splits the same way by default (`E2E_NIGHTLY_WORKERS`, default `E2E_PARALLEL_WORKERS`): non-serial nightly tests run in their `xdist_group`s, and `@serial`/`@serial_exclusive` nightly tests run afterwards on one worker. Direct `pytest` invocations must use the same selectors when a module mixes `@serial` and worker-tenant tests.
 
 1. **Pass 1**: `-m "not serial and not serial_exclusive and not legacy_ipp and not legacy_ipp_pass2b"`
 2. **Pass 2a (`serial_exclusive`)**: `-m "serial_exclusive and not legacy_ipp"`
-3. **Pass 2b (serial)**: `-m "((serial and not legacy_ipp) or legacy_ipp_pass2b) and not serial_exclusive"` — includes `test_per_tenant_ipp_isolation` after parallel work. Full legacy IPP catalog (`test_external_models`, `test_gateway_filter_chain`) stays **`legacy_ipp` opt-in** only.
+3. **Pass 2b (serial)**: `-m "((serial and not legacy_ipp) or legacy_ipp_pass2b) and not serial_exclusive"` — includes `test_per_tenant_ipp_isolation` and `test_tenant_ipp_payload_fidelity` after parallel work. Full legacy IPP catalog (`test_external_models`, `test_gateway_filter_chain`) stays **`legacy_ipp` opt-in** only.
 
 Set `E2E_PARALLEL_WORKERS=1` to disable xdist on pass 1 while keeping the serial/non-serial split (useful for debugging on shared clusters). Pass `./run_e2e_tests.sh --serial-only` only when intentionally limiting the run to serial mutators.
 
@@ -251,7 +255,7 @@ When adding a new test file, assign it to a group using these criteria (in prior
 
 3. **Read-only tests go in `readonly`**: Tests that only read cluster state (no creates, no deletes, no patches) belong in the `readonly` group. This group finishes fast and never conflicts with other groups.
 
-4. **Self-managing tenant tests** use `mt_lc_*`, `tenant_iso_*`, `tenant_inference`, or `tenant_ipp_ext_*` groups. Legacy per-tenant IPP isolation (`test_per_tenant_ipp_isolation.py`) uses `legacy_ipp_pass2b` and runs in serial pass 2b, not pass 1.
+4. **Self-managing tenant tests** use `mt_lc_*`, `tenant_iso_*`, `tenant_inference`, or `tenant_ipp_ext_*` groups. Legacy per-tenant IPP modules (`test_per_tenant_ipp_isolation.py`, `test_tenant_ipp_payload_fidelity.py`) use `legacy_ipp_pass2b` and run in serial pass 2b, not pass 1.
 
 5. **Externally-gated tests go in `external`**: Tests that require external infrastructure (Keycloak OIDC, external endpoints) and use `pytest.mark.skipif` to self-gate belong in the `external` group.
 

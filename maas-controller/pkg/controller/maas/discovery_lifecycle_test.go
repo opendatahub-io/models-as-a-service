@@ -7,9 +7,11 @@ import (
 	goruntime "runtime"
 	"testing"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -43,6 +45,11 @@ func TestEnsureDiscoveryService(t *testing.T) {
 	gvkService := schema.GroupVersionKind{Group: "", Version: "v1", Kind: "Service"}
 	gvkRole := schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "Role"}
 	gvkRoleBinding := schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "RoleBinding"}
+	gvkNetworkPolicy := schema.GroupVersionKind{Group: "networking.k8s.io", Version: "v1", Kind: "NetworkPolicy"}
+	gvkServiceMonitor := schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "ServiceMonitor"}
+	// Distinct from the manifest's default monitoring namespace (opendatahub)
+	// so the render-time patch is observable.
+	const monitoringNS = "maas-monitoring"
 
 	manifestPath := discoveryManifestPath(t)
 
@@ -237,10 +244,100 @@ func TestEnsureDiscoveryService(t *testing.T) {
 		g.Expect(cl.Get(context.Background(), client.ObjectKey{Name: discoveryGatewayRBAC, Namespace: gatewayNS}, got)).
 			To(Succeed(), "Role should be created in gateway namespace")
 
+		// The gateway Role must include core Services read access: the
+		// discovery service watches Services to match Routes to Gateways via
+		// the gateway-name selector label.
+		gatewayRules, found, err := unstructured.NestedSlice(got.Object, "rules")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(found).To(BeTrue())
+		hasServicesRule := false
+		for _, rule := range gatewayRules {
+			ruleMap, ok := rule.(map[string]any)
+			g.Expect(ok).To(BeTrue())
+			resources, _, _ := unstructured.NestedStringSlice(ruleMap, "resources")
+			for _, res := range resources {
+				if res == "services" {
+					hasServicesRule = true
+				}
+			}
+		}
+		g.Expect(hasServicesRule).To(BeTrue(), "gateway Role must grant get/list/watch on services")
+
 		got = &unstructured.Unstructured{}
 		got.SetGroupVersionKind(gvkRoleBinding)
 		g.Expect(cl.Get(context.Background(), client.ObjectKey{Name: discoveryGatewayRBAC, Namespace: gatewayNS}, got)).
 			To(Succeed(), "RoleBinding should be created in gateway namespace")
+	})
+
+	t.Run("enabled renders ServiceMonitor and patches monitoring namespace", func(t *testing.T) {
+		g := NewWithT(t)
+		s := lifecycleTestScheme(t)
+
+		cfg := &maasv1alpha1.Config{
+			ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
+		}
+
+		cl := newSSAFakeClientBuilder(s).WithStatusSubresource(&maasv1alpha1.Config{}).WithObjects(cfg).Build()
+		r := &LifecycleReconciler{
+			Client:                cl,
+			Scheme:                s,
+			DeploymentNS:          controllerNS,
+			AITenantNamespace:     aitenantNS,
+			GatewayNamespace:      gatewayNS,
+			DiscoveryEnabled:      true,
+			DiscoveryManifestPath: manifestPath,
+			DiscoveryImage:        testImage,
+			DiscoveryNamespace:    discoveryNS,
+			MonitoringNamespace:   monitoringNS,
+		}
+
+		err := r.ensureDiscoveryService(context.Background(), ctrl.Log)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		// The ServiceMonitor lands in the monitoring namespace (where the
+		// scraping Prometheus discovers it), with the scrape TLS serverName
+		// pointing at the discovery namespace of the scraped Service.
+		sm := &unstructured.Unstructured{}
+		sm.SetGroupVersionKind(gvkServiceMonitor)
+		g.Expect(cl.Get(context.Background(), client.ObjectKey{Name: discoveryServiceMonitorName, Namespace: monitoringNS}, sm)).
+			To(Succeed(), "ServiceMonitor should be created in the monitoring namespace")
+
+		endpoints, found, err := unstructured.NestedSlice(sm.Object, "spec", "endpoints")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(found).To(BeTrue())
+		endpoint, ok := endpoints[0].(map[string]any)
+		g.Expect(ok).To(BeTrue())
+		serverName, found, err := unstructured.NestedString(endpoint, "tlsConfig", "serverName")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(found).To(BeTrue())
+		g.Expect(serverName).To(Equal(discoveryMetricsServiceName + "." + discoveryNS + ".svc"))
+
+		scheme, found, err := unstructured.NestedString(endpoint, "scheme")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(found).To(BeTrue())
+		g.Expect(scheme).To(Equal("https"), "the scrape must be secure")
+
+		// The NetworkPolicy's metrics-scrape rule must follow the
+		// configured monitoring namespace instead of the manifest default.
+		np := &unstructured.Unstructured{}
+		np.SetGroupVersionKind(gvkNetworkPolicy)
+		g.Expect(cl.Get(context.Background(), client.ObjectKey{Name: discoveryNetworkPolicyName, Namespace: discoveryNS}, np)).
+			To(Succeed())
+		ingressRules, found, err := unstructured.NestedSlice(np.Object, "spec", "ingress")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(found).To(BeTrue())
+		metricsRule, ok := ingressRules[0].(map[string]any)
+		g.Expect(ok).To(BeTrue())
+		from, found, err := unstructured.NestedSlice(metricsRule, "from")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(found).To(BeTrue())
+		firstPeer, ok := from[0].(map[string]any)
+		g.Expect(ok).To(BeTrue())
+		allowedNS, found, err := unstructured.NestedString(firstPeer,
+			"namespaceSelector", "matchLabels", "kubernetes.io/metadata.name")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(found).To(BeTrue())
+		g.Expect(allowedNS).To(Equal(monitoringNS), "metrics ingress must allow the configured monitoring namespace")
 	})
 
 	t.Run("disabled deletes owned resources", func(t *testing.T) {
@@ -275,7 +372,48 @@ func TestEnsureDiscoveryService(t *testing.T) {
 			Controller: ptr.To(true),
 		}})
 
-		cl := newSSAFakeClientBuilder(s).WithStatusSubresource(&maasv1alpha1.Config{}).WithObjects(cfg, ownedDep, ownedRole).Build()
+		// The metrics Service and ingress NetworkPolicy from the rendered
+		// bundle: disabling discovery must tear them down too, or the
+		// Service keeps requesting its service-ca Secret and the stale
+		// NetworkPolicy keeps selecting any future pod with the discovery
+		// label.
+		ownedMetricsSvc := &unstructured.Unstructured{}
+		ownedMetricsSvc.SetGroupVersionKind(gvkService)
+		ownedMetricsSvc.SetName(discoveryMetricsServiceName)
+		ownedMetricsSvc.SetNamespace(discoveryNS)
+		ownedMetricsSvc.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: "maas.opendatahub.io/v1alpha1",
+			Kind:       "Config",
+			Name:       maasv1alpha1.ConfigInstanceName,
+			UID:        cfg.UID,
+			Controller: ptr.To(true),
+		}})
+
+		ownedNP := &unstructured.Unstructured{}
+		ownedNP.SetGroupVersionKind(gvkNetworkPolicy)
+		ownedNP.SetName(discoveryNetworkPolicyName)
+		ownedNP.SetNamespace(discoveryNS)
+		ownedNP.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: "maas.opendatahub.io/v1alpha1",
+			Kind:       "Config",
+			Name:       maasv1alpha1.ConfigInstanceName,
+			UID:        cfg.UID,
+			Controller: ptr.To(true),
+		}})
+
+		ownedSM := &unstructured.Unstructured{}
+		ownedSM.SetGroupVersionKind(gvkServiceMonitor)
+		ownedSM.SetName(discoveryServiceMonitorName)
+		ownedSM.SetNamespace(monitoringNS)
+		ownedSM.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: "maas.opendatahub.io/v1alpha1",
+			Kind:       "Config",
+			Name:       maasv1alpha1.ConfigInstanceName,
+			UID:        cfg.UID,
+			Controller: ptr.To(true),
+		}})
+
+		cl := newSSAFakeClientBuilder(s).WithStatusSubresource(&maasv1alpha1.Config{}).WithObjects(cfg, ownedDep, ownedRole, ownedMetricsSvc, ownedNP, ownedSM).Build()
 		r := &LifecycleReconciler{
 			Client:                cl,
 			Scheme:                s,
@@ -286,6 +424,7 @@ func TestEnsureDiscoveryService(t *testing.T) {
 			DiscoveryManifestPath: manifestPath,
 			DiscoveryImage:        testImage,
 			DiscoveryNamespace:    discoveryNS,
+			MonitoringNamespace:   monitoringNS,
 		}
 
 		err := r.ensureDiscoveryService(context.Background(), ctrl.Log)
@@ -300,6 +439,21 @@ func TestEnsureDiscoveryService(t *testing.T) {
 		got.SetGroupVersionKind(gvkRole)
 		err = cl.Get(context.Background(), client.ObjectKey{Name: discoveryAITenantRBAC, Namespace: aitenantNS}, got)
 		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "owned Role should be deleted")
+
+		got = &unstructured.Unstructured{}
+		got.SetGroupVersionKind(gvkService)
+		err = cl.Get(context.Background(), client.ObjectKey{Name: discoveryMetricsServiceName, Namespace: discoveryNS}, got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "owned metrics Service should be deleted")
+
+		got = &unstructured.Unstructured{}
+		got.SetGroupVersionKind(gvkNetworkPolicy)
+		err = cl.Get(context.Background(), client.ObjectKey{Name: discoveryNetworkPolicyName, Namespace: discoveryNS}, got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "owned ingress NetworkPolicy should be deleted")
+
+		got = &unstructured.Unstructured{}
+		got.SetGroupVersionKind(gvkServiceMonitor)
+		err = cl.Get(context.Background(), client.ObjectKey{Name: discoveryServiceMonitorName, Namespace: monitoringNS}, got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "owned ServiceMonitor should be deleted")
 	})
 
 	t.Run("disabled preserves unowned resources", func(t *testing.T) {
@@ -653,6 +807,16 @@ func TestBuildDiscoveryCrossNamespaceRBAC(t *testing.T) {
 	g.Expect(ok).To(BeTrue())
 	g.Expect(subj["namespace"]).To(Equal("opendatahub"))
 	g.Expect(subj["name"]).To(Equal(discoveryDeploymentName))
+
+	// The gateway Role must grant read access to Services so discovery can
+	// match Routes to Gateways via the gateway-name selector label.
+	var gatewayRBAC rbacv1.Role
+	g.Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(resources[2].Object, &gatewayRBAC)).To(Succeed())
+	g.Expect(gatewayRBAC.Rules).To(ContainElement(rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"services"},
+		Verbs:     []string{"get", "list", "watch"},
+	}))
 
 	sameNS := buildDiscoveryCrossNamespaceRBAC("opendatahub", "shared", "shared")
 	g.Expect(sameNS).To(HaveLen(4))
