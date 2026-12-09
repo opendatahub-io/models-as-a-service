@@ -243,7 +243,7 @@ func TestGetSupportedRateLimitTypes_Unknown(t *testing.T) {
 func TestMaasModelRefToModel_SupportedRateLimitTypesFromChatCapability(t *testing.T) {
 	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
 	u.SetAnnotations(map[string]string{
-		"opendatahub.io/model-capabilities": `["chat-completions"]`,
+		constant.AnnotationModelCapabilities: `["chat-completions"]`,
 	})
 	m := models.MaasModelRefToModel(u)
 	if m == nil || m.Details == nil {
@@ -258,7 +258,7 @@ func TestMaasModelRefToModel_SupportedRateLimitTypesFromChatCapability(t *testin
 func TestMaasModelRefToModel_SupportedRateLimitTypesFromRerankCapability(t *testing.T) {
 	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
 	u.SetAnnotations(map[string]string{
-		"opendatahub.io/model-capabilities": `["rerank"]`,
+		constant.AnnotationModelCapabilities: `["rerank"]`,
 	})
 	m := models.MaasModelRefToModel(u)
 	if m == nil || m.Details == nil {
@@ -273,7 +273,7 @@ func TestMaasModelRefToModel_SupportedRateLimitTypesFromRerankCapability(t *test
 func TestMaasModelRefToModel_SupportedRateLimitTypesFromEmbeddingCapability(t *testing.T) {
 	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
 	u.SetAnnotations(map[string]string{
-		"opendatahub.io/model-capabilities": `["embeddings"]`,
+		constant.AnnotationModelCapabilities: `["embeddings"]`,
 	})
 	m := models.MaasModelRefToModel(u)
 	if m == nil || m.Details == nil {
@@ -299,7 +299,7 @@ func TestMaasModelRefToModel_SupportedRateLimitTypesNoCapabilities(t *testing.T)
 func TestMaasModelRefToModel_SupportedRateLimitTypesInvalidJSON(t *testing.T) {
 	u := newMaaSModelRefUnstructured("http://endpoint.local", nil)
 	u.SetAnnotations(map[string]string{
-		"opendatahub.io/model-capabilities": `invalid-json`,
+		constant.AnnotationModelCapabilities: `invalid-json`,
 	})
 	m := models.MaasModelRefToModel(u)
 	if m == nil {
