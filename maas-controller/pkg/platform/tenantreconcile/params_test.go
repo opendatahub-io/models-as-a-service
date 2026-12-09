@@ -650,6 +650,68 @@ func TestAPIKeyCleanupCronJobUserPerPlatform(t *testing.T) {
 	}
 }
 
+// postRenderTenant renders overlay into maas-infra and post-renders it for the
+// default tenant (tenantID "") or the AITenant called tenantID.
+func postRenderTenant(t *testing.T, overlay, tenantID string) []unstructured.Unstructured {
+	t.Helper()
+	tenant := &maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+		Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: "models-as-a-service",
+	}}
+	if tenantID != "" {
+		tenant.Namespace = "ai-tenant-" + tenantID
+		tenant.Labels = map[string]string{LabelManagedByAITenant: "true", LabelTenantName: tenantID}
+	}
+	resources, err := PostRender(context.Background(), logr.Discard(), tenant,
+		renderPlatformOverlayResources(t, overlay, "maas-infra"), PlatformParams{ //nolint:gosec // MaaSAPIKeyCleanupImage is an image reference, not a credential
+			AppNamespace:           "maas-infra",
+			ControllerNamespace:    "controller-ns",
+			GatewayNamespace:       "openshift-ingress",
+			GatewayName:            "gateway-" + tenant.Namespace,
+			SubscriptionNamespace:  tenant.Namespace,
+			TenantIdentifier:       tenantID,
+			MaaSAPIImage:           "quay.io/example/maas-api:test",
+			PayloadProcessingImage: "quay.io/example/payload:test",
+			MaaSAPIKeyCleanupImage: "quay.io/example/cleanup:test",
+		})
+	require.NoError(t, err)
+	return resources
+}
+
+// The maas-api serving certificate covers <service>.<namespace>.svc, not the short
+// Service name, so the cleanup job must call that name or curl fails verification.
+func TestAPIKeyCleanupCronJobCallsServiceOnCertificate(t *testing.T) {
+	for _, overlay := range []string{"odh", "xks"} {
+		for tenantID, service := range map[string]string{"": "maas-api", "redteam": "maas-api-redteam"} {
+			t.Run(overlay+"/tenant="+tenantID, func(t *testing.T) {
+				resources := postRenderTenant(t, overlay, tenantID)
+				cronJob := requireResource(t, resources, GVKCronJob, MaaSAPIKeyCleanupCronJobName(tenantID))
+				containers, _, err := unstructured.NestedSlice(cronJob.Object, cronJobContainersPath...)
+				require.NoError(t, err)
+				require.Len(t, containers, 1)
+				container, ok := containers[0].(map[string]any)
+				require.True(t, ok)
+				assert.Contains(t, container["env"], map[string]any{"name": "MAAS_API_SERVICE", "value": service})
+				assert.Contains(t, container["env"], map[string]any{
+					"name": "NAMESPACE", "valueFrom": map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.namespace"}},
+				})
+				assert.Contains(t, fmt.Sprint(container["command"]), `"https://${MAAS_API_SERVICE}.${NAMESPACE}.svc:8443/internal/v1/api-keys/cleanup"`)
+
+				// That host must be on the certificate maas-api serves.
+				svc := requireResource(t, resources, GVKService, service)
+				assert.Equal(t, cronJob.GetNamespace(), svc.GetNamespace())
+				if overlay == "odh" { // OpenShift service-ca issues it for <service>.<namespace>.svc.
+					assert.Equal(t, service+"-serving-cert", svc.GetAnnotations()["service.beta.openshift.io/serving-cert-secret-name"])
+					return
+				}
+				cert := requireResource(t, resources, GVKCertificate, MaaSAPIServingCertName(tenantID))
+				dnsNames, _, err := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames")
+				require.NoError(t, err)
+				assert.Contains(t, dnsNames, service+".maas-infra.svc")
+			})
+		}
+	}
+}
+
 // The maas-api ClusterRoles carry an OpenShift-only rule (config.openshift.io/apiservers)
 // for honoring the cluster-wide TLS security profile. That API group does not exist on
 // xKS, so the maas-controller SA can never hold the permission and the RBAC escalation
@@ -855,15 +917,18 @@ func TestPostRender_ProcessingAndPreProcessingCustomization(t *testing.T) {
 }
 
 func TestApplyPlatformParamsWithRenderedOverlay_AITenant(t *testing.T) {
-	resources := renderOverlayResources(t, "ai-tenant-redteam")
+	tenantID := "engineering-data-science-west-coast"
+	collidingTenantID := "engineering-data-scien-d1ba1fef"
+	appNamespace := "ai-tenant-" + tenantID
+	resources := renderOverlayResources(t, appNamespace)
 	params := PlatformParams{ //nolint:gosec // APIKeyMaxExpirationDays is a duration setting, not a secret
-		AppNamespace:            "ai-tenant-redteam",
+		AppNamespace:            appNamespace,
 		ControllerNamespace:     "controller-ns",
 		GatewayNamespace:        "gateway-ns",
-		GatewayName:             "redteam-gateway",
+		GatewayName:             "tenant-gateway",
 		ClusterAudience:         "openshift-custom",
-		TenantIdentifier:        "redteam",
-		SubscriptionNamespace:   "ai-tenant-redteam",
+		TenantIdentifier:        tenantID,
+		SubscriptionNamespace:   appNamespace,
 		MaaSAPIImage:            "quay.io/example/maas-api:test",
 		PayloadProcessingImage:  "quay.io/example/payload:test",
 		MaaSAPIKeyCleanupImage:  "quay.io/example/cleanup:test",
@@ -874,31 +939,47 @@ func TestApplyPlatformParamsWithRenderedOverlay_AITenant(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Nil(t, findResource(resources, GVKDeployment, PayloadProcessingName), "base deployment name should be renamed")
-	requireResource(t, resources, GVKDeployment, "payload-processing-redteam")
-	requireResource(t, resources, GVKEnvoyFilter, "payload-processing-redteam")
+	requireResource(t, resources, GVKDeployment, PayloadProcessingDeploymentName(tenantID))
+	requireResource(t, resources, GVKEnvoyFilter, PayloadProcessingEnvoyFilterName(tenantID))
 
-	payloadDeployment := requireResource(t, resources, GVKDeployment, "payload-processing-redteam")
-	assert.Equal(t, "redteam-gateway", requireEnvVarValue(t, payloadDeployment, "payload-processing", "GATEWAY_NAME"))
-	assert.Equal(t, "ai-tenant-redteam", requireEnvVarValue(t, payloadDeployment, "payload-processing", "TENANT_NAMESPACE"))
+	payloadDeployment := requireResource(t, resources, GVKDeployment, PayloadProcessingDeploymentName(tenantID))
+	assert.Equal(t, "tenant-gateway", requireEnvVarValue(t, payloadDeployment, "payload-processing", "GATEWAY_NAME"))
+	assert.Equal(t, appNamespace, requireEnvVarValue(t, payloadDeployment, "payload-processing", "TENANT_NAMESPACE"))
 	// Non-default tenant must have DISABLE_EXTERNAL_MODEL_CONTROLLER=true
 	assert.Equal(t, "true", requireEnvVarValue(t, payloadDeployment, "payload-processing", "DISABLE_EXTERNAL_MODEL_CONTROLLER"))
-	assert.Equal(t, "payload-processing-redteam", requireDeploymentSelectorLabel(t, payloadDeployment, LabelTenantInstance))
+	assert.Equal(t, PayloadProcessingDeploymentName(tenantID), requireDeploymentSelectorLabel(t, payloadDeployment, LabelTenantInstance))
 
-	payloadBeforeDeployment := requireResource(t, resources, GVKDeployment, "payload-pre-processing-redteam")
-	assert.Equal(t, "payload-pre-processing-redteam", requireDeploymentSelectorLabel(t, payloadBeforeDeployment, LabelTenantInstance))
+	payloadBeforeDeployment := requireResource(t, resources, GVKDeployment, PayloadPreProcessingDeploymentName(tenantID))
+	assert.Equal(t, PayloadPreProcessingDeploymentName(tenantID), requireDeploymentSelectorLabel(t, payloadBeforeDeployment, LabelTenantInstance))
 	assert.Equal(t, "gateway-ns", requireEnvVarValue(t, payloadBeforeDeployment, PayloadPreProcessingName, "GATEWAY_NAMESPACE"))
-	assert.Equal(t, "redteam-gateway", requireEnvVarValue(t, payloadBeforeDeployment, PayloadPreProcessingName, "GATEWAY_NAME"))
-	assert.Equal(t, "ai-tenant-redteam", requireEnvVarValue(t, payloadBeforeDeployment, PayloadPreProcessingName, "TENANT_NAMESPACE"))
+	assert.Equal(t, "tenant-gateway", requireEnvVarValue(t, payloadBeforeDeployment, PayloadPreProcessingName, "GATEWAY_NAME"))
+	assert.Equal(t, appNamespace, requireEnvVarValue(t, payloadBeforeDeployment, PayloadPreProcessingName, "TENANT_NAMESPACE"))
 	// The pre-auth IPP of a non-default tenant must not run the cluster-wide ExternalModel controller either.
 	assert.Equal(t, "true", requireEnvVarValue(t, payloadBeforeDeployment, PayloadPreProcessingName, "DISABLE_EXTERNAL_MODEL_CONTROLLER"))
 
-	gatewayPolicy := requireResource(t, resources, GVKNetworkPolicy, MaaSAPIGatewayNetworkPolicyName("redteam"))
+	cronJob := requireResource(t, resources, GVKCronJob, MaaSAPIKeyCleanupCronJobName(tenantID))
+	assert.Equal(t, "batch/v1", cronJob.GetAPIVersion())
+	assert.Equal(t, "CronJob", cronJob.GetKind())
+	assert.LessOrEqual(t, len(cronJob.GetName()), maxCronJobNameLength)
+	assert.Equal(t, "maas-api-key-cleanup--engineering-data-scie-d1ba1fef", cronJob.GetName())
+
+	// The short tenant name is the name that would have collided with the
+	// previous bounded form. Render both tenants to ensure each has its own
+	// cleanup CronJob in the shared application namespace.
+	collidingResources := renderOverlayResources(t, appNamespace)
+	collidingParams := params
+	collidingParams.TenantIdentifier = collidingTenantID
+	require.NoError(t, applyPlatformParams(logr.Discard(), collidingResources, collidingParams))
+	collidingCronJob := requireResource(t, collidingResources, GVKCronJob, "maas-api-key-cleanup-engineering-data-scien-d1ba1fef")
+	assert.NotEqual(t, cronJob.GetName(), collidingCronJob.GetName())
+
+	gatewayPolicy := requireResource(t, resources, GVKNetworkPolicy, MaaSAPIGatewayNetworkPolicyName(tenantID))
 	gatewayTargetSelector, found, err := unstructured.NestedMap(gatewayPolicy.Object, "spec", "podSelector")
 	require.NoError(t, err)
 	require.True(t, found)
 	gatewayTargetLabels, ok := gatewayTargetSelector["matchLabels"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, "maas-api-redteam", gatewayTargetLabels[LabelTenantInstance])
+	assert.Equal(t, MaaSAPIDeploymentName(tenantID), gatewayTargetLabels[LabelTenantInstance])
 }
 
 func TestPatchMaaSAPIGatewayNetworkPolicyMissingIngressFailsClosed(t *testing.T) {
@@ -2248,4 +2329,73 @@ func TestPatchMaaSAPIDeployment_Resources(t *testing.T) {
 		assert.Equal(t, "256Mi", requests["memory"])
 		assert.Equal(t, "200m", requests["cpu"])
 	})
+}
+
+// TestAutoscalingWithoutReplicasKeepsASecondEndpoint covers the supported
+// configuration where a tenant enables autoscaling but sets no replicas: the
+// HPA owns the replica count, so the default minimum decides whether outlier
+// detection has a second endpoint to fail over to. The pre-processor is
+// fail-open and keeps a single endpoint on purpose.
+func TestAutoscalingWithoutReplicasKeepsASecondEndpoint(t *testing.T) {
+	t.Setenv("RELATED_IMAGE_ODH_MAAS_API_IMAGE", "quay.io/example/maas-api:test")
+	t.Setenv("RELATED_IMAGE_ODH_AI_GATEWAY_PAYLOAD_PROCESSING_IMAGE", "quay.io/example/payload:test")
+	t.Setenv("RELATED_IMAGE_UBI_MINIMAL_IMAGE", "quay.io/example/cleanup:test")
+
+	maxReplicas := int32(10)
+	cpu := int32(70)
+
+	tenant := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+			Namespace: "models-as-a-service",
+		},
+		Spec: maasv1alpha1.MaasTenantConfigSpec{
+			PayloadProcessing: &maasv1alpha1.TenantPayloadProcessingConfig{
+				Autoscaling: &maasv1alpha1.TenantAutoscalingConfig{
+					MaxReplicas:          &maxReplicas,
+					TargetCPUUtilization: &cpu,
+				},
+				Resources: &maasv1alpha1.TenantResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("300m"),
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+				},
+			},
+			PayloadPreProcessing: &maasv1alpha1.TenantPayloadProcessingConfig{
+				Autoscaling: &maasv1alpha1.TenantAutoscalingConfig{
+					MaxReplicas:          &maxReplicas,
+					TargetCPUUtilization: &cpu,
+				},
+				Resources: &maasv1alpha1.TenantResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("150m"),
+						corev1.ResourceMemory: resource.MustParse("256Mi"),
+					},
+				},
+			},
+		},
+	}
+
+	params, err := BuildPlatformParams(tenant, PlatformContext{GatewayRef: maasv1alpha1.TenantGatewayRef{
+		Namespace: "gateway-ns",
+		Name:      "custom-gateway",
+	}}, "tenant-ns", "controller-ns", "https://kubernetes.default.svc", "opendatahub", logr.Discard())
+	require.NoError(t, err)
+	require.Nil(t, params.PayloadProcessingReplicas, "autoscaled tenant with no replicas leaves the count to the HPA")
+	require.Nil(t, params.PayloadPreProcessingReplicas)
+
+	var resources []unstructured.Unstructured
+	require.NoError(t, configurePayloadProcessingHPA(logr.Discard(), &resources, params))
+	require.NoError(t, configurePayloadPreProcessingHPA(logr.Discard(), &resources, params))
+
+	payloadHPA := requireResource(t, resources, GVKHPA, PayloadProcessingHPAName(""))
+	payloadMin, _, err := unstructured.NestedInt64(payloadHPA.Object, "spec", "minReplicas")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), payloadMin, "payload-processing needs two endpoints so an ejected one has a peer")
+
+	preHPA := requireResource(t, resources, GVKHPA, PayloadPreProcessingHPAName(""))
+	preMin, _, err := unstructured.NestedInt64(preHPA.Object, "spec", "minReplicas")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), preMin, "the fail-open pre-processor keeps a single endpoint")
 }
