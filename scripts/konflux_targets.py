@@ -518,13 +518,27 @@ def check_tekton() -> dict[str, dict[str, Any]]:
                     f"{name}: Tekton params omit {missing!r}; the simulator cannot prove that "
                     "Konflux multi-arch/hermetic/prefetch behaviour is configured"
                 )
-        pipeline_path = str(
-            target.get("pipeline_ref", {}).get("params", [{}])[-1].get("value", "")
-        ) if target.get("pipeline_ref", {}).get("params") else ""
-        if not pipeline_path:
-            pipeline_path = json.dumps(target.get("pipeline_ref", {}))
-        if "multi-arch-container-build.yaml" not in pipeline_path:
-            fail(f"{name}: unexpected Tekton pipeline: {pipeline_path!r}")
+        pipeline_ref = target.get("pipeline_ref", {})
+        path_params = [
+            param
+            for param in pipeline_ref.get("params", []) or []
+            if isinstance(param, dict) and param.get("name") == "pathInRepo"
+        ]
+        if not path_params:
+            fail(f"{name}: pipelineRef is missing the pathInRepo parameter")
+        elif len(path_params) > 1:
+            fail(
+                f"{name}: pipelineRef has {len(path_params)} pathInRepo parameters, "
+                "expected exactly one"
+            )
+        else:
+            pipeline_path = str(path_params[0].get("value", ""))
+            expected_pipeline = "pipeline/multi-arch-container-build.yaml"
+            if pipeline_path != expected_pipeline:
+                fail(
+                    f"{name}: unexpected Tekton pipeline {pipeline_path!r}; "
+                    f"expected {expected_pipeline!r}"
+                )
         if not str(target["output"]).endswith(":odh-pr"):
             fail(f"{name}: PR output image must use the odh-pr tag, got {target['output']!r}")
 
@@ -657,6 +671,16 @@ def check_existing_codegen_contract() -> None:
     if not docs:
         fail("build-test.yml could not be parsed")
         return
+    triggers = docs[0].get("on")
+    if triggers is None:
+        triggers = docs[0].get(True)
+    if isinstance(triggers, str):
+        triggers = [triggers]
+    pull_request_triggered = (
+        isinstance(triggers, list) and "pull_request" in triggers
+    ) or (isinstance(triggers, dict) and "pull_request" in triggers)
+    if not pull_request_triggered:
+        fail("build-test.yml no longer runs on pull_request; generated drift would be unguarded")
     active_step = False
     for job in (docs[0].get("jobs", {}) or {}).values():
         if job.get("if"):
@@ -675,7 +699,11 @@ def check_existing_codegen_contract() -> None:
             "build-test.yml no longer runs make verify-codegen in an active maas-controller "
             "step; generated drift would be unguarded"
         )
-    ok("generated CRD/RBAC/code drift remains owned by the existing build-test verify-codegen job")
+    if pull_request_triggered and active_step:
+        ok(
+            "generated CRD/RBAC/code drift remains owned by the existing build-test "
+            "verify-codegen pull_request job"
+        )
 
 
 def check_external_facts(targets: dict[str, dict[str, Any]]) -> None:
@@ -1388,21 +1416,30 @@ def controller_env(all_docs: list[dict[str, Any]]) -> dict[str, str]:
     }
     pod_spec = deployment.get("spec", {}).get("template", {}).get("spec", {})
     values: dict[str, str] = {}
-    for container in pod_spec.get("containers", []) or []:
-        for env in container.get("env", []) or []:
-            name = env.get("name")
-            if not name:
-                continue
-            if "value" in env:
-                values[name] = str(env["value"])
-                continue
-            key_ref = (env.get("valueFrom", {}) or {}).get("configMapKeyRef", {}) or {}
-            config_name = key_ref.get("name", "")
-            config_data = configmaps.get((namespace, config_name))
-            if config_data is None:
-                config_data = configmaps.get(("", config_name), {})
-            if key_ref.get("key") in config_data:
-                values[name] = str(config_data[key_ref["key"]])
+    manager = next(
+        (
+            container
+            for container in pod_spec.get("containers", []) or []
+            if container.get("name") == "manager"
+        ),
+        None,
+    )
+    if not manager:
+        return values
+    for env in manager.get("env", []) or []:
+        name = env.get("name")
+        if not name:
+            continue
+        if "value" in env:
+            values[name] = str(env["value"])
+            continue
+        key_ref = (env.get("valueFrom", {}) or {}).get("configMapKeyRef", {}) or {}
+        config_name = key_ref.get("name", "")
+        config_data = configmaps.get((namespace, config_name))
+        if config_data is None:
+            config_data = configmaps.get(("", config_name), {})
+        if key_ref.get("key") in config_data:
+            values[name] = str(config_data[key_ref["key"]])
     return values
 
 
@@ -1555,7 +1592,7 @@ def check_escalation_closure(rendered: dict[str, list[dict[str, Any]]]) -> None:
             continue
         all_docs = [doc for root in roots for doc in rendered[root]]
         env = controller_env(rendered[base_roots[0]])
-        discovery_enabled = env.get("MAAS_DISCOVERY_ENABLED", "").lower() == "true"
+        discovery_enabled = env.get("MAAS_DISCOVERY_ENABLED", "") == "true"
         if discovery_enabled:
             roots.append(DISCOVERY_APPLIED_ROOT)
             all_docs.extend(rendered[DISCOVERY_APPLIED_ROOT])
@@ -1690,7 +1727,7 @@ def main() -> None:
     target_parser = subparsers.add_parser("target")
     target_parser.add_argument("name")
     manifests = subparsers.add_parser("manifests")
-    manifests.add_argument("--output-dir", default=tempfile.mkdtemp(prefix="maas-manifests-"))
+    manifests.add_argument("--output-dir")
     args = parser.parse_args()
 
     if args.command == "static":
@@ -1702,7 +1739,8 @@ def main() -> None:
         target = resolve_target(args.name)
         print(f"{target['context']}\t{target['dockerfile']}\t{target['output']}")
     elif args.command == "manifests":
-        check_manifests(Path(args.output_dir))
+        output_dir = args.output_dir or tempfile.mkdtemp(prefix="maas-manifests-")
+        check_manifests(Path(output_dir))
     if ERRORS:
         raise SystemExit(1)
 

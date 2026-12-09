@@ -614,8 +614,99 @@ PY
   echo "tenant render image: $rendered_image"
   assert_controller_stable "after Tenant reconciliation"
 
-  log "Assert maas-api starts and serves its health endpoint"
+  log "Pin the Kind maas-api Deployment to the loaded PR image"
+  local kind_node loaded_image_digests runtime_rows runtime_mismatch
+  kind_node="$(kind get nodes --name "$cluster" | sed -n '1p')"
+  if [[ -z "$kind_node" ]]; then
+    echo "could not resolve a Kind node for cluster $cluster" >&2
+    return 1
+  fi
+  loaded_image_digests="$(
+    docker exec "$kind_node" crictl inspecti --output json "$maas_api_image" |
+      "$PYTHON" -c '
+import json, sys
+status = json.load(sys.stdin).get("status", {})
+refs = [status.get("id", ""), *(status.get("repoDigests") or [])]
+print("\n".join(sorted({ref.split("@")[-1] for ref in refs if ref})))
+'
+  )"
+  if [[ -z "$loaded_image_digests" ]]; then
+    echo "Kind node $kind_node has no digest for loaded image $maas_api_image" >&2
+    return 1
+  fi
+  if ! kk -n "$infra_ns" patch deployment maas-api --type=strategic -p \
+    '{"metadata":{"annotations":{"opendatahub.io/managed":"false"}},"spec":{"template":{"spec":{"containers":[{"name":"maas-api","imagePullPolicy":"IfNotPresent"}]}}}}' >/dev/null; then
+    echo "failed to pin the Kind maas-api Deployment to the loaded image" >&2
+    return 1
+  fi
+  local live_pull_policy
+  live_pull_policy="$(kk -n "$infra_ns" get deployment maas-api -o jsonpath='{.spec.template.spec.containers[?(@.name=="maas-api")].imagePullPolicy}')"
+  if [[ "$live_pull_policy" != "IfNotPresent" ]]; then
+    echo "maas-api imagePullPolicy is ${live_pull_policy:-<unset>}, expected IfNotPresent" >&2
+    return 1
+  fi
+
+  log "Assert maas-api starts the loaded PR image and serves its health endpoint"
   kk -n "$infra_ns" rollout status deployment/maas-api --timeout=240s
+  local matched_pr_image=false
+  local pod container runtime_image runtime_image_id runtime_digest
+  for _ in $(seq 1 60); do
+    runtime_rows="$(
+      kk -n "$infra_ns" get pods -o json |
+        "$PYTHON" -c '
+import json, sys
+for pod in json.load(sys.stdin).get("items", []):
+    metadata = pod.get("metadata", {})
+    if metadata.get("deletionTimestamp"):
+        continue
+    for status in pod.get("status", {}).get("containerStatuses", []) or []:
+        ready = any(
+            condition.get("type") == "Ready" and condition.get("status") == "True"
+            for condition in status.get("conditions", []) or []
+        )
+        if status.get("name") == "maas-api" and ready:
+            print("\t".join([
+                metadata.get("name", ""),
+                status.get("name", ""),
+                status.get("image", ""),
+                status.get("imageID", ""),
+            ]))
+'
+    )"
+    if [[ -z "$runtime_rows" ]]; then
+      sleep 1
+      continue
+    fi
+    runtime_mismatch=""
+    while IFS=$'\t' read -r pod container runtime_image runtime_image_id; do
+      [[ -n "$pod" ]] || continue
+      if [[ -z "$runtime_image_id" ]]; then
+        runtime_mismatch+="pod ${pod} container ${container} has no runtime image ID"$'\n'
+        continue
+      fi
+      runtime_digest="${runtime_image_id#docker-pullable://}"
+      runtime_digest="${runtime_digest##*@}"
+      if ! grep -Fxq "$runtime_digest" <<<"$loaded_image_digests"; then
+        runtime_mismatch+="pod ${pod} container ${container} runs '${runtime_image:-unknown}' (${runtime_image_id}), not the loaded image digest"$'\n'
+      fi
+    done <<<"$runtime_rows"
+    if [[ -z "$runtime_mismatch" ]]; then
+      matched_pr_image=true
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$matched_pr_image" != "true" ]]; then
+    echo "maas-api is not running the Kind-loaded PR image" >&2
+    echo "loaded image digests:" >&2
+    printf '%s\n' "$loaded_image_digests" >&2
+    printf '%s' "$runtime_mismatch" >&2
+    kk -n "$infra_ns" get pods -o wide >&2 || true
+    kk -n "$infra_ns" describe deployment maas-api >&2 || true
+    return 1
+  fi
+  echo "maas-api runtime image matches the Kind-loaded PR artifact"
+
   command kubectl --context "$KIND_CONTEXT" -n "$infra_ns" port-forward --address 127.0.0.1 svc/maas-api :8443 >"$KIND_WORK/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
   local forward_port=""

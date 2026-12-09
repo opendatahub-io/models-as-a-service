@@ -68,8 +68,7 @@ jobs:
             patterns=(
               '^\.tekton/'
               '^\.github/workflows/pr-build-validation\.yml$'
-              '^(maas-api|maas-controller|maas-common|maas-discovery)/(go\.mod|go\.sum|Dockerfile(\.konflux)?)$'
-              '^(maas-api|maas-controller|maas-common|maas-discovery)/.*\.go$'
+              '^(maas-api|maas-controller|maas-common|maas-discovery)/'
               '^deployment/'
               '^maas-api/deploy/'
               '^scripts/(validate-build\.sh|konflux_targets\.py)$'
