@@ -650,6 +650,7 @@ print("\n".join(sorted({ref.split("@")[-1] for ref in refs if ref})))
   kk -n "$infra_ns" rollout status deployment/maas-api --timeout=240s
   local matched_pr_image=false
   local pod container runtime_image runtime_image_id runtime_digest
+  runtime_mismatch=""
   for _ in $(seq 1 60); do
     runtime_rows="$(
       kk -n "$infra_ns" get pods -o json |
@@ -660,11 +661,7 @@ for pod in json.load(sys.stdin).get("items", []):
     if metadata.get("deletionTimestamp"):
         continue
     for status in pod.get("status", {}).get("containerStatuses", []) or []:
-        ready = any(
-            condition.get("type") == "Ready" and condition.get("status") == "True"
-            for condition in status.get("conditions", []) or []
-        )
-        if status.get("name") == "maas-api" and ready:
+        if status.get("name") == "maas-api" and status.get("ready") is True:
             print("\t".join([
                 metadata.get("name", ""),
                 status.get("name", ""),
