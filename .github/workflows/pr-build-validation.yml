@@ -24,6 +24,7 @@ jobs:
       contents: read
     outputs:
       should-skip: ${{ steps.gate.outputs.should-skip }}
+      skip-class: ${{ steps.gate.outputs.skip-class }}
       reason: ${{ steps.gate.outputs.reason }}
     steps:
       - name: Checkout
@@ -43,16 +44,19 @@ jobs:
         run: |
           set -euo pipefail
           should_skip=false
+          skip_class="required"
           reason="pull request changes build-relevant files"
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            skip_class="manual"
             reason="manual dispatch"
           else
             case "$PR_TITLE" in
-              *"[skip konflux-sim]"*) should_skip=true; reason="PR title contains [skip konflux-sim]" ;;
+              *"[skip konflux-sim]"*) should_skip=true; skip_class="opted-out"; reason="PR title contains [skip konflux-sim]" ;;
             esac
             if [[ "$PR_LABELS_JSON" == *'"skip-konflux-sim"'* ]]; then
               should_skip=true
+              skip_class="opted-out"
               reason="PR has the skip-konflux-sim label"
             fi
           fi
@@ -86,15 +90,20 @@ jobs:
             done < "$RUNNER_TEMP/changed-files.txt"
             if [[ "$relevant" != "true" ]]; then
               should_skip=true
+              skip_class="not-applicable"
               reason="no Konflux build-relevant files changed"
             fi
           fi
 
-          echo "should-skip=$should_skip" >> "$GITHUB_OUTPUT"
-          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          {
+            echo "should-skip=$should_skip"
+            echo "skip-class=$skip_class"
+            echo "reason=$reason"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "### Konflux build validation"
             echo "- Skip: \`$should_skip\`"
+            echo "- Class: \`$skip_class\`"
             echo "- Reason: $reason"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -333,6 +342,9 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
           SHOULD_SKIP: ${{ needs.check-skip.outputs.should-skip }}
+          SKIP_CLASS: ${{ needs.check-skip.outputs.skip-class }}
+          SKIP_REASON: ${{ needs.check-skip.outputs.reason }}
+          ENFORCE_OPT_OUT: ${{ vars.KONFLUX_SIM_ENFORCE_OPT_OUT }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -342,6 +354,9 @@ jobs:
 
           needs = json.loads(os.environ["NEEDS_JSON"])
           should_skip = os.environ.get("SHOULD_SKIP", "")
+          skip_class = os.environ.get("SKIP_CLASS", "")
+          skip_reason = os.environ.get("SKIP_REASON", "")
+          enforce_opt_out = os.environ.get("ENFORCE_OPT_OUT", "").lower() == "true"
           validation_jobs = (
               "static-contracts",
               "go-hermetic",
@@ -357,6 +372,15 @@ jobs:
               problems.append(f"check-skip did not succeed (result={gate_result})")
           if should_skip not in {"true", "false"}:
               problems.append(f"check-skip returned an invalid should-skip value: {should_skip!r}")
+          if should_skip in {"true", "false"}:
+              allowed_classes = {
+                  "true": {"not-applicable", "opted-out"},
+                  "false": {"manual", "required"},
+              }[should_skip]
+              if skip_class not in allowed_classes:
+                  problems.append(
+                      f"check-skip returned skip class {skip_class!r} for should-skip={should_skip}"
+                  )
           dependencies = {
               "static-contracts": ("check-skip",),
               "go-hermetic": ("check-skip",),
@@ -390,17 +414,37 @@ jobs:
           print("| Job | Result |")
           print("| --- | --- |")
           print(f"| check-skip | {gate_result} |")
+          print(f"| skip-class | `{skip_class or 'missing'}` |")
           for job in validation_jobs:
               print(f"| {job} | {needs.get(job, {}).get('result', 'missing')} |")
           print()
-          if should_skip == "true":
-              print("Validation was skipped by the single skip gate.")
+          print(f"Gate reason: {skip_reason or 'missing'}.")
+          print()
+          if skip_class == "not-applicable":
+              print("Validation is not applicable to this PR: no Konflux build-relevant files changed.")
+          elif skip_class == "opted-out":
+              print(
+                  "Validation was explicitly opted out by the PR author "
+                  "([skip konflux-sim] or skip-konflux-sim). Skipped checks are not evidence "
+                  "of a passing build."
+              )
+              if enforce_opt_out:
+                  problems.append(
+                      "Konflux build validation was opted out and "
+                      "KONFLUX_SIM_ENFORCE_OPT_OUT=true"
+                  )
+              else:
+                  print(
+                      "::warning title=Konflux build validation opted out::"
+                      "This run is non-blocking during the pilot. Set repository variable "
+                      "KONFLUX_SIM_ENFORCE_OPT_OUT=true when the check becomes required."
+                  )
           else:
-              print("Validation was required for this run.")
+              print("Validation ran for this PR or manual dispatch.")
           print()
           if problems:
               for problem in problems:
                   print(f"::error::{problem}")
               raise SystemExit(1)
-          print("All required Konflux build validation jobs completed as expected.")
+          print("All Konflux build validation job outcomes matched the gate decision.")
           PY

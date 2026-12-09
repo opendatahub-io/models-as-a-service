@@ -8,6 +8,17 @@ for them.
 The workflow is `.github/workflows/pr-build-validation.yml`. The checks live in
 `scripts/konflux_targets.py`; the runner entry point is `scripts/validate-build.sh`.
 
+## Scope
+
+This is a MaaS-local implementation of the shared Konflux build simulator
+pattern. It resolves targets, builds images, and asserts manifests in this
+repository; it does not register with or publish artifacts to a central
+simulator service or registry. The reusable part is the simulator structure
+(target discovery from `.tekton/`, hermetic preflight, manifest/RBAC contracts,
+and Kind smoke), which each repository implements against its own build inputs.
+Registry publication and an OpenShift e2e lane are explicit follow-ups, not
+hidden behaviour of this workflow.
+
 ## Images and modules
 
 The simulator resolves its targets from `.tekton/*-pull-request.yaml` and fails if
@@ -125,6 +136,10 @@ allows that role write without the rule-coverage check, mirroring Kubernetes.
 `ClusterRole/maas-api-supplemental`, and
 `ClusterRole/payload-processing-reader` must all be present and checked.
 
+This closure covers `Role` and `ClusterRole` writes, not the `bind`
+authorization Kubernetes applies to the `RoleBinding` and `ClusterRoleBinding`
+objects the controller creates. See [Not covered](#not-covered).
+
 `RoleBinding` grants are scoped to the binding namespace and never count as
 cluster-wide; only `ClusterRoleBinding` grants do. An unqualified
 `ServiceAccount` subject in a `RoleBinding` resolves to that binding's namespace.
@@ -185,8 +200,19 @@ claiming coverage.
 
 Add `[skip konflux-sim]` to the PR title or the `skip-konflux-sim` label to skip
 the checks. `workflow_dispatch` always runs. The summary job is the only status
-that should be required: it fails if `check-skip` did not produce a boolean, if a
-validation job skips unexpectedly, or if a required job fails or is cancelled.
+that should be required: it fails if `check-skip` did not produce a boolean or a
+valid skip class, if a validation job skips unexpectedly, or if a required job
+fails or is cancelled.
+
+The gate reports a skip class so those outcomes are not conflated:
+
+- `not-applicable` means no Konflux build-relevant files changed.
+- `opted-out` means a PR title or label explicitly bypassed the checks.
+
+Both classes skip the validation jobs during the pilot, but the summary reports
+them separately. An opt-out is annotated as not being evidence of a passing
+build. Set the repository variable `KONFLUX_SIM_ENFORCE_OPT_OUT=true` when the
+check becomes required; the opt-out then fails the summary instead of passing it.
 
 ## Historical evidence and coverage limits
 
@@ -207,9 +233,22 @@ descriptions are not inferred beyond it.
   versus Unmanaged convergence, and DSC component teardown.
 - Openshift platform bootstrap, SCC enforcement, service-ca injection, cloud
   load balancers, storage classes, upgrades, and multi-arch image execution.
+- `RoleBinding` and `ClusterRoleBinding` authorization (`bind`). The escalation
+  closure checks applied `Role`/`ClusterRole` writes (`escalate`) but does not
+  prove the controller may create a binding. In particular,
+  `usage-tenancy-proxy-scc-nonroot-v2` binds
+  `system:openshift:scc:nonroot-v2`; if the controller loses its
+  `securitycontextconstraints` `use` grant for `nonroot-v2`, reconciliation
+  fails while this check stays green.
 - Full Kuadrant/Authorino/Istio/KServe reconciliation and real inference
   traffic. Kind installs the pinned CRDs needed to render and apply the tenant,
   not the full platform stack.
+- Registry publication and an OpenShift e2e lane. The workflow builds images and
+  loads the controller and API images into Kind only; it never pushes them to a
+  registry, so a lane that pulls PR images cannot run yet. `deploy.sh` already
+  accepts `MAAS_API_IMAGE`, `MAAS_CONTROLLER_IMAGE`, and
+  `MAAS_DISCOVERY_IMAGE`; the missing pieces are registry push and cluster
+  orchestration. This remains a known follow-up, not coverage claimed here.
 - `opendatahub-operator` and `ai-gateway-operator` image pinning and their
   consumption of this repository's RBAC. Those facts can only be asserted in
   those repositories. If either checkout is absent, static mode prints an
