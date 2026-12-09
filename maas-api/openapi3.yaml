@@ -818,9 +818,11 @@ paths:
 
                 **Gateway address discovery**:
                 - The API uses the selected listener hostname or falls back to the Gateway status address.
-                - On OpenShift, a cluster-local Gateway address can resolve to an admitted, host-only
-                  Route in the Gateway namespace that targets a Service selecting the Gateway.
-                  This works with a ClusterIP Service and does not require a listener hostname.
+                - On OpenShift, a cluster-local Gateway hostname such as a Service DNS name can
+                  resolve to an admitted, host-only Route in the Gateway namespace that targets a
+                  Service selecting the Gateway. This works with a ClusterIP Service without a
+                  listener hostname. Private IP addresses such as 10.20.30.40 are used directly
+                  in the Gateway URL.
             operationId: tenants#get
             responses:
                 "200":
