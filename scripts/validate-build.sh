@@ -352,6 +352,27 @@ run_kind() {
   : "${KUSTOMIZE_BIN:?KUSTOMIZE_BIN is required for Kind integration}"
   KIND_CONTEXT="kind-$cluster"
 
+  log "Capture the Kind-loaded maas-api image digest before reconciliation"
+  local kind_node loaded_image_digests runtime_rows runtime_mismatch
+  kind_node="$(kind get nodes --name "$cluster" | sed -n '1p')"
+  if [[ -z "$kind_node" ]]; then
+    echo "could not resolve a Kind node for cluster $cluster" >&2
+    return 1
+  fi
+  loaded_image_digests="$(
+    docker exec "$kind_node" crictl inspecti --output json "$maas_api_image" |
+      "$PYTHON" -c '
+import json, sys
+status = json.load(sys.stdin).get("status", {})
+refs = [status.get("id", ""), *(status.get("repoDigests") or [])]
+print("\n".join(sorted({ref.split("@")[-1] for ref in refs if ref})))
+'
+  )"
+  if [[ -z "$loaded_image_digests" ]]; then
+    echo "Kind node $kind_node has no digest for loaded image $maas_api_image" >&2
+    return 1
+  fi
+
   for ns in "$namespace" "$tenant_ns" "$infra_ns" "$gateway_ns" ai-tenants; do
     create_namespace "$ns"
   done
@@ -615,25 +636,6 @@ PY
   assert_controller_stable "after Tenant reconciliation"
 
   log "Pin the Kind maas-api Deployment to the loaded PR image"
-  local kind_node loaded_image_digests runtime_rows runtime_mismatch
-  kind_node="$(kind get nodes --name "$cluster" | sed -n '1p')"
-  if [[ -z "$kind_node" ]]; then
-    echo "could not resolve a Kind node for cluster $cluster" >&2
-    return 1
-  fi
-  loaded_image_digests="$(
-    docker exec "$kind_node" crictl inspecti --output json "$maas_api_image" |
-      "$PYTHON" -c '
-import json, sys
-status = json.load(sys.stdin).get("status", {})
-refs = [status.get("id", ""), *(status.get("repoDigests") or [])]
-print("\n".join(sorted({ref.split("@")[-1] for ref in refs if ref})))
-'
-  )"
-  if [[ -z "$loaded_image_digests" ]]; then
-    echo "Kind node $kind_node has no digest for loaded image $maas_api_image" >&2
-    return 1
-  fi
   if ! kk -n "$infra_ns" patch deployment maas-api --type=strategic -p \
     '{"metadata":{"annotations":{"opendatahub.io/managed":"false"}},"spec":{"template":{"spec":{"containers":[{"name":"maas-api","imagePullPolicy":"IfNotPresent"}]}}}}' >/dev/null; then
     echo "failed to pin the Kind maas-api Deployment to the loaded image" >&2
