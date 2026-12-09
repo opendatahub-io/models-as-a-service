@@ -105,6 +105,10 @@ func maasModelRefToModel(u *unstructured.Unstructured) *Model {
 
 	annotations := u.GetAnnotations()
 	var details *Details
+	// modelCapabilities and supportedRateLimitTypes are set only when this JSON
+	// parses successfully. Malformed JSON leaves both unset even if other
+	// modelDetails fields are present; clients must not infer "no quota
+	// mechanism" from a missing supportedRateLimitTypes in that case.
 	if annotations != nil {
 		d := Details{
 			DisplayName:   annotations[constant.AnnotationDisplayName],
