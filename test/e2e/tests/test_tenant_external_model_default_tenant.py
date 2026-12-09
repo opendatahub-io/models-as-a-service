@@ -158,7 +158,9 @@ def _provision_model(tracked: list, prefix: str) -> dict:
                 "externalProviderRefs": [
                     {
                         "ref": {"name": model["provider"]},
-                        "targetModel": "gpt-3.5-turbo",
+                        # The name clients send: nothing rewrites the body model
+                        # without API translation, which this tenant leaves off.
+                        "targetModel": name,
                         "apiFormat": "openai-chat",
                         "path": f"/anything/{model['path_tag']}",
                     }
@@ -481,6 +483,47 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
         assert _provider_header_values(response, SUBSCRIPTION_HEADER_NAME) == [
             SUBSCRIPTION_HEADER_VALUE
         ], f"provider headers: {redact_sensitive(echo_headers(response))}"
+
+    @pytest.mark.parametrize(
+        ("accept_encoding", "client_encoding"),
+        [
+            # httpx with the brotli package installed (the OpenAI and Anthropic Python SDKs).
+            ("gzip, deflate, br", "gzip"),
+            # The Gateway only compresses with gzip, so this client gets a plain body.
+            ("br", None),
+        ],
+    )
+    def test_provider_is_not_asked_to_compress(
+        self, gateway_url, implicit_model, accept_encoding, client_encoding
+    ):
+        """The Gateway takes the client's Accept-Encoding off the request, so the
+        provider answers uncompressed and the token counter can read the response;
+        the client still gets gzip from the Gateway when it accepts it.
+
+        Without that a provider answers in whatever the client accepts, the counter
+        cannot parse the body and the request is never counted (RHAI-48855).
+        """
+        response = _infer(
+            gateway_url,
+            implicit_model["model"],
+            implicit_model["api_key"],
+            extra_headers={"Accept-Encoding": accept_encoding},
+        )
+        assert response.status_code == 200, (
+            f"expected 200 through {DEFAULT_GATEWAY_NAME}, got {response.status_code}: "
+            f"{redact_sensitive(response.text)}"
+        )
+        provider_headers = echo_headers(response)
+        # An answer without echoed headers would pass the next check for nothing.
+        assert provider_headers, f"the provider echoed no request headers: {redact_sensitive(response.text)}"
+        assert "accept-encoding" not in provider_headers, (
+            f"client sent Accept-Encoding: {accept_encoding}; "
+            f"provider headers: {redact_sensitive(provider_headers)}"
+        )
+        assert response.headers.get("Content-Encoding") == client_encoding, (
+            f"client sent Accept-Encoding: {accept_encoding}, "
+            f"got Content-Encoding: {response.headers.get('Content-Encoding')}"
+        )
 
 
 # ─── Implicit attachment lifecycle ──────────────────────────────────────────

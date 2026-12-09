@@ -115,6 +115,13 @@ func praxisTenantConfig(namespace, tenantName string) *maasv1alpha1.MaasTenantCo
 	}
 }
 
+// teardownFirst puts the tenant past a handover request ai-gateway-controller never answered,
+// so the switch deletes the legacy IPP in the pass under test.
+func teardownFirst(tenant *maasv1alpha1.MaasTenantConfig) *maasv1alpha1.MaasTenantConfig {
+	tenant.Annotations[AnnotationPayloadProcessingHandover] = PayloadProcessingHandoverFallback
+	return tenant
+}
+
 func runPlatformTestClient(
 	t *testing.T,
 	scheme *runtime.Scheme,
@@ -264,7 +271,7 @@ func TestRunPlatform_PraxisCleansUpExistingIPPResources(t *testing.T) {
 		gwName     = "praxis-gateway"
 	)
 	scheme := praxisTestScheme(t)
-	tenant := praxisTenantConfig(appNs, tenantName)
+	tenant := teardownFirst(praxisTenantConfig(appNs, tenantName))
 	mcfg := &maasv1alpha1.Config{
 		ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: types.UID("cfg-uid")},
 	}
@@ -425,7 +432,7 @@ func TestRunPlatform_PraxisForceAnnotationUnblocksCleanup(t *testing.T) {
 		gwName     = "praxis-gateway"
 	)
 	scheme := praxisTestScheme(t)
-	tenant := praxisTenantConfig(appNs, tenantName)
+	tenant := teardownFirst(praxisTenantConfig(appNs, tenantName))
 	// Simulate the reconcile after an operator applies the force annotation on a
 	// previously blocked tenant: blocked marker remains until cleanup succeeds.
 	tenant.Annotations[AnnotationPayloadProcessingMigration] = PayloadProcessingMigrationBlocked
@@ -810,7 +817,7 @@ func praxisOwnedDeployment(namespace, name string) *appsv1.Deployment {
 				Operation:  metav1.ManagedFieldsOperationApply,
 				APIVersion: "apps/v1",
 				FieldsType: "FieldsV1",
-				FieldsV1:   &metav1.FieldsV1{Raw: fieldV1},
+				FieldsV1:   metav1.NewFieldsV1(string(fieldV1)),
 			}},
 		},
 	}
@@ -1085,7 +1092,7 @@ func TestCleanupIPPExternalModelRoutes_PreservesUnsafeOwnership(t *testing.T) {
 				Operation:  metav1.ManagedFieldsOperationApply,
 				APIVersion: "gateway.networking.k8s.io/v1",
 				FieldsType: "FieldsV1",
-				FieldsV1:   &metav1.FieldsV1{Raw: []byte("{}")},
+				FieldsV1:   metav1.NewFieldsV1("{}"),
 			}})
 		}},
 		"foreign route": {model: true, mutate: func(route *unstructured.Unstructured) {
