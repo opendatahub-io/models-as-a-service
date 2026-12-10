@@ -157,7 +157,7 @@ func (v *MaaSSubscriptionValidator) validateRequestRateLimits(ctx context.Contex
 		}
 
 		// Validate that model supports request-count rate limiting
-		if !contains(supportedTypes, "request") {
+		if !stringSliceContains(supportedTypes, "request") {
 			return fmt.Errorf(
 				"spec.modelRefs[%d] (%s): model does not support request-count rate limiting. Supported types: %v",
 				i, ref.Name, supportedTypes,
@@ -178,8 +178,8 @@ func (v *MaaSSubscriptionValidator) getSupportedRateLimitTypes(ctx context.Conte
 	return []string{}
 }
 
-// contains checks if a slice contains a value
-func contains(slice []string, value string) bool {
+// stringSliceContains checks if a string slice contains a value
+func stringSliceContains(slice []string, value string) bool {
 	for _, item := range slice {
 		if item == value {
 			return true

@@ -275,15 +275,15 @@ func TestValidateRequestRateLimits_AllowNilSubscription(t *testing.T) {
 
 // Test Suite 6: Helper Functions
 
-func TestContains_FindsValue(t *testing.T) {
-	require.True(t, contains([]string{"token", "request"}, "token"))
-	require.True(t, contains([]string{"token", "request"}, "request"))
-	require.True(t, contains([]string{"request"}, "request"))
+func TestStringSliceContains_FindsValue(t *testing.T) {
+	require.True(t, stringSliceContains([]string{"token", "request"}, "token"))
+	require.True(t, stringSliceContains([]string{"token", "request"}, "request"))
+	require.True(t, stringSliceContains([]string{"request"}, "request"))
 }
 
-func TestContains_MissesValue(t *testing.T) {
-	require.False(t, contains([]string{"token"}, "request"))
-	require.False(t, contains([]string{}, "request"))
+func TestStringSliceContains_MissesValue(t *testing.T) {
+	require.False(t, stringSliceContains([]string{"token"}, "request"))
+	require.False(t, stringSliceContains([]string{}, "request"))
 }
 
 // Test Suite 7: Integration with ValidateCreate
