@@ -23,6 +23,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 )
@@ -290,9 +292,24 @@ func TestStringSliceContains_MissesValue(t *testing.T) {
 // Test Suite 7: Integration with ValidateCreate
 
 func TestValidateCreate_CallsRequestRateLimitValidation(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = maasv1alpha1.AddToScheme(scheme)
+
+	tenantConfig := &maasv1alpha1.MaasTenantConfig{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "tenant-config",
+			Namespace: "default",
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRuntimeObjects(tenantConfig).
+		Build()
+
 	validator := &MaaSSubscriptionValidator{
-		Client:    nil,
-		Validator: &TenantNamespaceValidator{Client: nil},
+		Client: nil,
+		Validator: &TenantNamespaceValidator{Client: fakeClient},
 	}
 
 	sub := &maasv1alpha1.MaaSSubscription{
