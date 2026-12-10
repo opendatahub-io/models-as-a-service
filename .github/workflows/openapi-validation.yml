@@ -86,7 +86,7 @@ jobs:
 
       - name: Install oasdiff
         run: |
-          curl -fsSL https://raw.githubusercontent.com/oasdiff/oasdiff/main/install.sh | sh
+          curl -fsSL -H "Authorization: token ${{ github.token }}" https://raw.githubusercontent.com/oasdiff/oasdiff/main/install.sh | sh
           oasdiff --version
 
       - name: Check for Breaking Changes
