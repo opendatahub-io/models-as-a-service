@@ -17,8 +17,8 @@ limitations under the License.
 package webhook
 
 import (
-	"slices"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
