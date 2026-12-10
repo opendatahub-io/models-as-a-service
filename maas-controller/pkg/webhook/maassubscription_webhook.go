@@ -121,7 +121,7 @@ func (v *MaaSSubscriptionValidator) ValidateDelete(ctx context.Context, obj *maa
 // - Rejects unsupported rate limit types with clear error messages
 // - Allows coexistence of token and request limits
 // - Defers validation when model capabilities are unknown
-// - Validates bounds (maxRequests > 0, windowSeconds > 0)
+// - Validates bounds (limit > 0)
 func (v *MaaSSubscriptionValidator) validateRequestRateLimits(ctx context.Context, sub *maasv1alpha1.MaaSSubscription) error {
 	if sub == nil || sub.Spec.ModelRefs == nil {
 		return nil
@@ -134,16 +134,16 @@ func (v *MaaSSubscriptionValidator) validateRequestRateLimits(ctx context.Contex
 
 		// Validate bounds
 		for j, limit := range ref.RequestRateLimits {
-			if limit.MaxRequests <= 0 {
+			if limit.Limit <= 0 {
 				return fmt.Errorf(
-					"spec.modelRefs[%d].requestRateLimits[%d]: maxRequests must be > 0, got: %d",
-					i, j, limit.MaxRequests,
+					"spec.modelRefs[%d].requestRateLimits[%d]: limit must be > 0, got: %d",
+					i, j, limit.Limit,
 				)
 			}
-			if limit.WindowSeconds <= 0 {
+			if limit.Window == "" {
 				return fmt.Errorf(
-					"spec.modelRefs[%d].requestRateLimits[%d]: windowSeconds must be > 0, got: %d",
-					i, j, limit.WindowSeconds,
+					"spec.modelRefs[%d].requestRateLimits[%d]: window must be specified",
+					i, j,
 				)
 			}
 		}

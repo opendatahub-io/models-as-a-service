@@ -28,7 +28,7 @@ import (
 
 // Test Suite 1: Bounds Validation
 
-func TestValidateRequestRateLimits_RejectZeroMaxRequests(t *testing.T) {
+func TestValidateRequestRateLimits_RejectZeroLimit(t *testing.T) {
 	validator := &MaaSSubscriptionValidator{}
 	sub := &maasv1alpha1.MaaSSubscription{
 		Spec: maasv1alpha1.MaaSSubscriptionSpec{
@@ -37,8 +37,8 @@ func TestValidateRequestRateLimits_RejectZeroMaxRequests(t *testing.T) {
 					Name: "test-model",
 					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 						{
-							MaxRequests:   0, // Invalid
-							WindowSeconds: 60,
+							Limit:  0, // Invalid
+							Window: "1m",
 						},
 					},
 				},
@@ -48,10 +48,10 @@ func TestValidateRequestRateLimits_RejectZeroMaxRequests(t *testing.T) {
 
 	err := validator.validateRequestRateLimits(context.Background(), sub)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "maxRequests must be > 0")
+	require.Contains(t, err.Error(), "limit must be > 0")
 }
 
-func TestValidateRequestRateLimits_RejectNegativeMaxRequests(t *testing.T) {
+func TestValidateRequestRateLimits_RejectNegativeLimit(t *testing.T) {
 	validator := &MaaSSubscriptionValidator{}
 	sub := &maasv1alpha1.MaaSSubscription{
 		Spec: maasv1alpha1.MaaSSubscriptionSpec{
@@ -60,8 +60,8 @@ func TestValidateRequestRateLimits_RejectNegativeMaxRequests(t *testing.T) {
 					Name: "test-model",
 					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 						{
-							MaxRequests:   -100, // Invalid
-							WindowSeconds: 60,
+							Limit:  -100, // Invalid
+							Window: "1m",
 						},
 					},
 				},
@@ -71,10 +71,10 @@ func TestValidateRequestRateLimits_RejectNegativeMaxRequests(t *testing.T) {
 
 	err := validator.validateRequestRateLimits(context.Background(), sub)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "maxRequests must be > 0")
+	require.Contains(t, err.Error(), "limit must be > 0")
 }
 
-func TestValidateRequestRateLimits_RejectZeroWindowSeconds(t *testing.T) {
+func TestValidateRequestRateLimits_RejectMissingWindow(t *testing.T) {
 	validator := &MaaSSubscriptionValidator{}
 	sub := &maasv1alpha1.MaaSSubscription{
 		Spec: maasv1alpha1.MaaSSubscriptionSpec{
@@ -83,8 +83,8 @@ func TestValidateRequestRateLimits_RejectZeroWindowSeconds(t *testing.T) {
 					Name: "test-model",
 					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 						{
-							MaxRequests:   100,
-							WindowSeconds: 0, // Invalid
+							Limit:  100,
+							Window: "", // Invalid
 						},
 					},
 				},
@@ -94,41 +94,18 @@ func TestValidateRequestRateLimits_RejectZeroWindowSeconds(t *testing.T) {
 
 	err := validator.validateRequestRateLimits(context.Background(), sub)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "windowSeconds must be > 0")
-}
-
-func TestValidateRequestRateLimits_RejectNegativeWindowSeconds(t *testing.T) {
-	validator := &MaaSSubscriptionValidator{}
-	sub := &maasv1alpha1.MaaSSubscription{
-		Spec: maasv1alpha1.MaaSSubscriptionSpec{
-			ModelRefs: []maasv1alpha1.ModelSubscriptionRef{
-				{
-					Name: "test-model",
-					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
-						{
-							MaxRequests:   100,
-							WindowSeconds: -60, // Invalid
-						},
-					},
-				},
-			},
-		},
-	}
-
-	err := validator.validateRequestRateLimits(context.Background(), sub)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "windowSeconds must be > 0")
+	require.Contains(t, err.Error(), "window must be specified")
 }
 
 func TestValidateRequestRateLimits_AcceptValidBounds(t *testing.T) {
 	validator := &MaaSSubscriptionValidator{}
 	testCases := []struct {
-		maxRequests   int32
-		windowSeconds int32
+		limit  int64
+		window string
 	}{
-		{1, 1},          // Minimum valid
-		{100, 60},       // Typical
-		{1000000, 3600}, // Large values
+		{1, "1s"},        // Minimum valid
+		{100, "1m"},      // Typical
+		{1000000, "24h"}, // Large values
 	}
 
 	for _, tc := range testCases {
@@ -139,8 +116,8 @@ func TestValidateRequestRateLimits_AcceptValidBounds(t *testing.T) {
 						Name: "test-model",
 						RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 							{
-								MaxRequests:   tc.maxRequests,
-								WindowSeconds: tc.windowSeconds,
+								Limit:  tc.limit,
+								Window: tc.window,
 							},
 						},
 					},
@@ -164,8 +141,8 @@ func TestValidateRequestRateLimits_DeferWhenCapabilityUnknown(t *testing.T) {
 					Name: "unknown-model",
 					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 						{
-							MaxRequests:   100,
-							WindowSeconds: 60,
+							Limit:  100,
+							Window: "1m",
 						},
 					},
 				},
@@ -194,8 +171,8 @@ func TestValidateRequestRateLimits_AllowCoexistenceWithTokenLimits(t *testing.T)
 					},
 					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 						{
-							MaxRequests:   100,
-							WindowSeconds: 60,
+							Limit:  100,
+							Window: "1m",
 						},
 					},
 				},
@@ -217,8 +194,8 @@ func TestValidateRequestRateLimits_AllowRequestLimitsAlone(t *testing.T) {
 					Name: "request-model",
 					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 						{
-							MaxRequests:   100,
-							WindowSeconds: 60,
+							Limit:  100,
+							Window: "1m",
 						},
 					},
 				},
@@ -255,8 +232,8 @@ func TestValidateRequestRateLimits_ErrorIncludesModelName(t *testing.T) {
 					Name: "my-special-model",
 					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 						{
-							MaxRequests:   100,
-							WindowSeconds: 60,
+							Limit:  100,
+							Window: "1m",
 						},
 					},
 				},
@@ -339,8 +316,8 @@ func TestValidateCreate_CallsRequestRateLimitValidation(t *testing.T) {
 					Name: "test-model",
 					RequestRateLimits: []maasv1alpha1.RequestRateLimit{
 						{
-							MaxRequests:   0, // Invalid
-							WindowSeconds: 60,
+							Limit:  0, // Invalid
+							Window: "1m",
 						},
 					},
 				},
@@ -350,7 +327,7 @@ func TestValidateCreate_CallsRequestRateLimitValidation(t *testing.T) {
 
 	_, err := validator.ValidateCreate(context.Background(), sub)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "maxRequests must be > 0")
+	require.Contains(t, err.Error(), "limit must be > 0")
 }
 
 // Test Suite 8: Integration with ValidateUpdate
@@ -383,12 +360,12 @@ func TestValidateUpdate_CallsRequestRateLimitValidation(t *testing.T) {
 	newSub := oldSub.DeepCopy()
 	newSub.Spec.ModelRefs[0].RequestRateLimits = []maasv1alpha1.RequestRateLimit{
 		{
-			MaxRequests:   0, // Invalid
-			WindowSeconds: 60,
+			Limit:  0, // Invalid
+			Window: "1m",
 		},
 	}
 
 	_, err := validator.ValidateUpdate(context.Background(), oldSub, newSub)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "maxRequests must be > 0")
+	require.Contains(t, err.Error(), "limit must be > 0")
 }
