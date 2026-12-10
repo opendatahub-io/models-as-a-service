@@ -62,6 +62,13 @@ func (r *MaaSModelRefReconciler) withOpenShiftRouteFallback(
 	gatewayName string,
 	gatewayNamespace string,
 ) (string, error) {
+	// The reconciler publishes spec.endpointOverride instead of this endpoint,
+	// so a Route lookup could only fail the reconcile without changing it.
+	if model.Spec.EndpointOverride != "" {
+		markOpenShiftRouteLookupNotApplicable(
+			model, "OpenShift Route lookup is not applicable: spec.endpointOverride is set")
+		return endpoint, nil
+	}
 	parsed, err := url.Parse(endpoint)
 	if err != nil {
 		setOpenShiftRouteLookupCondition(

@@ -821,8 +821,25 @@ func TestMaaSModelRef_OpenShiftRouteLookupFailureAppliesEndpointOverride(t *test
 	}
 }
 
-func TestMaaSModelRef_RealHandlersPreserveEndpointOverrideOnRouteLookupFailure(t *testing.T) {
+// The reconciler publishes spec.endpointOverride, so the real handlers don't read
+// the OpenShift Route and a Route API failure can't hold back the model's status.
+func TestMaaSModelRef_RealHandlersSkipRouteLookupWithEndpointOverride(t *testing.T) {
 	const overrideEndpoint = "https://override.example.com/model"
+
+	assertOverrideApplied := func(t *testing.T, updated *maasv1alpha1.MaaSModelRef) {
+		t.Helper()
+		if updated.Status.Phase != "Ready" || updated.Status.Endpoint != overrideEndpoint {
+			t.Fatalf("Status = (%q, %q), want Ready with override endpoint",
+				updated.Status.Phase, updated.Status.Endpoint)
+		}
+		if updated.Status.ResolvedModelAlias == "" {
+			t.Fatal("ResolvedModelAlias is empty, want the alias resolved")
+		}
+		assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionRuntimeReady,
+			metav1.ConditionTrue, string(maasv1alpha1.ReasonRuntimeHealthy))
+		assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady,
+			metav1.ConditionUnknown, string(maasv1alpha1.ReasonNotApplicable))
+	}
 
 	t.Run("LLMInferenceService", func(t *testing.T) {
 		const llmisvcName = "route-lookup-override-llmisvc"
@@ -843,23 +860,17 @@ func TestMaaSModelRef_RealHandlersPreserveEndpointOverrideOnRouteLookupFailure(t
 
 		r, client := newTestReconciler(model, route, llmisvc, gateway, sub, auth)
 		r.gatewayResourceCache = errorReader{err: errors.New("route cache unavailable")}
+		r.APIReader = errorReader{err: errors.New("route API unavailable")}
 		request := types.NamespacedName{Namespace: model.Namespace, Name: model.Name}
-		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: request}); !errors.Is(err, errOpenShiftRouteLookup) {
-			t.Fatalf("Reconcile error = %v, want OpenShift Route lookup failure", err)
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: request}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
 		}
 
 		updated := &maasv1alpha1.MaaSModelRef{}
-		if err := client.Get(context.Background(), request, updated); err != nil {
+		if err := client.Get(t.Context(), request, updated); err != nil {
 			t.Fatalf("Get model: %v", err)
 		}
-		if updated.Status.Phase != "Ready" || updated.Status.Endpoint != overrideEndpoint {
-			t.Fatalf("Status = (%q, %q), want Ready with override endpoint",
-				updated.Status.Phase, updated.Status.Endpoint)
-		}
-		assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionRuntimeReady,
-			metav1.ConditionTrue, string(maasv1alpha1.ReasonRuntimeHealthy))
-		assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady,
-			metav1.ConditionFalse, string(maasv1alpha1.ReasonGetFailed))
+		assertOverrideApplied(t, updated)
 	})
 
 	t.Run("ExternalModel", func(t *testing.T) {
@@ -879,23 +890,17 @@ func TestMaaSModelRef_RealHandlersPreserveEndpointOverrideOnRouteLookupFailure(t
 
 		r, client := newTestReconciler(model, externalModelCR, route, gateway, sub, auth)
 		r.gatewayResourceCache = errorReader{err: errors.New("route cache unavailable")}
+		r.APIReader = errorReader{err: errors.New("route API unavailable")}
 		request := types.NamespacedName{Namespace: model.Namespace, Name: model.Name}
-		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: request}); !errors.Is(err, errOpenShiftRouteLookup) {
-			t.Fatalf("Reconcile error = %v, want OpenShift Route lookup failure", err)
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: request}); err != nil {
+			t.Fatalf("Reconcile: %v", err)
 		}
 
 		updated := &maasv1alpha1.MaaSModelRef{}
-		if err := client.Get(context.Background(), request, updated); err != nil {
+		if err := client.Get(t.Context(), request, updated); err != nil {
 			t.Fatalf("Get model: %v", err)
 		}
-		if updated.Status.Phase != "Ready" || updated.Status.Endpoint != overrideEndpoint {
-			t.Fatalf("Status = (%q, %q), want Ready with override endpoint",
-				updated.Status.Phase, updated.Status.Endpoint)
-		}
-		assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionRuntimeReady,
-			metav1.ConditionTrue, string(maasv1alpha1.ReasonRuntimeHealthy))
-		assertCondition(t, updated.Status.Conditions, maasv1alpha1.ConditionOpenShiftRouteLookupReady,
-			metav1.ConditionFalse, string(maasv1alpha1.ReasonGetFailed))
+		assertOverrideApplied(t, updated)
 	})
 }
 
