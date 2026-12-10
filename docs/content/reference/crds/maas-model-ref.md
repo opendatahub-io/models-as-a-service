@@ -150,7 +150,7 @@ For step-by-step instructions, see [Multi-Tenant Setup — Configure Models](../
 
 | Field | Type | Description |
 |-------|------|-------------|
-| phase | string | One of: `Pending`, `Ready`, `Failed` |
+| phase | string | One of: `Pending`, `Ready`, `Unhealthy`, `Failed`, `Invalid` |
 | endpoint | string | Endpoint URL for the model (auto-discovered or from `endpointOverride`) |
 | httpRouteName | string | Name of the HTTPRoute associated with this model |
 | httpRouteNamespace | string | Namespace of the HTTPRoute |

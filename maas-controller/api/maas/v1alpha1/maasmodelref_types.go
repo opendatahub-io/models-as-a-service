@@ -96,9 +96,11 @@ type ModelReference struct {
 //     or no MaaSSubscription + MaaSAuthPolicy pairing has been found.
 //   - Ready: the model backend is healthy AND at least one governance pairing
 //     (MaaSSubscription + MaaSAuthPolicy) exists, whatever the parents' phase.
-//   - Unhealthy: the model is governed but the backend (routes, gateways,
-//     or inference service) has a runtime/health failure. GovernanceAttached remains
-//     True while RuntimeReady is False.
+//   - Unhealthy: the model is governed but has no usable endpoint. Either the
+//     backend (routes, gateways, or inference service) has a runtime/health
+//     failure and RuntimeReady is False, or the backend is healthy, RuntimeReady
+//     stays True, and the Gateway's OpenShift Route lookup failed
+//     (OpenShiftRouteLookupReady is False). GovernanceAttached remains True.
 //   - Failed: a non-recoverable reconciliation error occurred.
 //   - Invalid: the resource spec is missing or structurally invalid.
 //
@@ -124,7 +126,7 @@ type MaaSModelStatus struct {
 	// Phase represents the current phase of the model.
 	// Pending = awaiting governance pairing or backend readiness.
 	// Ready = governed and runtime-healthy.
-	// Unhealthy = governed but runtime-failed.
+	// Unhealthy = governed but the backend failed or the OpenShift Route lookup failed.
 	// Failed = reconciliation error.
 	// Invalid = bad spec.
 	// +kubebuilder:validation:Enum=Pending;Ready;Unhealthy;Failed;Invalid
