@@ -446,7 +446,9 @@ func TestOpenShiftRouteCacheHitAvoidsDirectAPIReads(t *testing.T) {
 	}
 }
 
-func TestOpenShiftRouteCacheHTTPFallsBackToLegacyHTTPSRoute(t *testing.T) {
+// The cached Route has no TLS, so the cache has no eligible Route and the lookup
+// falls back to the legacy Route read from the API.
+func TestOpenShiftRouteFallsBackToLegacyRouteWhenCacheHasNoEligibleRoute(t *testing.T) {
 	cacheService := newGatewayService("cache-gateway-service", "tenant-ingress", "tenant-gateway")
 	cacheRoute := newAdmittedRoute(
 		"tenant-gateway-route-http", "tenant-ingress", "http.apps.example.com", "cache-gateway-service", false)

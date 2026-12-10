@@ -132,7 +132,7 @@ func (r *MaaSModelRefReconciler) openShiftRouteEndpoint(
 		return openShiftRouteEndpoint{}, false, err
 	}
 	endpoints := admittedHostOnlyRouteEndpoints(routes, serviceNames)
-	if len(endpoints) == 0 || endpoints[0].Protocol == "http" {
+	if len(endpoints) == 0 {
 		services, err = r.listGatewayServices(ctx, gatewayNamespace, gatewayName, false)
 		if err != nil {
 			return openShiftRouteEndpoint{}, false, err
@@ -169,9 +169,6 @@ func admittedHostOnlyRouteEndpoints(
 		}
 	}
 	sort.SliceStable(endpoints, func(left, right int) bool {
-		if endpoints[left].Protocol != endpoints[right].Protocol {
-			return endpoints[left].Protocol == "https"
-		}
 		return endpoints[left].Host < endpoints[right].Host
 	})
 	return endpoints
