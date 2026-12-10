@@ -35,7 +35,9 @@ Red Hat OpenShift AI (RHOAI). MaaS is installed by enabling it in the DataScienc
       a provider error response without token usage can hang for a caller with two or
       more MaaSSubscriptions while a TokenRateLimitPolicy is active
       ([Kuadrant/wasm-shim#425](https://github.com/Kuadrant/wasm-shim/issues/425)).
-      The 1.4 backport is not merged, and `stable-1.4` (1.4.4) is not a confirmed fix.
+      The 1.4 backport is not merged, and `stable-1.4` is not a confirmed fix.
+
+    On ODH, community Kuadrant v1.6.0 has the same bug as RHCL 1.5.0; use v1.6.1 or later.
 
     When upgrading, switch the RHCL Subscription channel to `stable-1.5` and check that
     the installed CSV is `rhcl-operator.v1.5.1` or later.
