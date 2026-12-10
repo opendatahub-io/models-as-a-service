@@ -140,15 +140,25 @@ Verify the MaaSSubscription is active (TokenRateLimitPolicy created and enforced
 # List generated TokenRateLimitPolicy (may take a moment for controller to reconcile)
 kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/model=${MODEL_NAME}-ref
 
-# Wait for TokenRateLimitPolicy to be enforced (re-run if the controller has not reconciled yet)
+# Wait for this model's TokenRateLimitPolicy to be accepted by the controller, then
+# confirm that some policy targeting the same HTTPRoute is enforced at the gateway. On
+# a shared route (see the note below) the enforced policy may be a sibling's, with this
+# one Accepted but Overridden — that is benign, so do not wait for Enforced on it.
+# (kubectl wait cannot check the route-wide Enforced condition: overridden policies are
+# never Enforced, so check with jq instead — re-run until it prints true.)
 TRLP=$(kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/model=${MODEL_NAME}-ref -o jsonpath='{.items[0].metadata.name}')
-[[ -n "$TRLP" ]] && kubectl wait --for=condition=Enforced=true tokenratelimitpolicy/${TRLP} -n ${MODEL_NS} --timeout=120s
+[[ -n "$TRLP" ]] && kubectl wait --for=condition=Accepted=true tokenratelimitpolicy/${TRLP} -n ${MODEL_NS} --timeout=120s
+ROUTE=$(kubectl get tokenratelimitpolicy ${TRLP} -n ${MODEL_NS} -o jsonpath='{.spec.targetRef.name}')
+kubectl get tokenratelimitpolicy -n ${MODEL_NS} -o json | jq --arg route "${ROUTE}" \
+  '[.items[] | select(.spec.targetRef.name == $route) | .status.conditions[]? | select(.type == "Enforced" and .status == "True")] | length > 0' 
 ```
 
-!!! warning "Multiple model references on one HTTPRoute"
-    More than one **MaaSModelRef** on the same route can break independent per-subscription limits. Only one **TokenRateLimitPolicy** is fully effective at the gateway. For **MaaSSubscription** readiness, the controller checks each TRLP's **`Accepted`** condition; Kuadrant may still show **`Enforced`** and **`Overridden`** (or similar **`reason`**) when policies conflict on one route.
+!!! note "Multiple model references on one HTTPRoute"
+    When more than one **MaaSModelRef** resolves to the same **HTTPRoute** (for example, per-tenant model refs for one shared model), the controller still creates one **TokenRateLimitPolicy** per model ref, but every policy on that route carries the limit groups of **all** model refs on it. Per-subscription limits therefore stay independent regardless of which policy the gateway enforces (RHAI-135613).
     
-    **Detection:**
+    Kuadrant applies only one **TokenRateLimitPolicy** per route (oldest wins, ties by name), so the other policies on the route can show an **`Enforced`** condition with reason **`Overridden`** (or similar). That is expected and benign: the enforced policy carries the same limits as the overridden ones. For **MaaSSubscription** readiness, the controller checks each TRLP's **`Accepted`** condition.
+    
+    **Inspection:**
     
     List TRLPs that target an HTTPRoute, then inspect **`Accepted`** (controller readiness) and **`Enforced`** (gateway application):
     
@@ -172,17 +182,7 @@ TRLP=$(kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/mo
         ] | @tsv'
     ```
     
-    **How to recognize it:** Several TRLPs share the same `spec.targetRef.name`. Compare **`Accepted`** (what the MaaS controller uses for subscription readiness) and **`Enforced`** / **`reason`** (for example **`Overridden`**) on each policy—one route may show one TRLP fully effective and others superseded.
-    
-    **Workarounds:**
-    
-    - **Dedicated routes per model** — Deploy each model with its own HTTPRoute to ensure independent rate limiting
-    - **Shared subscription design** — If models share an **HTTPRoute**, use **one** **MaaSSubscription** that lists every **MaaSModelRef** on that route so you are not applying **different** subscription limits to the same route. The controller may still create **one TRLP per model ref**; **prefer dedicated routes** when each subscription must enforce limits independently until **Tracking** below ships.
-    - **Shared route limitations** — If **multiple** **MaaSModelRef** resources target the **same** **HTTPRoute**, you still get **multiple TRLPs**; grouping models on shared routes does **not** avoid this limitation. This pattern is **only** appropriate when **every** model on the route is meant to share **one** **MaaSSubscription** (and access policy)—**not** when different teams or subscriptions each register their own model refs on one route. If you need **separate** subscriptions with **separate** limits on the same route, use **dedicated routes per model**.
-    
-    **Status:** This limitation **remains in Models-as-a-Service v3.4**. The fix requiring merge strategy support for TokenRateLimitPolicy is not included. Plan your model deployment topology accordingly.
-    
-    **Tracking:** [opendatahub-io/models-as-a-service#585](https://github.com/opendatahub-io/models-as-a-service/pull/585) proposes the controller change for coexisting token rate limit policies on a shared route.
+    **How to interpret it:** Several TRLPs sharing the same `spec.targetRef.name` is expected on a shared route. `Overridden` on the younger policies is benign; every policy on the route lists the same subscriptions in its **`maas.opendatahub.io/shared-route-subscriptions`** annotation and the same limit groups in **`spec.limits`**.
     
 !!! warning "Token rate limiting and API format"
     **TokenRateLimitPolicy** enforcement applies to **`/v1/chat/completions`** and **`/v1/embeddings`** endpoints (OpenAI format). Requests using **`/v1/messages`** (Anthropic Messages API) or **`/v1/responses`** (OpenAI Responses API) are **not** subject to token rate limits.
@@ -190,6 +190,11 @@ TRLP=$(kubectl get tokenratelimitpolicy -n ${MODEL_NS} -l maas.opendatahub.io/mo
     Limitador counts tokens using the `usage.total_tokens` field in the response body. OpenAI Chat Completions and Embeddings responses both include this field. Embedding requests consume **prompt tokens only** (no completion tokens); these count toward the same subscription token budget as chat completions. Anthropic Messages and OpenAI Responses report usage differently (`input_tokens`/`output_tokens` without `total_tokens`), so the rate limiting integration cannot extract the token count.
     
     Authentication, subscription validation, and model access controls still apply to all endpoints — only token-based rate limiting enforcement is affected.
+
+!!! note "`/v1/rerank` (JSON body-based routing)"
+    **AuthPolicy** and **MaaSSubscription** apply to **`POST {gateway}/v1/rerank`** the same way as chat: clients send `Authorization` and a JSON **`model`** field; the gateway promotes **`model`** to **`X-Gateway-Model-Name`** internally (Praxis pre-ExtProc). **TokenRateLimitPolicy does not meter rerank** when responses omit `usage.total_tokens` (typical Jina/Cohere-compatible rerank shapes). Usage logs include `/v1/rerank` in OTEL path matchers; token columns may be **`0`** when the response has no usage block.
+
+    Per-modality request quotas (for example rerank RPM separate from subscription token limits) are not configured here; auth and subscription enforcement apply as for other JSON BBR paths.
 
 ### Model server must include usage data
 
@@ -202,6 +207,16 @@ How to enable this depends on the model server:
 **TGI (Text Generation Inference)** — consult the TGI documentation for the equivalent server option that includes usage data in streaming responses.
 
 **Other servers** — ensure the server includes a `usage` object with `total_tokens` in every `/v1/chat/completions` response, including streamed (SSE) responses. The gateway extracts this field for rate limiting regardless of which server produced it.
+
+### Compressed responses
+
+The token counter reads `usage.total_tokens` from the response body and cannot read a compressed body. Most clients ask for compression without being told to: the OpenAI and Anthropic SDKs, Python `requests` and Node `fetch` all send `Accept-Encoding: gzip` by default. MaaS gateways therefore handle compression themselves:
+
+- The gateway removes the client's `Accept-Encoding` header, so the model server or external provider is not asked to compress.
+- A response the provider gzips anyway is decoded at the gateway before tokens are counted. Counting such a response needs RHCL 1.5 or later: RHCL 1.4 serves it without counting it.
+- A client that accepts `gzip` gets JSON and other text responses (`text/plain`, `text/html`, XML) back gzip-compressed. A response stays uncompressed when its `Content-Length` is under 30 bytes, when the provider sent it with `Cache-Control: no-transform`, or when it is streamed (`text/event-stream`). The gateway does not compress with `br` or `zstd`. Clients should go by the `Content-Encoding` header of each response.
+
+maas-controller renders this as the `maas-gateway-encoding` EnvoyFilter (`maas-gateway-encoding-<tenant>` for other tenants) in the gateway namespace, one per tenant Gateway. It must be applied after the other EnvoyFilters on the gateway, which its `priority` takes care of. Do not remove it or lower its priority: responses would still be served, but compressed ones would no longer be counted, and usage logs would lose their token counts.
 
 !!! note "Namespace requirements"
     Both **MaaSAuthPolicy** and **MaaSSubscription** must be installed in the `models-as-a-service` namespace. Each `modelRefs` entry must specify the `namespace` where the MaaSModelRef lives (e.g. `llm`).
@@ -260,7 +275,7 @@ Each model reference sets exactly one of `unlimited: true` or `tokenRateLimits`.
 ```bash
 kubectl get maasmodelref -n ${MODEL_NS}
 kubectl get maasauthpolicy,maassubscription -n models-as-a-service
-kubectl get authpolicy,tokenratelimitpolicy -n ${MODEL_NS}
+kubectl get authpolicy,tokenratelimitpolicy,ratelimitpolicy -n ${MODEL_NS}
 ```
 
 **Create groups and add users** (OpenShift example):
@@ -301,6 +316,8 @@ When a user belongs to multiple groups that each have a subscription, the access
 
 **Fix:** Wait for the rate limit window to reset, or upgrade to a subscription with higher limits.
 
+A `429` on `POST /v1/batches` or `POST /v1/files` comes from the per-user limit on batch job and file creation, not from a token limit. See [TenantBatchConfig](../reference/crds/tenant.md#tenantbatchconfig).
+
 ### Model not appearing in GET /v1/models
 
 **Cause:** MaaSModelRef missing, not reconciled, or access probe failed.
@@ -316,6 +333,14 @@ When a user belongs to multiple groups that each have a subscription, the access
 **Cause:** The model server is not returning `usage.total_tokens` in responses. The gateway sees 0 tokens consumed and never triggers the rate limit. This commonly affects streaming chat completion requests.
 
 **Fix:** Ensure the model server returns `usage.total_tokens` in every response. For vLLM / llm-d, start with `--enable-force-include-usage`; for other servers, use the equivalent option. See [Model server must include usage data](#model-server-must-include-usage-data) for server-specific instructions.
+
+**Cause:** The provider's responses reach the token counter compressed. This happens when the `maas-gateway-encoding` EnvoyFilter is missing from the gateway namespace or is not applied last (see [Compressed responses](#compressed-responses)). For each such response the gateway pod logs a wasm `JSON parse error: UnexpectedByte(31)` (byte 31 is the first byte of a gzip stream).
+
+**Fix:** Check that the EnvoyFilter exists for the tenant's Gateway, and that in the gateway's Envoy configuration `envoy.filters.http.compressor` is the first HTTP filter and `envoy.filters.http.decompressor` is the one directly in front of `envoy.filters.http.router`.
+
+**Cause:** The provider gzips its responses without being asked to, and the cluster runs RHCL 1.4. The gateway decodes those responses, but RHCL 1.4 does not count a decoded response, and the gateway logs no parse error for it.
+
+**Fix:** Upgrade to RHCL 1.5 or later (see [Version Compatibility](../install/prerequisites.md#version-compatibility)).
 
 ### Policies not enforced
 

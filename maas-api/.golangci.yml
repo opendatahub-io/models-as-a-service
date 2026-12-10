@@ -11,6 +11,7 @@ linters:
     - depguard
     - err113
     - exhaustruct
+    - exhaustruct_v5
     - forbidigo
     - funlen
     - gochecknoglobals
@@ -33,6 +34,12 @@ linters:
     - goconst
     - noctx
   settings:
+    modernize:
+      disable:
+        # New in golangci-lint v2.13 / Go 1.27; adopt in a follow-up change.
+        - embedlit
+        - errorsastype
+        - stringscut
     errcheck:
       check-type-assertions: true
     exhaustive:

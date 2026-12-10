@@ -12,7 +12,9 @@
 #   Pass 2b: serial cluster mutators and per-tenant legacy IPP (-m "(serial and not legacy_ipp)
 #           or legacy_ipp_pass2b) and not serial_exclusive …",
 #            E2E_SERIAL_WORKERS lanes, default 1)
-#   Pass 3 (optional): -m nightly when MAAS_PYTEST_INCLUDE_NIGHTLY=true (e.g. EXTERNAL_OIDC deploys)
+#   Pass 3 (optional): -m nightly when MAAS_PYTEST_INCLUDE_NIGHTLY=true (e.g. EXTERNAL_OIDC deploys).
+#                       It splits into a parallel grouped sub-pass (nightly and not serial)
+#                       and a single-worker serial sub-pass (E2E_NIGHTLY_WORKERS, default 5).
 #
 # Passes 1–2 always exclude @pytest.mark.nightly; the flag below only gates pass 3.
 # When E2E_SMOKE_ONLY=true (/group-test sets this), passes 1–2 additionally require
@@ -52,6 +54,10 @@
 #                                 sets this so merge-base does not use a stale fork origin/main.
 #   E2E_DIFF_TARGET_BRANCH        Upstream base branch name (Pac {{target_branch}}, default main)
 #   MAAS_PYTEST_INCLUDE_NIGHTLY   When true, run pass 3 (-m nightly) after serial pass
+#   E2E_NIGHTLY_WORKERS           pytest-xdist worker count for the nightly pass (default: same as
+#                                 E2E_PARALLEL_WORKERS, i.e. 5). The nightly pass splits into a
+#                                 parallel grouped sub-pass plus a single-worker serial sub-pass;
+#                                 set to 1 for the historical single-worker nightly pass
 #   E2E_RUN_ONLY_OIDC_TESTS       When true, skip passes 1–2 and run only pass 3 (external
 #                                 OIDC tests); requires EXTERNAL_OIDC=true
 #   E2E_RUN_ONLY_GRID_TESTS       When true, restrict the OIDC-only pass to grid_oidc tests;
@@ -71,6 +77,17 @@
 # =============================================================================
 
 set -euo pipefail
+
+_cleanup_large_io() {
+    if [[ "${E2E_LARGE_IO:-}" == "1" || "${E2E_LARGE_IO:-}" == "true" ]]; then
+        echo "Scaling down echo-simulator-large-io after large_io pass (freeing cluster resources)..."
+        kubectl patch llminferenceservices/echo-simulator-large-io \
+            -n "${E2E_MODEL_NAMESPACE:-llm}" \
+            --type merge -p '{"spec":{"replicas":0}}' \
+            || echo "WARNING: failed to scale down echo-simulator-large-io (non-fatal)"
+    fi
+}
+trap _cleanup_large_io EXIT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -100,7 +117,7 @@ done
 # Per-pass -m filters are owned by this script; forwarded markers can defeat the split.
 reject_forwarded_marker_args() {
     local arg
-    for arg in "${extra_pytest_args[@]}"; do
+    for arg in "${extra_pytest_args[@]+"${extra_pytest_args[@]}"}"; do
         case "$arg" in
             -m|--markers|-m*|--markers=*)
                 echo "ERROR: forwarded pytest marker ($arg) is not allowed; run_e2e_tests.sh applies per-pass -m filters" >&2
@@ -227,6 +244,7 @@ fi
 # OIDC-only jobs skip passes 1–2 entirely; smoke filtering does not apply there.
 _smoke_require=""
 _include_new_from_diff=false
+_pr_new_failed=false
 case "${E2E_INCLUDE_NEW_FROM_DIFF:-false}" in
     1 | true | TRUE | yes | YES) _include_new_from_diff=true ;;
 esac
@@ -235,6 +253,7 @@ esac
 # Prefer an explicit SHA, then fetch the *upstream* target branch (not the fork's
 # origin/main — /group-test clones source-repo-url at --depth 50). Never let
 # merge-base failure abort under set -e; callers fall back to smoke-only.
+# git stderr goes to $_pr_new_log: the fallback is otherwise the only trace.
 _resolve_e2e_diff_base() {
     local base="${E2E_DIFF_BASE:-${PULL_BASE_SHA:-${BASE_SHA:-}}}"
     if [[ -n "${base}" ]]; then
@@ -250,8 +269,8 @@ _resolve_e2e_diff_base() {
         # as PR-new. Fail closed so the caller uses smoke-only.
         local ref="refs/e2e-diff-base/${target_branch}"
         if git -C "$PROJECT_ROOT" fetch --depth=50 "${upstream_url}" \
-            "+refs/heads/${target_branch}:${ref}" >/dev/null 2>&1; then
-            mb="$(git -C "$PROJECT_ROOT" merge-base HEAD "${ref}" 2>/dev/null || true)"
+            "+refs/heads/${target_branch}:${ref}" >/dev/null 2>>"${_pr_new_log:-/dev/null}"; then
+            mb="$(git -C "$PROJECT_ROOT" merge-base HEAD "${ref}" 2>>"${_pr_new_log:-/dev/null}" || true)"
             if [[ -n "${mb}" ]]; then
                 printf '%s\n' "${mb}"
                 return 0
@@ -261,8 +280,8 @@ _resolve_e2e_diff_base() {
     fi
     local cand
     for cand in "origin/${target_branch}" "origin/main" main; do
-        if git -C "$PROJECT_ROOT" rev-parse --verify "${cand}" >/dev/null 2>&1; then
-            mb="$(git -C "$PROJECT_ROOT" merge-base HEAD "${cand}" 2>/dev/null || true)"
+        if git -C "$PROJECT_ROOT" rev-parse --verify "${cand}" >/dev/null 2>>"${_pr_new_log:-/dev/null}"; then
+            mb="$(git -C "$PROJECT_ROOT" merge-base HEAD "${cand}" 2>>"${_pr_new_log:-/dev/null}" || true)"
             if [[ -n "${mb}" ]]; then
                 printf '%s\n' "${mb}"
                 return 0
@@ -272,8 +291,24 @@ _resolve_e2e_diff_base() {
     return 1
 }
 
+# In /group-test the checkout root is owned by another uid than the e2e step, and
+# git refuses it ("dubious ownership"). Trust $PROJECT_ROOT for this script and the
+# tier checker it spawns. safe.directory is read only from protected config, which
+# includes GIT_CONFIG_* (command scope); repo-local config is ignored, and --global
+# would edit a developer's ~/.gitconfig.
+_trust_project_root_for_git() {
+    local n="${GIT_CONFIG_COUNT:-0}"
+    export "GIT_CONFIG_KEY_${n}=safe.directory" "GIT_CONFIG_VALUE_${n}=${PROJECT_ROOT}"
+    export GIT_CONFIG_COUNT=$((n + 1))
+}
+
 if [[ "$smoke_only" == "true" && "$_run_only_oidc_tests" != true ]]; then
     if [[ "$_include_new_from_diff" == true ]]; then
+        # A fallback below fails the run at the end, after all passes, so tests
+        # added in the PR can't be dropped while the check stays green.
+        _pr_new_log="${ARTIFACTS_DIR}/pr-new-selection.log"
+        : >"${_pr_new_log}"
+        _trust_project_root_for_git
         _diff_base=""
         if ! _diff_base="$(_resolve_e2e_diff_base)"; then
             _diff_base=""
@@ -281,15 +316,19 @@ if [[ "$smoke_only" == "true" && "$_run_only_oidc_tests" != true ]]; then
         if [[ -z "${_diff_base}" ]]; then
             echo "WARNING: E2E_INCLUDE_NEW_FROM_DIFF=true but could not resolve a PR base" \
                 "(set E2E_DIFF_BASE / PULL_BASE_SHA / BASE_SHA, or E2E_DIFF_UPSTREAM_URL +" \
-                "E2E_DIFF_TARGET_BRANCH); smoke-only without pr_new" >&2
+                "E2E_DIFF_TARGET_BRANCH); smoke-only without pr_new. Details (${_pr_new_log}):" >&2
+            sed 's/^/  /' "${_pr_new_log}" >&2 || true
+            _pr_new_failed=true
             _smoke_require="smoke and "
             echo "E2E smoke-only mode: restricting passes 1–2 to @pytest.mark.smoke"
         else
             _new_ids_file="${ARTIFACTS_DIR}/new-e2e-test-ids.txt"
             if ! python "$SCRIPT_DIR/check_new_e2e_test_tiers.py" --base "${_diff_base}" --list-new \
-                >"${_new_ids_file}"; then
+                >"${_new_ids_file}" 2>>"${_pr_new_log}"; then
                 echo "WARNING: failed to list new E2E tests against ${_diff_base};" \
-                    "falling back to smoke-only without pr_new" >&2
+                    "falling back to smoke-only without pr_new. Details (${_pr_new_log}):" >&2
+                sed 's/^/  /' "${_pr_new_log}" >&2 || true
+                _pr_new_failed=true
                 : >"${_new_ids_file}"
                 _smoke_require="smoke and "
                 echo "E2E smoke-only mode: restricting passes 1–2 to @pytest.mark.smoke"
@@ -297,6 +336,7 @@ if [[ "$smoke_only" == "true" && "$_run_only_oidc_tests" != true ]]; then
                 _new_count="$(grep -cve '^[[:space:]]*$' "${_new_ids_file}" || true)"
                 export E2E_NEW_TEST_IDS_FILE="${_new_ids_file}"
                 _smoke_require="(smoke or pr_new) and "
+                echo "base=${_diff_base} new_tests=${_new_count} ids=${_new_ids_file}" >>"${_pr_new_log}"
                 echo "E2E smoke-only + PR-new: -m '(smoke or pr_new) …' (base=${_diff_base}, new_tests=${_new_count}, ids=${_new_ids_file})"
             fi
         fi
@@ -327,7 +367,7 @@ fi
 # Resolve relative paths against TEST_DIR so they work regardless of cwd.
 resolved_extra_args=()
 has_path_arg=false
-for arg in "${extra_pytest_args[@]}"; do
+for arg in "${extra_pytest_args[@]+"${extra_pytest_args[@]}"}"; do
     if [[ -e "$TEST_DIR/$arg" ]]; then
         resolved_extra_args+=("$TEST_DIR/$arg")
         has_path_arg=true
@@ -350,7 +390,7 @@ else
         -v --disable-warnings
         --capture=tee-sys --show-capture=all --log-level=INFO
         "$TEST_DIR/tests"
-        "${extra_pytest_args[@]}"
+        "${extra_pytest_args[@]+"${extra_pytest_args[@]}"}"
     )
 fi
 
@@ -496,14 +536,52 @@ run_nightly_pass() {
     if [[ "$_include_nightly_pass" != true ]]; then
         return 0
     fi
-    echo "Running E2E pass 3/${_pass_total}: nightly (-m ${_nightly_marker}, EXTERNAL_OIDC=${EXTERNAL_OIDC:-false})"
-    if ! run_pytest_pass "pass 3 (nightly)" \
-        env E2E_PYTEST_PASS=nightly PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+    # The nightly pass parallelizes like passes 1/2: non-serial nightly tests
+    # run in their xdist groups, and serial/serial_exclusive nightly tests run
+    # on one worker afterwards so shared-cluster mutators (e.g. the
+    # default-AITenant OIDCReady condition tests) never race the grouped
+    # modules. Set E2E_NIGHTLY_WORKERS=1 to restore the historical
+    # single-worker nightly pass.
+    local workers="${E2E_NIGHTLY_WORKERS:-${E2E_PARALLEL_WORKERS:-5}}"
+    if ! [[ "$workers" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: E2E_NIGHTLY_WORKERS must be a positive integer (>= 1), got '$workers'" >&2
+        exit 1
+    fi
+
+    if [[ "$workers" -eq 1 ]]; then
+        echo "Running E2E pass 3/${_pass_total}: nightly (-m ${_nightly_marker}, EXTERNAL_OIDC=${EXTERNAL_OIDC:-false})"
+        if ! run_pytest_pass "pass 3 (nightly)" \
+            env E2E_PYTEST_PASS=nightly PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+            --maxfail="${E2E_MAXFAIL:-5}" \
+            --junitxml="$xml_nightly" \
+            --html="${html%.html}-nightly.html" --self-contained-html \
+            "${pytest_common_args[@]}" \
+            -m "${_nightly_marker}"; then
+            nightly_rc=1
+        fi
+        return 0
+    fi
+
+    echo "Running E2E pass 3/${_pass_total}: nightly parallel (-m '${_nightly_marker} and not serial and not serial_exclusive', ${workers} worker(s), EXTERNAL_OIDC=${EXTERNAL_OIDC:-false})"
+    if ! run_pytest_pass "pass 3 (nightly parallel)" \
+        env E2E_PYTEST_PASS=parallel PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
         --maxfail="${E2E_MAXFAIL:-5}" \
-        --junitxml="$xml_nightly" \
-        --html="${html%.html}-nightly.html" --self-contained-html \
+        -n "$workers" --dist=loadgroup \
+        --junitxml="${xml_nightly%.xml}-parallel.xml" \
+        --html="${html%.html}-nightly-parallel.html" --self-contained-html \
         "${pytest_common_args[@]}" \
-        -m "${_nightly_marker}"; then
+        -m "${_nightly_marker} and not serial and not serial_exclusive"; then
+        nightly_rc=1
+    fi
+
+    echo "Running E2E pass 3/${_pass_total}: nightly serial (-m '${_nightly_marker} and (serial or serial_exclusive)', single worker)"
+    if ! run_pytest_pass "pass 3 (nightly serial)" \
+        env E2E_PYTEST_PASS=serial PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+        --maxfail="${E2E_MAXFAIL:-5}" \
+        --junitxml="${xml_nightly%.xml}-serial.xml" \
+        --html="${html%.html}-nightly-serial.html" --self-contained-html \
+        "${pytest_common_args[@]}" \
+        -m "${_nightly_marker} and (serial or serial_exclusive)"; then
         nightly_rc=1
     fi
 }
@@ -577,6 +655,9 @@ else
     maybe_run_nightly_pass
 fi
 
+# Post-run cleanup is handled by the _cleanup_large_io EXIT trap registered at
+# the top of this script, so it fires even if the script exits early.
+
 # ── Result ───────────────────────────────────────────────────────────────
 if [[ "$any_pass_collected_tests" != "true" ]]; then
     echo "❌ ERROR: no tests collected in any pass"
@@ -584,6 +665,10 @@ if [[ "$any_pass_collected_tests" != "true" ]]; then
 fi
 if [[ "$parallel_rc" -ne 0 || "$serial_rc" -ne 0 || "$nightly_rc" -ne 0 ]]; then
     echo "❌ ERROR: E2E tests failed (parallel_rc=${parallel_rc}, serial_rc=${serial_rc}, nightly_rc=${nightly_rc})"
+    exit 1
+fi
+if [[ "$_pr_new_failed" == true ]]; then
+    echo "❌ ERROR: tests added in this PR were not selected (pr_new fell back to smoke-only); see ${_pr_new_log}"
     exit 1
 fi
 
@@ -600,5 +685,13 @@ if [[ -f "$xml_limitador" ]]; then
 fi
 if [[ -f "$xml_nightly" ]]; then
     echo " - JUnit XML (nightly pass): ${xml_nightly}"
+fi
+# Split nightly mode (E2E_NIGHTLY_WORKERS > 1): report both artifacts instead
+# of the base path, which is only written in single-worker mode.
+if [[ -f "${xml_nightly%.xml}-parallel.xml" ]]; then
+    echo " - JUnit XML (nightly parallel pass): ${xml_nightly%.xml}-parallel.xml"
+fi
+if [[ -f "${xml_nightly%.xml}-serial.xml" ]]; then
+    echo " - JUnit XML (nightly serial pass): ${xml_nightly%.xml}-serial.xml"
 fi
 echo " - HTML      : ${html}"

@@ -145,6 +145,17 @@ type AITenantRBACSubject struct {
 	Namespace string `json:"namespace,omitempty"`
 }
 
+// AITenantConditionOIDCReady reports whether the AITenant's external OIDC
+// issuer is usable: client config complete, discovery reachable and trusted,
+// issuer match, and JWKS keys available. It is independent of the Ready
+// condition and the phase: API-key access keeps working during an OIDC
+// outage. Reason identifiers (Available, ClientConfigIncomplete,
+// IssuerUnreachable, TLSUntrusted, DiscoveryFailed, IssuerMismatch,
+// JWKSUnavailable) are a stable API contract; they live in
+// pkg/oidcprobe. This condition is owned by maas-controller until AITenant
+// moves to AIGC (ai-gateway-controller).
+const AITenantConditionOIDCReady = "OIDCReady"
+
 // AITenantStatus defines the observed tenant bootstrap state.
 type AITenantStatus struct {
 	// Phase is a high-level lifecycle phase for the tenant bootstrap.
@@ -163,6 +174,35 @@ type AITenantStatus struct {
 	// Conditions represent the latest available observations.
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// ConsumerPortal reports where this tenant's consumer portal is served and
+	// how users sign in to it, so the dashboard and other components can link
+	// to it without guessing the Gateway host. ai-gateway-controller writes it
+	// once the portal routes are ready and clears it when the portal is torn
+	// down; maas-controller never sets it and preserves it on status updates.
+	// +optional
+	ConsumerPortal *AITenantConsumerPortalStatus `json:"consumerPortal,omitempty"`
+}
+
+// AITenantConsumerPortalStatus is the observed consumer portal endpoint. It is
+// data only: the portal's readiness is reported by the ConsumerPortalProxyReady
+// condition, which ai-gateway-controller also owns. Both fields are required
+// when the object is present; an absent object means the portal is not served.
+type AITenantConsumerPortalStatus struct {
+	// URL is the public consumer portal URL, for example
+	// https://maas.apps.example.com/maas-portal/.
+	// +required
+	// +kubebuilder:validation:MinLength=9
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https://\S+$`
+	URL string `json:"url"`
+
+	// AuthMode is how portal users sign in: OIDC (the tenant's spec.oidc
+	// provider) or OpenShift (the cluster OAuth server, used when the tenant
+	// has no spec.oidc).
+	// +required
+	// +kubebuilder:validation:Enum=OIDC;OpenShift
+	AuthMode string `json:"authMode"`
 }
 
 // +kubebuilder:object:root=true
