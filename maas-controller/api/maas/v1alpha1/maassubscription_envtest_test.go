@@ -64,7 +64,7 @@ var _ = Describe("ConditionReason status admission boundaries", func() {
 
 	It("validates subscription model and token-rate-limit reasons", func(ctx SpecContext) {
 		strict := client.FieldValidation(metav1.FieldValidationStrict)
-		updateReason := func(name string, reason maasv1alpha1.ConditionReason) (*maasv1alpha1.MaaSSubscription, error) {
+		updateReasons := func(name string, modelReason, rateLimitReason maasv1alpha1.ConditionReason) error {
 			sub := organizationSubscription(name, "")
 			Expect(envTest.Create(ctx, sub, strict)).To(Succeed())
 
@@ -72,23 +72,30 @@ var _ = Describe("ConditionReason status admission boundaries", func() {
 			Expect(envTest.Get(ctx, client.ObjectKeyFromObject(sub), &current)).To(Succeed())
 			current.Status.ModelRefStatuses = []maasv1alpha1.ModelRefStatus{{
 				ResourceRefStatus: maasv1alpha1.ResourceRefStatus{
-					Name: "model", Namespace: namespace, Ready: true, Reason: reason,
+					Name: "model", Namespace: namespace, Ready: true, Reason: modelReason,
 				},
 			}}
 			current.Status.TokenRateLimitStatuses = []maasv1alpha1.TokenRateLimitStatus{{
 				ResourceRefStatus: maasv1alpha1.ResourceRefStatus{
-					Name: "model-trlp", Namespace: namespace, Ready: true, Reason: reason,
+					Name: "model-trlp", Namespace: namespace, Ready: true, Reason: rateLimitReason,
 				},
 				Model: "model",
 			}}
-			return &current, envTest.Status().Update(ctx, &current, strict)
+			return envTest.Status().Update(ctx, &current, strict)
 		}
 
-		_, err := updateReason("subscription-reason-valid", maasv1alpha1.ReasonNotApplicable)
-		Expect(err).To(Succeed())
-		_, err = updateReason("subscription-reason-unknown", "VendorSpecificReason")
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring("reason"))
+		Expect(updateReasons("subscription-reason-valid",
+			maasv1alpha1.ReasonNotApplicable, maasv1alpha1.ReasonNotApplicable)).To(Succeed())
+
+		err := updateReasons("subscription-model-reason-unknown", "VendorSpecificReason", maasv1alpha1.ReasonNotApplicable)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("status.modelRefStatuses[0].reason"))
+		Expect(err.Error()).NotTo(ContainSubstring("status.tokenRateLimitStatuses[0].reason"))
+
+		err = updateReasons("subscription-rate-limit-reason-unknown", maasv1alpha1.ReasonNotApplicable, "VendorSpecificReason")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("status.tokenRateLimitStatuses[0].reason"))
+		Expect(err.Error()).NotTo(ContainSubstring("status.modelRefStatuses[0].reason"))
 	})
 
 	It("validates auth policy reasons", func(ctx SpecContext) {
@@ -110,27 +117,39 @@ var _ = Describe("ConditionReason status admission boundaries", func() {
 		Expect(err.Error()).To(ContainSubstring("reason"))
 	})
 
-	It("rejects a raw empty subscription model reason", func(ctx SpecContext) {
-		sub := organizationSubscription("subscription-empty-reason", "")
-		Expect(envTest.Create(ctx, sub)).To(Succeed())
-
-		current := &unstructured.Unstructured{}
-		current.SetGroupVersionKind(schema.GroupVersionKind{
-			Group: "maas.opendatahub.io", Version: "v1alpha1", Kind: "MaaSSubscription",
-		})
-		Expect(envTest.Get(ctx, client.ObjectKeyFromObject(sub), current)).To(Succeed())
-		Expect(unstructured.SetNestedSlice(current.Object, []any{map[string]any{
-			"name": "model", "namespace": namespace, "ready": true, "reason": "",
-		}}, "status", "modelRefStatuses")).To(Succeed())
-
+	It("rejects a raw empty subscription reason in each status list", func(ctx SpecContext) {
 		dynamicClient, err := dynamic.NewForConfig(envTest.Config)
 		Expect(err).NotTo(HaveOccurred())
-		_, err = dynamicClient.Resource(schema.GroupVersionResource{
-			Group: "maas.opendatahub.io", Version: "v1alpha1", Resource: "maassubscriptions",
-		}).Namespace(namespace).UpdateStatus(ctx, current, metav1.UpdateOptions{})
-		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsInvalid(err)).To(BeTrue())
-		Expect(err.Error()).To(ContainSubstring("reason"))
+
+		for _, tc := range []struct {
+			name  string
+			field string
+			entry map[string]any
+		}{
+			{"subscription-empty-model-reason", "modelRefStatuses", map[string]any{
+				"name": "model", "namespace": namespace, "ready": true, "reason": "",
+			}},
+			{"subscription-empty-rate-limit-reason", "tokenRateLimitStatuses", map[string]any{
+				"name": "model-trlp", "namespace": namespace, "ready": true, "reason": "", "model": "model",
+			}},
+		} {
+			By(tc.field)
+			sub := organizationSubscription(tc.name, "")
+			Expect(envTest.Create(ctx, sub)).To(Succeed())
+
+			current := &unstructured.Unstructured{}
+			current.SetGroupVersionKind(schema.GroupVersionKind{
+				Group: "maas.opendatahub.io", Version: "v1alpha1", Kind: "MaaSSubscription",
+			})
+			Expect(envTest.Get(ctx, client.ObjectKeyFromObject(sub), current)).To(Succeed())
+			Expect(unstructured.SetNestedSlice(current.Object, []any{tc.entry}, "status", tc.field)).To(Succeed())
+
+			_, err = dynamicClient.Resource(schema.GroupVersionResource{
+				Group: "maas.opendatahub.io", Version: "v1alpha1", Resource: "maassubscriptions",
+			}).Namespace(namespace).UpdateStatus(ctx, current, metav1.UpdateOptions{})
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+			Expect(err.Error()).To(ContainSubstring("status." + tc.field + "[0].reason"))
+		}
 	})
 })
 
