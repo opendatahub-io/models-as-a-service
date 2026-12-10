@@ -17,6 +17,7 @@ limitations under the License.
 package webhook
 
 import (
+	"slices"
 	"context"
 	"testing"
 
@@ -276,14 +277,14 @@ func TestValidateRequestRateLimits_AllowNilSubscription(t *testing.T) {
 // Test Suite 6: Helper Functions
 
 func TestStringSliceContains_FindsValue(t *testing.T) {
-	require.True(t, stringSliceContains([]string{"token", "request"}, "token"))
-	require.True(t, stringSliceContains([]string{"token", "request"}, "request"))
-	require.True(t, stringSliceContains([]string{"request"}, "request"))
+	require.True(t, slices.Contains([]string{"token", "request"}, "token"))
+	require.True(t, slices.Contains([]string{"token", "request"}, "request"))
+	require.True(t, slices.Contains([]string{"request"}, "request"))
 }
 
 func TestStringSliceContains_MissesValue(t *testing.T) {
-	require.False(t, stringSliceContains([]string{"token"}, "request"))
-	require.False(t, stringSliceContains([]string{}, "request"))
+	require.False(t, slices.Contains([]string{"token"}, "request"))
+	require.False(t, slices.Contains([]string{}, "request"))
 }
 
 // Test Suite 7: Integration with ValidateCreate

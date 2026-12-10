@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -157,7 +158,7 @@ func (v *MaaSSubscriptionValidator) validateRequestRateLimits(ctx context.Contex
 		}
 
 		// Validate that model supports request-count rate limiting
-		if !stringSliceContains(supportedTypes, "request") {
+		if !slices.Contains(supportedTypes, "request") {
 			return fmt.Errorf(
 				"spec.modelRefs[%d] (%s): model does not support request-count rate limiting. Supported types: %v",
 				i, ref.Name, supportedTypes,
@@ -176,14 +177,4 @@ func (v *MaaSSubscriptionValidator) getSupportedRateLimitTypes(ctx context.Conte
 	// For now, return empty slice to defer validation to controller
 	// When RHAI-138458 is implemented, this will query the model's capabilities
 	return []string{}
-}
-
-// stringSliceContains checks if a string slice contains a value
-func stringSliceContains(slice []string, value string) bool {
-	for _, item := range slice {
-		if item == value {
-			return true
-		}
-	}
-	return false
 }
