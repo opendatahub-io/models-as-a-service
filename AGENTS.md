@@ -83,7 +83,13 @@ If the developer asks an agent to create a PR and the branch includes RBAC chang
 
 On RHOAI, maas-controller isn't deployed from this repo's manifests. ai-gateway-operator vendors `deployment/base/maas-controller` (CRDs, RBAC, the maas-controller Deployment) from a pinned commit, and a red-hat-data-services `rhoai-3.x` branch stops taking upstream merges once its release is cut. A backport that changes anything under `deployment/base/maas-controller/` therefore ships in the maas-controller image but not in the installed CRDs or Deployment until that pin moves. For example, red-hat-data-services/models-as-a-service#826 added `unlimited` to MaaSSubscription on `rhoai-3.5`, but RHOAI 3.5.5 still rejected the field because ai-gateway-operator `rhoai-3.5` pinned a MaaS commit from before it.
 
-Such a backport **must** have a companion PR in https://github.com/red-hat-data-services/ai-gateway-operator/ against the same `rhoai-3.x` branch. It moves the MaaS pin in `hack/scripts/get-manifests.sh` to a commit that includes the backport and regenerates `config/manifests/maascontroller` from it. Before opening the backport, follow the three steps under **Before opening a PR in this repo** above.
+Such a backport **must** have a companion PR in https://github.com/red-hat-data-services/ai-gateway-operator/ against the same `rhoai-3.x` branch. It moves the MaaS pin in `hack/scripts/get-manifests.sh` to a commit that includes the backport and regenerates `config/manifests/maascontroller` from it. If the developer asks an agent to open such a backport:
+
+1. **Stop and remind them** that the ai-gateway-operator companion PR is required.
+2. Ask whether it already exists (or whether the agent should help prepare it).
+3. Do **not** open the backport until the developer confirms how to proceed.
+
+If the backport also changes RBAC, the RBAC steps above apply as well.
 
 ## Kustomize / deployment
 
