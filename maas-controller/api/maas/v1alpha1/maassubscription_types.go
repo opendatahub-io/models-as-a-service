@@ -222,6 +222,15 @@ type ModelRefStatus struct {
 }
 
 // TokenRateLimitStatus reports the status of a generated TokenRateLimitPolicy.
+// RequestRateLimitStatus reports the status of a generated RateLimitPolicy.
+type RequestRateLimitStatus struct {
+	ResourceRefStatus `json:",inline"`
+	// Model is the MaaSModelRef name this RateLimitPolicy targets
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Model string `json:"model"`
+}
+
 type TokenRateLimitStatus struct {
 	ResourceRefStatus `json:",inline"`
 	// Model is the MaaSModelRef name this TokenRateLimitPolicy targets
@@ -326,6 +335,10 @@ type MaaSSubscriptionStatus struct {
 	// TokenRateLimitStatuses reports the status of each generated TokenRateLimitPolicy
 	// +optional
 	TokenRateLimitStatuses []TokenRateLimitStatus `json:"tokenRateLimitStatuses,omitempty"`
+
+	// RequestRateLimitStatuses reports the status of each generated RateLimitPolicy
+	// +optional
+	RequestRateLimitStatuses []RequestRateLimitStatus `json:"requestRateLimitStatuses,omitempty"`
 
 	// FlowControlStatuses reports, for each referenced model, the InferencePool and
 	// InferenceObjective used for request priority, and their reconciliation state
