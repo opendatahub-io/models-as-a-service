@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 )
 
@@ -77,3 +78,40 @@ func validateRequestLimit(limit *maasv1alpha1.RequestRateLimit) error {
 	}
 	return nil
 }
+
+// getRLPAcceptedCondition extracts the Accepted condition from a RateLimitPolicy status.
+// Returns (accepted bool, message string). If the condition is not found or status is missing,
+// returns (false, "").
+func getRLPAcceptedCondition(rlp *unstructured.Unstructured) (accepted bool, message string) {
+	conditions, _, err := unstructured.NestedSlice(rlp.Object, "status", "conditions")
+	if err != nil || len(conditions) == 0 {
+		return false, ""
+	}
+
+	for _, c := range conditions {
+		cond, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		condType, ok := cond["type"].(string)
+		if !ok || condType != "Accepted" {
+			continue
+		}
+		status, _ := cond["status"].(string)
+		msg, _ := cond["message"].(string)
+		return status == "True", msg
+	}
+	return false, ""
+}
+
+// rlpLabelModel is the label key for the model name on a RateLimitPolicy.
+const rlpLabelModel = "maas.opendatahub.io/model"
+
+// rlpLabelModelNamespace is the label key for the model namespace on a RateLimitPolicy.
+const rlpLabelModelNamespace = "maas.opendatahub.io/model-namespace"
+
+// rlpLabelGatewayName is the label key for the gateway name on a RateLimitPolicy.
+const rlpLabelGatewayName = "maas.opendatahub.io/gateway-name"
+
+// rlpLabelGatewayNamespace is the label key for the gateway namespace on a RateLimitPolicy.
+const rlpLabelGatewayNamespace = "maas.opendatahub.io/gateway-namespace"
