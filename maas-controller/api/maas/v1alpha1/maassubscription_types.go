@@ -113,8 +113,9 @@ type OwnerSpec struct {
 }
 
 // ModelSubscriptionRef defines a model reference with rate limits
-// +kubebuilder:validation:XValidation:rule="has(self.tokenRateLimits) || (has(self.unlimited) && self.unlimited)",message="tokenRateLimits is required unless unlimited is true"
+// +kubebuilder:validation:XValidation:rule="has(self.tokenRateLimits) || has(self.requestRateLimits) || (has(self.unlimited) && self.unlimited)",message="one of tokenRateLimits, requestRateLimits, or unlimited=true is required"
 // +kubebuilder:validation:XValidation:rule="!(has(self.unlimited) && self.unlimited && has(self.tokenRateLimits))",message="tokenRateLimits must not be set when unlimited is true"
+// +kubebuilder:validation:XValidation:rule="!(has(self.unlimited) && self.unlimited && has(self.requestRateLimits))",message="requestRateLimits must not be set when unlimited is true"
 type ModelSubscriptionRef struct {
 	// Name is the name of the MaaSModelRef
 	// +kubebuilder:validation:MinLength=1
@@ -127,13 +128,19 @@ type ModelSubscriptionRef struct {
 	Namespace string `json:"namespace"`
 
 	// TokenRateLimits defines token-based rate limits for this model.
-	// Required unless Unlimited is true.
+	// Required unless RequestRateLimits or Unlimited is set.
 	// +optional
 	// +kubebuilder:validation:MinItems=1
 	TokenRateLimits []TokenRateLimit `json:"tokenRateLimits,omitempty"`
 
-	// Unlimited grants access to this model without a token budget.
-	// Token usage is still metered. Mutually exclusive with TokenRateLimits.
+	// RequestRateLimits defines request-count-based rate limits for this model.
+	// Required unless TokenRateLimits or Unlimited is set. Mutually exclusive with Unlimited.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	RequestRateLimits []RequestRateLimit `json:"requestRateLimits,omitempty"`
+
+	// Unlimited grants access to this model without any rate limit budget.
+	// Token usage is still metered. Mutually exclusive with TokenRateLimits and RequestRateLimits.
 	// +optional
 	Unlimited bool `json:"unlimited,omitempty"`
 
@@ -155,6 +162,24 @@ type ModelSubscriptionRef struct {
 // TokenRateLimit defines a token rate limit
 type TokenRateLimit struct {
 	// Limit is the maximum number of tokens allowed within the window.
+	// Must be between 1 and 1,000,000,000 (1 billion).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000000000
+	Limit int64 `json:"limit"`
+
+	// Window is the time window for rate limiting (e.g., "1m", "1h", "24h").
+	// Allowed units: s (seconds), m (minutes), h (hours). Days (d) are not
+	// supported; use hours instead (e.g., "24h" for one day).
+	// The numeric part must be between 1 and 9999.
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=5
+	// +kubebuilder:validation:Pattern=`^[1-9]\d{0,3}(s|m|h)$`
+	Window string `json:"window"`
+}
+
+// RequestRateLimit defines a request-count rate limit
+type RequestRateLimit struct {
+	// Limit is the maximum number of requests allowed within the window.
 	// Must be between 1 and 1,000,000,000 (1 billion).
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000000000

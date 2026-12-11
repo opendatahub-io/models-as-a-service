@@ -85,8 +85,10 @@ jobs:
           node-version: '20'
 
       - name: Install oasdiff
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL https://raw.githubusercontent.com/oasdiff/oasdiff/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/oasdiff/oasdiff/main/install.sh | GITHUB_TOKEN=$GITHUB_TOKEN sh
           oasdiff --version
 
       - name: Check for Breaking Changes

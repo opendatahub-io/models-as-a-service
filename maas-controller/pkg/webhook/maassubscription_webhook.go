@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -65,6 +66,10 @@ func (v *MaaSSubscriptionValidator) ValidateCreate(ctx context.Context, sub *maa
 		return nil, err
 	}
 
+	if err := v.validateRequestRateLimits(ctx, sub); err != nil {
+		return nil, err
+	}
+
 	return nil, nil
 }
 
@@ -82,6 +87,10 @@ func (v *MaaSSubscriptionValidator) ValidateUpdate(ctx context.Context, oldObj, 
 	newOrganizationID := newObj.Spec.OrganizationID()
 	if oldOrganizationID != "" && oldOrganizationID != newOrganizationID {
 		return nil, errors.New("organization.id is immutable")
+	}
+
+	if err := v.validateRequestRateLimits(ctx, newObj); err != nil {
+		return nil, err
 	}
 
 	return nil, nil
@@ -107,4 +116,65 @@ func validateRateLimitIdentitySpec(sub *maasv1alpha1.MaaSSubscription) error {
 func (v *MaaSSubscriptionValidator) ValidateDelete(ctx context.Context, obj *maasv1alpha1.MaaSSubscription) (admission.Warnings, error) {
 	// No validation needed for deletion
 	return nil, nil
+}
+
+// validateRequestRateLimits validates request-count rate limit configurations.
+// - Rejects unsupported rate limit types with clear error messages
+// - Allows coexistence of token and request limits
+// - Defers validation when model capabilities are unknown
+// - Validates bounds (limit > 0)
+func (v *MaaSSubscriptionValidator) validateRequestRateLimits(ctx context.Context, sub *maasv1alpha1.MaaSSubscription) error {
+	if sub == nil || sub.Spec.ModelRefs == nil {
+		return nil
+	}
+
+	for i, ref := range sub.Spec.ModelRefs {
+		if ref.RequestRateLimits == nil {
+			continue // No request limits on this model ref
+		}
+
+		// Validate bounds
+		for j, limit := range ref.RequestRateLimits {
+			if limit.Limit <= 0 {
+				return fmt.Errorf(
+					"spec.modelRefs[%d].requestRateLimits[%d]: limit must be > 0, got: %d",
+					i, j, limit.Limit,
+				)
+			}
+			if limit.Window == "" {
+				return fmt.Errorf(
+					"spec.modelRefs[%d].requestRateLimits[%d]: window must be specified",
+					i, j,
+				)
+			}
+		}
+
+		// Get model capabilities (defers validation if model not found or capability unknown)
+		supportedTypes := v.getSupportedRateLimitTypes(ctx, ref.Name)
+		if len(supportedTypes) == 0 {
+			// Capability unknown - defer validation to controller
+			// Controller will set RequestRateLimitEnforcementNotWired status condition if enforcement fails
+			continue
+		}
+
+		// Validate that model supports request-count rate limiting
+		if !slices.Contains(supportedTypes, "request") {
+			return fmt.Errorf(
+				"spec.modelRefs[%d] (%s): model does not support request-count rate limiting. Supported types: %v",
+				i, ref.Name, supportedTypes,
+			)
+		}
+	}
+
+	return nil
+}
+
+// getSupportedRateLimitTypes returns the rate limit types supported by a model.
+// Returns empty slice if capabilities unknown (deferred validation pattern).
+// TODO: Implement capability discovery from model annotations or status.
+// This will be completed after RHAI-138458 (capability discovery API).
+func (v *MaaSSubscriptionValidator) getSupportedRateLimitTypes(ctx context.Context, modelName string) []string {
+	// For now, return empty slice to defer validation to controller
+	// When RHAI-138458 is implemented, this will query the model's capabilities
+	return []string{}
 }
