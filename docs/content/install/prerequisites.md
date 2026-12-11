@@ -12,7 +12,7 @@ Red Hat OpenShift AI (RHOAI). MaaS is installed by enabling it in the DataScienc
 |--------------|-----|-------------------------------|-------------|
 | v0.0.2       | 4.19.9+ | v1.3+ / v1.2+             | v1.2+       |
 | v0.1.0 – v0.2.x | 4.19.9+ | v1.4.2+ / v1.3         | v1.2+       |
-| Unreleased (RHOAI 3.6) | 4.19.9+ | v1.4.2+ / v1.5.1+ | v1.2+     |
+| Unreleased (RHOAI 3.6) | 4.19.9+ | v1.4.2+ (except v1.6.0) / v1.5.1+ | v1.2+ |
 
 !!! warning "RHCL v1.4.0 — silent auth bypass"
     RHCL v1.4.0 contains a Wasm shim bug that silently bypasses gateway authentication.
@@ -37,7 +37,8 @@ Red Hat OpenShift AI (RHOAI). MaaS is installed by enabling it in the DataScienc
       ([Kuadrant/wasm-shim#425](https://github.com/Kuadrant/wasm-shim/issues/425)).
       The 1.4 backport is not merged, and `stable-1.4` is not a confirmed fix.
 
-    On ODH, community Kuadrant v1.6.0 has the same bug as RHCL 1.5.0; use v1.6.1 or later.
+    On ODH, community Kuadrant v1.6.0 has the same bug as RHCL 1.5.0. Earlier versions are
+    not affected; on v1.6.0, upgrade to v1.6.1 or later.
 
     When upgrading, switch the RHCL Subscription channel to `stable-1.5` and check that
     the installed CSV is `rhcl-operator.v1.5.1` or later.
