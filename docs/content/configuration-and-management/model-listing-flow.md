@@ -28,7 +28,7 @@ When the [MaaS controller](https://github.com/opendatahub-io/models-as-a-service
     !!! note "ExternalModel bypass"
         ExternalModel kinds are included if `status.phase == "Ready"` without probe validation.
 
-4. For each model, the API reads **annotations** from the MaaSModelRef to populate `modelDetails` in the response (display name, description, use case, context window, model capabilities). See [MaaSModelRef annotations](../reference/crds/maas-model-ref.md#annotations) for the full list.
+4. For each model, the API reads **annotations** from the MaaSModelRef to populate `modelDetails` in the response (display name, description, use case, context window, model capabilities). It also derives **`supportedRateLimitTypes`** from the capabilities — the quota mechanisms the endpoint can enforce — so consumers can present or validate only the applicable quota families. See [MaaSModelRef annotations](../reference/crds/maas-model-ref.md#annotations) and [the derived field](../reference/crds/maas-model-ref.md#derived-field-supportedratelimittypes).
 
 5. The filtered list is returned to the client.
 
@@ -200,6 +200,8 @@ See [MaaSModelRef CRD reference](../reference/crds/maas-model-ref.md) for comple
 ## Annotations for UI and API
 
 MaaSModelRef annotations (`openshift.io/display-name`, `openshift.io/description`, `opendatahub.io/genai-use-case`, `opendatahub.io/context-window`) are consumed by both the OpenShift console and the MaaS API `/v1/models` endpoint (`modelDetails` field).
+
+`opendatahub.io/model-capabilities` additionally drives `modelDetails.supportedRateLimitTypes`, a derived field stating which quota mechanisms the endpoint can enforce. See [Derived field: supportedRateLimitTypes](../reference/crds/maas-model-ref.md#derived-field-supportedratelimittypes).
 
 See [MaaSModelRef annotations](../reference/crds/maas-model-ref.md#annotations) for the complete list and examples.
 
