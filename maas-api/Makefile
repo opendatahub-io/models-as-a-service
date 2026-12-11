@@ -73,6 +73,7 @@ $(BUILD_DIR):
 SRC_DIRS := $(PROJECT_DIR)/cmd $(PROJECT_DIR)/internal
 PKGS := $(foreach d,$(SRC_DIRS),$(d)/...)
 TEST_FLAGS ?= -race -coverprofile=coverage.out
+FUZZ_TIME ?= 30s
 
 # The group-name pattern sync test reads files outside this module (the
 # maas-controller copy and the docs). Go's
@@ -88,6 +89,10 @@ test: test-groupname-sync ## Run Go tests
 	go test -v $(TEST_FLAGS) $(PKGS)
 	@go tool cover -html=coverage.out -o coverage.html
 	@echo "Test coverage report generated: $(abspath coverage.html)"
+
+.PHONY: fuzz-lokiproxy
+fuzz-lokiproxy: ## Fuzz the Loki proxy LogQL authorization rewriter
+	go test -run '^$$' -fuzz '^FuzzEnforceQueryMatchers$$' -fuzztime $(FUZZ_TIME) ./internal/lokiproxy
 
 ## Container image
 include container.mk
