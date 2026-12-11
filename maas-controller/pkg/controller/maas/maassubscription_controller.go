@@ -648,6 +648,9 @@ func (r *MaaSSubscriptionReconciler) reconcileTokenRateLimitPolicies(ctx context
 		if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name, false); err != nil {
 			return err
 		}
+		if err := r.reconcileRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name, false); err != nil {
+			return err
+		}
 		// The enforced policy on a shared route may belong to a sibling
 		// modelref (oldest wins); rebuild the siblings so they pick up this
 		// subscription's changes too.
@@ -708,6 +711,9 @@ func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.C
 		// the reconcile so it retries with the existing policies intact.
 		if err := r.reconcileTRLPForModel(ctx, log, modelNamespace, sibling.Name, true); err != nil {
 			return fmt.Errorf("failed to reconcile sibling TokenRateLimitPolicy for model %s/%s: %w", modelNamespace, sibling.Name, err)
+		}
+		if err := r.reconcileRLPForModel(ctx, log, modelNamespace, sibling.Name, true); err != nil {
+			return fmt.Errorf("failed to reconcile sibling RateLimitPolicy for model %s/%s: %w", modelNamespace, sibling.Name, err)
 		}
 	}
 	return nil
@@ -1409,6 +1415,10 @@ func (r *MaaSSubscriptionReconciler) handleDeletion(ctx context.Context, log log
 			log.Info("Rebuilding TokenRateLimitPolicy without deleted subscription", "model", modelRef.Namespace+"/"+modelRef.Name, "subscription", subscription.Name)
 			if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name, false); err != nil {
 				log.Error(err, "failed to reconcile TokenRateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
+				return ctrl.Result{}, err
+			}
+			if err := r.reconcileRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name, false); err != nil {
+				log.Error(err, "failed to reconcile RateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
 				return ctrl.Result{}, err
 			}
 			// The deleted subscription also contributed limits to the sibling
