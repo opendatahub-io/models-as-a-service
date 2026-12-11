@@ -79,6 +79,12 @@ If the developer asks an agent to create a PR and the branch includes RBAC chang
 
 `.github/PULL_REQUEST_TEMPLATE.md` says how to record this in the PR description.
 
+## Backports to `rhoai-3.x`: vendored manifests (required)
+
+On RHOAI, maas-controller isn't deployed from this repo's manifests. ai-gateway-operator vendors `deployment/base/maas-controller` (CRDs, RBAC, the maas-controller Deployment) from a pinned commit, and a red-hat-data-services `rhoai-3.x` branch stops taking upstream merges once its release is cut. A backport that changes anything under `deployment/base/maas-controller/` therefore ships in the maas-controller image but not in the installed CRDs or Deployment until that pin moves. For example, red-hat-data-services/models-as-a-service#826 added `unlimited` to MaaSSubscription on `rhoai-3.5`, but RHOAI 3.5.5 still rejected the field because ai-gateway-operator `rhoai-3.5` pinned a MaaS commit from before it.
+
+Such a backport **must** have a companion PR in https://github.com/red-hat-data-services/ai-gateway-operator/ against the same `rhoai-3.x` branch. It moves the MaaS pin in `hack/scripts/get-manifests.sh` to a commit that includes the backport and regenerates `config/manifests/maascontroller` from it. Before opening the backport, follow the three steps under **Before opening a PR in this repo** above.
+
 ## Kustomize / deployment
 
 - `deployment/base/maas-controller/default` — operator bootstrap (CRDs, RBAC, Deployment, default CRs such as `Config`). `./scripts/deploy.sh` applies `deployment/base/maas-controller/crd` first and waits **Established**, then applies this bundle unchanged (avoids CRD/CR ordering issues on install).
@@ -92,7 +98,7 @@ When editing Kustomize files, always run `./scripts/ci/validate-manifests.sh` be
 
 Before you write a PR title or description, read `.github/PULL_REQUEST_TEMPLATE.md`. Its comments are the rules: follow them, then delete every one. `.github/PR_DESCRIPTION_EXAMPLES.md` shows the right size.
 
-If the branch includes RBAC changes, follow **RBAC changes: parent operator repos** above before you open the PR.
+If the branch includes RBAC changes, follow **RBAC changes: parent operator repos** above before you open the PR. If it is a backport to `rhoai-3.x` that changes `deployment/base/maas-controller/`, follow **Backports to `rhoai-3.x`** above.
 
 After creating a PR, immediately add a comment with `@coderabbitai review` to trigger automated code review.
 

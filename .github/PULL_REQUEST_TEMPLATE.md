@@ -37,9 +37,10 @@ If the PR changes what the controller writes into workloads, say whether pods ro
 
 ## Parent operator PRs
 
-<!-- Delete this section unless the PR changes maas-controller RBAC: ClusterRole or Role rules, bindings, `//+kubebuilder:rbac:` markers, or regenerated `deployment/base/maas-controller/rbac/` manifests.
-Link the companion PRs in https://github.com/opendatahub-io/ai-gateway-operator/ and https://github.com/opendatahub-io/opendatahub-operator
-If they don't exist yet, delete this section and put this notice at the very top of the description instead:
+<!-- Delete this section unless the PR changes maas-controller RBAC (ClusterRole or Role rules, bindings, `//+kubebuilder:rbac:` markers, or regenerated `deployment/base/maas-controller/rbac/` manifests), or is a backport to a `rhoai-3.x` branch that changes anything under `deployment/base/maas-controller/`.
+RBAC: link the companion PRs in https://github.com/opendatahub-io/ai-gateway-operator/ and https://github.com/opendatahub-io/opendatahub-operator
+Backport: link the https://github.com/red-hat-data-services/ai-gateway-operator/ PR against the same `rhoai-3.x` branch that moves the MaaS manifest pin to include this change. Without it, the change ships in the maas-controller image but not in the installed CRDs or Deployment.
+If they don't exist yet, delete this section and put the matching notice at the very top of the description instead:
 
 > [!IMPORTANT]
 > **Parent operator RBAC not yet updated.** This PR changes maas-controller RBAC.
@@ -47,6 +48,11 @@ If they don't exist yet, delete this section and put this notice at the very top
 > - https://github.com/opendatahub-io/ai-gateway-operator/
 > - https://github.com/opendatahub-io/opendatahub-operator
 > Do not merge until those repos reflect the same RBAC changes (link the PRs here when ready).
+
+> [!IMPORTANT]
+> **ai-gateway-operator manifest pin not yet bumped.** This backport changes `deployment/base/maas-controller/`.
+> A companion PR is still needed in https://github.com/red-hat-data-services/ai-gateway-operator/ against the same `rhoai-3.x` branch.
+> Do not merge until it exists (link it here when ready).
 -->
 
 <!-- Last line of the description: `/area` and 1 to 3 names from `.github/labels.yml`, such as `/area tenancy e2e`, at the start of its own line and outside any comment. Prow reads it only when the PR opens. To change the labels later, post it as a comment, since edits to the description are ignored. -->
