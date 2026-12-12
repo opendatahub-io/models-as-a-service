@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/aigateway/v1alpha1"
-	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/pkg/guardrail"
+	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller/api/aigateway/v1alpha1"
+	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller/pkg/guardrail"
 	maasguardrail "github.com/opendatahub-io/models-as-a-service/maas-common/pkg/guardrail"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"

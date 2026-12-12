@@ -3,7 +3,7 @@ module github.com/opendatahub-io/models-as-a-service/maas-common
 go 1.27.0
 
 require (
-	github.com/opendatahub-io/ai-gateway-controller v0.0.0-20261013174958-6805b2896189
+	github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller v0.0.0-20261013174958-6805b2896189
 	k8s.io/apimachinery v0.37.2
 )
 

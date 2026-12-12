@@ -18,7 +18,7 @@ limitations under the License.
 package guardrail
 
 import (
-	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/pkg/guardrail"
+	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller/pkg/guardrail"
 	"k8s.io/apimachinery/pkg/types"
 )
 
