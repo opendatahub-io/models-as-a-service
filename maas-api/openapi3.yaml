@@ -816,10 +816,13 @@ paths:
                 **Important**: This endpoint is NOT exposed through the Gateway (HTTPRoute excludes it).
                 It is only accessible via internal Service URL for security.
 
-                **Configuration Requirements**:
-                - Gateway must have external hostname configured in spec.listeners[].hostname
-                - LoadBalancer service type required (ClusterIP + OpenShift Route is not supported)
-                - Returns 500 error if Gateway has no external hostname configured
+                **Gateway address discovery**:
+                - The API uses the selected listener hostname or falls back to the Gateway status address.
+                - On OpenShift, a cluster-local Gateway hostname such as a Service DNS name can
+                  resolve to an admitted, host-only Route in the Gateway namespace that targets a
+                  Service selecting the Gateway. This works with a ClusterIP Service without a
+                  listener hostname. Private IP addresses such as 10.20.30.40 are used directly
+                  in the Gateway URL.
             operationId: tenants#get
             responses:
                 "200":
@@ -853,7 +856,7 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/ErrorResponse'
                 "500":
-                    description: Internal Server Error. Failed to resolve gateway metadata or gateway not configured with external hostname.
+                    description: Internal Server Error. Failed to resolve gateway metadata or find an external Gateway address or compatible OpenShift Route.
                     content:
                         application/json:
                             schema:
