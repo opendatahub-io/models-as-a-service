@@ -2,11 +2,13 @@
 #
 # Emits structured usage logs for inference requests via OTel Access Log Service.
 #
-# Identity:  subscription, groups, key_name, and cost_center from
+# Identity:  subscription, groups, key_name, key_id, and cost_center from
 #            X-MaaS-Subscription / X-MaaS-Group / X-MaaS-KeyName /
-#            X-MaaS-Cost-Center (still present on Limitador 429 local
-#            replies) or from header_to_metadata captured before
+#            X-MaaS-Key-Id / X-MaaS-Cost-Center (still present on Limitador
+#            429 local replies) or from header_to_metadata captured before
 #            payload-processing ext_proc strips the headers.
+#            key_id is the API key's row UUID (api_keys.id) — unique per
+#            key, unlike key_name which a user may repeat.
 #            user_id (X-MaaS-Username) is NOT captured by default; it is
 #            injected at runtime by the tenant reconciler when
 #            MaasTenantConfig.spec.telemetry.logs.captureUser is true.
@@ -103,8 +105,9 @@ spec:
   # ── Identity header capture: header_to_metadata ───────────────────────────
   #
   # Captures X-MaaS-Username, X-MaaS-Subscription, X-MaaS-Group,
-  # X-MaaS-KeyName, X-MaaS-Organization-Id, and X-MaaS-Cost-Center into
-  # dynamic metadata BEFORE payload-processing ext_proc drops them.
+  # X-MaaS-KeyName, X-MaaS-Key-Id, X-MaaS-Organization-Id, and
+  # X-MaaS-Cost-Center into dynamic metadata BEFORE payload-processing
+  # ext_proc drops them.
   # Username is injected at apply time when logs.captureUser is true.
   # Organization-Id is injected by default; omitted when
   # logs.captureOrganization is false.
@@ -157,6 +160,11 @@ spec:
               metadata_namespace: envoy.filters.http.header_to_metadata
               key: key_name
               type: STRING
+          - header: X-MaaS-Key-Id
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: key_id
+              type: STRING
           - header: X-MaaS-Cost-Center
             on_header_present:
               metadata_namespace: envoy.filters.http.header_to_metadata
@@ -194,6 +202,11 @@ spec:
             on_header_present:
               metadata_namespace: envoy.filters.http.header_to_metadata
               key: key_name
+              type: STRING
+          - header: X-MaaS-Key-Id
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: key_id
               type: STRING
           - header: X-MaaS-Cost-Center
             on_header_present:
@@ -536,6 +549,9 @@ spec:
                 - key: key_name
                   value:
                     string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["key_name"] : request.headers["x-maas-keyname"])%'
+                - key: key_id
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["key_id"] : request.headers["x-maas-key-id"])%'
                 # organization_id is injected here by the tenant reconciler unless logs.captureOrganization=false.
                 - key: cost_center
                   value:
