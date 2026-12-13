@@ -217,6 +217,8 @@ By default, `run_e2e_tests.sh` runs tests in **three marker-filtered passes** (d
 
 Passes 2a and 2b still run when pass 1 fails (both results are reported).
 
+The run also fails when no test ran against the cluster, for example because every one was skipped, or when pass 1, the nightly pass or the `--limitador-triage` pass collects no tests. Passes 2a and 2b and the serial half of the nightly pass may be empty. With forwarded pytest arguments (`-- -k ...`) any pass may be empty, as long as one of them collects a test. Tests that pass without a cluster do not count as run; list new ones in `SUITE_CHECKS` in `run_e2e_tests.sh`.
+
 For single-worker debugging on pass 1 only (passes 2a/2b unchanged):
 
 ```bash

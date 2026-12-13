@@ -44,6 +44,9 @@ jobs:
       - name: Install e2e requirements
         run: pip install --require-hashes --no-deps -r test/e2e/requirements-lock.txt
 
+      - name: Test the exit status of the e2e runner
+        run: test/e2e/scripts/test_run_e2e_tests.sh
+
       - name: Install oc
         env:
           # Collection only needs oc to exist; without a cluster "oc get crd" fails and the
