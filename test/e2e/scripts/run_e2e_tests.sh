@@ -417,8 +417,8 @@ count_pytest_collected() {
     echo "$collected"
 }
 
-# Skips do not change pytest's exit code, so this reads the JUnit report of the pass.
-# SUITE_CHECKS pass without a cluster: counting them would hide that the rest skipped.
+# pytest exits 0 even when every collected test skips. Check the individual
+# JUnit results to see whether a cluster test ran.
 pytest_pass_ran_a_cluster_test() {
     python - "$@" <<'PY'
 import argparse
@@ -426,9 +426,13 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 
+# Offline checks can pass while every cluster test skips. Match the last
+# part of JUnit's classname so we can exclude a whole module or just the
+# helper class in test_trlp_rate_grouping, whose other tests use the cluster.
 SUITE_CHECKS = {"test_xdist_config", "TestExpectedShapeHelpers", "test_wait_mode"}
 
-# Match pytest's @file and path expansion so a redirect never selects an old default report.
+# A caller can override --junitxml in @args.txt, leaving a previous run's
+# successful report at the default path. Resolve the path as pytest does.
 parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, fromfile_prefix_chars="@")
 parser.add_argument("--junitxml", "--junit-xml")
 report = parser.parse_known_args()[0].junitxml
@@ -447,18 +451,20 @@ print("true" if ran else "false")
 PY
 }
 
-# pytest exit 5 = no tests collected (e.g. -k matched only the other marker pass).
-# --required makes that a failure. Any forwarded pytest arg lifts it: -k and paths can empty a pass.
+# An empty required pass (pytest exit 5) can mean a broken CI marker filter.
+# Serial passes may be empty, e.g. smoke has no serial_exclusive tests.
 run_pytest_pass() {
     local required=false
     if [[ "$1" == "--required" ]]; then
         shift
+        # A path or -k can select only serial tests. Treat any forwarded
+        # arguments as a custom selection to avoid parsing pytest's filters.
         if [[ ${#extra_pytest_args[@]} -eq 0 ]]; then
             required=true
         fi
     fi
     local pass_label="$1" rc=0 ran
-    # pytest and the report reader must expand the same variables in --junitxml.
+    # pytest and the reader must expand paths like $E2E_PYTEST_PASS.xml identically.
     local -x E2E_PYTEST_PASS="$2" PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}"
     shift 2
 
@@ -480,6 +486,8 @@ run_pytest_pass() {
     if [[ "$rc" -ne 0 ]]; then
         return 1
     fi
+    # An unreadable report fails this pass. If every test skipped, another
+    # pass can still satisfy the requirement to run a cluster test.
     ran=$(pytest_pass_ran_a_cluster_test "$@") || return 1
     if [[ "$ran" == true ]]; then
         any_cluster_test_ran=true
