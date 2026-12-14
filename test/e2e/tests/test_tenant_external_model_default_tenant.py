@@ -35,11 +35,14 @@ Environment variables:
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import logging
 import os
 import re
+import ssl
 import uuid
+from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -57,6 +60,8 @@ from multitenancy_helpers import (
 from tenant_external_model_helpers import echo_headers
 from test_helper import (
     MODEL_NAMESPACE,
+    TIMEOUT,
+    TLS_VERIFY,
     _apply_cr,
     _create_api_key,
     _create_test_auth_policy,
@@ -388,6 +393,50 @@ def _infer(
     )
 
 
+class _RawEchoResponse:
+    """Minimal response adapter for an httpbin echo payload."""
+
+    def __init__(self, status_code: int, text: str):
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def _infer_with_repeated_headers(gateway_url: str, model: dict, api_key: str, raw_headers: list[tuple[str, str]]):
+    """Send repeated and case-variant headers that requests' dict API cannot express."""
+    body = json.dumps({
+        "model": model["name"],
+        "messages": [{"role": "user", "content": "default tenant e2e"}],
+        "max_tokens": 8,
+    })
+    parsed = urlparse(gateway_url)
+    headers = [
+        ("Authorization", f"Bearer {api_key}"),
+        ("Content-Type", "application/json"),
+        ("Content-Length", str(len(body))),
+        *raw_headers,
+    ]
+    if parsed.scheme == "https":
+        context = ssl.create_default_context() if TLS_VERIFY else ssl._create_unverified_context()
+        connection = http.client.HTTPSConnection(
+            parsed.hostname, parsed.port or 443, context=context, timeout=TIMEOUT
+        )
+    else:
+        connection = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=TIMEOUT)
+    path = (
+        f"{parsed.path.rstrip('/')}/{model['namespace']}/{model['name']}/"
+        f"anything/{model['path_tag']}"
+    )
+    try:
+        connection.request("POST", path, body=body, headers=headers)
+        response = connection.getresponse()
+        return _RawEchoResponse(response.status, response.read().decode("utf-8"))
+    finally:
+        connection.close()
+
+
 # ─── Serving through the default Gateway ────────────────────────────────────
 
 
@@ -483,6 +532,68 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
         assert _provider_header_values(response, SUBSCRIPTION_HEADER_NAME) == [
             SUBSCRIPTION_HEADER_VALUE
         ], f"provider headers: {redact_sensitive(echo_headers(response))}"
+
+    def test_inference_identity_headers_do_not_reach_external_provider(
+        self, gateway_url, implicit_model
+    ):
+        spoofed = {
+            "X-LLM-D-Inference-Objective": "spoofed-objective",
+            "X-Gateway-Inference-Objective": "spoofed-objective",
+            "X-LLM-D-Inference-Fairness-Id": "spoofed-fairness",
+            "X-Gateway-Inference-Fairness-Id": "spoofed-fairness",
+            "X-LLM-D-Inference-Priority-Class": "spoofed-class",
+            "X-MaaS-Identity-Resolution-Outcome": "spoofed-outcome",
+        }
+        response = _infer(
+            gateway_url,
+            implicit_model["model"],
+            implicit_model["api_key"],
+            extra_headers=spoofed,
+        )
+        assert response.status_code == 200, (
+            f"expected 200 through {DEFAULT_GATEWAY_NAME}, got {response.status_code}: "
+            f"{redact_sensitive(response.text)}"
+        )
+        provider_headers = echo_headers(response)
+        assert provider_headers, f"the provider echoed no request headers: {redact_sensitive(response.text)}"
+        for header in spoofed:
+            assert header.lower() not in provider_headers, (
+                f"tenant identity header {header} reached the external provider: "
+                f"{redact_sensitive(provider_headers)}"
+            )
+
+    def test_duplicate_identity_headers_do_not_reach_external_provider(
+        self, gateway_url, implicit_model
+    ):
+        spoofed = [
+            ("X-LLM-D-Inference-Objective", "spoofed-objective-a"),
+            ("x-llm-d-inference-objective", "spoofed-objective-b"),
+            ("X-Gateway-Inference-Objective", "spoofed-objective-a"),
+            ("x-gateway-inference-objective", "spoofed-objective-b"),
+            ("X-LLM-D-Inference-Fairness-Id", "spoofed-fairness-a"),
+            ("x-llm-d-inference-fairness-id", "spoofed-fairness-b"),
+            ("X-Gateway-Inference-Fairness-Id", "spoofed-fairness-a"),
+            ("x-gateway-inference-fairness-id", "spoofed-fairness-b"),
+            ("X-LLM-D-Inference-Priority-Class", "spoofed-class-a"),
+            ("x-llm-d-inference-priority-class", "spoofed-class-b"),
+            ("X-MaaS-Identity-Resolution-Outcome", "spoofed-outcome-a"),
+            ("x-maas-identity-resolution-outcome", "spoofed-outcome-b"),
+        ]
+        response = wait_until(
+            lambda: _infer_with_repeated_headers(
+                gateway_url, implicit_model["model"], implicit_model["api_key"], spoofed
+            ),
+            READY_TIMEOUT,
+            "gateway never served the repeated-header external-model request",
+        )
+        assert response.status_code == 200, redact_sensitive(response.text)
+        provider_headers = echo_headers(response)
+        assert provider_headers, f"the provider echoed no request headers: {redact_sensitive(response.text)}"
+        for header in spoofed:
+            assert header[0].lower() not in provider_headers, (
+                f"repeated tenant identity header {header[0]} reached the external provider: "
+                f"{redact_sensitive(provider_headers)}"
+            )
 
     @pytest.mark.parametrize(
         ("accept_encoding", "client_encoding"),
