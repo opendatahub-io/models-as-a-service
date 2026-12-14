@@ -45,6 +45,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -101,6 +102,8 @@ type AITenantReconciler struct {
 	// AppNamespace is the protected ODH application namespace. AITenant objects
 	// and tenant namespaces must not live there.
 	AppNamespace string
+	// IsXKS indicates that no OpenShift SCC assigns a UID to revocation Jobs.
+	IsXKS bool
 	// TenantNamespace is the default MaaS tenant namespace. AITenant objects
 	// must stay in a separate infra namespace, but they may target this namespace.
 	TenantNamespace string
@@ -1469,7 +1472,7 @@ func (r *AITenantReconciler) ensureTenantAPIKeysRevoked(ctx context.Context, ait
 		if !operandsReady {
 			return false, nil
 		}
-		if err := r.Create(ctx, job); err != nil {
+		if err := createAPIKeyRevocationJob(ctx, r.Client, job, r.IsXKS); err != nil {
 			if !isAlreadyExistsError(err) {
 				return false, fmt.Errorf("create API key revocation Job %s/%s: %w", job.Namespace, job.Name, err)
 			}
@@ -1555,6 +1558,15 @@ func tenantAPIKeyRevocationJob(aitenant *maasv1alpha1.AITenant, namespace string
 		aitenant.Name, aitenant.Namespace, string(aitenant.UID),
 		aitenant.Name, "", tenantID, namespace,
 	)
+}
+
+func createAPIKeyRevocationJob(ctx context.Context, c client.Client, job *batcv1.Job, isXKS bool) error {
+	if isXKS {
+		// UBI minimal defaults to root. Match the xKS key cleanup CronJob
+		// and leave OpenShift free to assign a UID from the namespace range.
+		job.Spec.Template.Spec.SecurityContext.RunAsUser = ptr.To(int64(1001))
+	}
+	return c.Create(ctx, job)
 }
 
 func apiKeyRevocationJob(jobName, ownerName, ownerNamespace, ownerUID, tenantName, subscription, tenantID, namespace string) *batcv1.Job {
