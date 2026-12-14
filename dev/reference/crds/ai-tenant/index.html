@@ -3675,6 +3675,7 @@ For <code>spec.oidc</code> field semantics, including audience and access-token-
 </tbody>
 </table>
 <p>The Gateway namespace is controller configuration, not an <code>AITenant</code> spec field. The Gateway must already exist, normally after network or cluster administrator approval. The controller only reads the Gateway and reports the resolved reference in <code>status.gatewayRef</code>; it does not create, label, annotate, reconcile, adopt, or delete Gateway resources.</p>
+<p>When you change <code>spec.gateway.name</code>, the tenant keeps its claim on the previous Gateway until it claims the new one. If the new Gateway is missing, the webhook rejects attempts to assign the previous Gateway to another tenant. Create the missing Gateway or correct the first tenant's reference, then retry the assignment after the controller releases the previous claim. The first tenant can also switch back to its previous Gateway.</p>
 <h3 id="experimental-large-response-buffer">Experimental large-response buffer</h3>
 <p>For large inference responses such as batched embeddings, MaaS applies a default <code>64 MB</code> Envoy listener buffer to the tenant Gateway. Platform administrators may override the experimental value with a Gateway annotation:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nt">metadata</span><span class="p">:</span>
@@ -3795,7 +3796,7 @@ For <code>spec.oidc</code> field semantics, including audience and access-token-
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 4, 2026 08:44:56 UTC">December 4, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 14, 2026 22:33:20 UTC">December 14, 2026</span>
   </span>
 
     
