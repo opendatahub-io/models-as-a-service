@@ -426,7 +426,7 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 
-SUITE_CHECKS = {"test_xdist_config", "TestExpectedShapeHelpers"}
+SUITE_CHECKS = {"test_xdist_config", "TestExpectedShapeHelpers", "test_wait_mode"}
 
 # Forwarded pytest args can name another report; like pytest, the last one wins.
 parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)

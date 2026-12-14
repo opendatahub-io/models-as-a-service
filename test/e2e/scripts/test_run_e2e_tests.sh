@@ -87,6 +87,10 @@ check "all tests skipped under xdist" 1 "$all_skipped" "full_suite:skip" E2E_PAR
 check "only checks of the suite itself passed" 1 "$all_skipped" "full_suite:skip serial:skip" \
     GATEWAY_HOST=localhost E2E_PARALLEL_WORKERS=2 -- tests "$e2e/real-tests/test_xdist_config.py" \
     "$e2e/real-tests/test_trlp_rate_grouping.py::TestExpectedShapeHelpers"
+# Wait-mode tests use a fake cluster and run in the smoke subset.
+write_suite smoke:pass >"$e2e/test_wait_mode.py"
+check "only offline wait-mode tests passed" 1 "$all_skipped" "smoke:skip" \
+    --smoke-only -- tests test_wait_mode.py
 check "skipped and passed in one pass" 0 "$completed" "full_suite:skip full_suite:pass"
 check "one pass all skipped, another ran" 0 "$completed" "full_suite:skip serial:pass"
 check "optional passes empty" 0 "$completed" "full_suite:pass"
