@@ -2660,3 +2660,122 @@ func TestUserHasAccessIsExactAcrossOrganizations(t *testing.T) {
 		t.Errorf("Expected sub-org-b, got %s", accessible[0].Name)
 	}
 }
+
+func TestSelectLLMInferenceServicePath(t *testing.T) {
+	const alias = "publishers/llm/models/served-id"
+	modelRef := func(name, kind, target, modelID string) *unstructured.Unstructured {
+		t.Helper()
+		ref := aliasedModelRef(t, name, "llm", kind, modelID)
+		if err := unstructured.SetNestedField(ref.Object, target, "spec", "modelRef", "name"); err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	renamed := modelRef("published", "LLMInferenceService", "backend", alias)
+	twin := modelRef("twin", "LLMInferenceService", "backend", alias)
+	exact := modelRef("backend", "LLMInferenceService", "backend", alias)
+	other := modelRef("backend", "LLMInferenceService", "other", "publishers/llm/models/other")
+	external := modelRef("ext", "ExternalModel", "backend", "external-id")
+	tenantRef := func(ref *unstructured.Unstructured, tenant string) *unstructured.Unstructured {
+		t.Helper()
+		copyRef := ref.DeepCopy()
+		if err := unstructured.SetNestedField(copyRef.Object, tenant, "status", "resolvedTenantRef"); err != nil {
+			t.Fatal(err)
+		}
+		return copyRef
+	}
+	internalA := tenantRef(renamed, "tenant-a")
+	externalPath := modelRef("ext", "ExternalModel", "provider", "backend")
+	externalA := tenantRef(externalPath, "tenant-a")
+	externalB := tenantRef(externalPath, "tenant-b")
+	slashA := aliasedModelRef(t, "ext-a", "a", "ExternalModel", "llm/backend")
+	slashB := aliasedModelRef(t, "ext-b", "b", "ExternalModel", "llm/backend")
+
+	type models = []*unstructured.Unstructured
+	for _, tc := range []struct {
+		name    string
+		refs    models
+		others  models // outside this subscription
+		request string
+		allowed []string
+		want    string // empty means denied
+	}{
+		{"service path", models{renamed}, nil, "llm/backend", []string{"published"}, "llm/published"},
+		{"publisher ID", models{renamed}, nil, alias, []string{"published"}, "llm/published"},
+		{"second ref outside subscription", models{renamed}, models{twin}, "llm/backend", []string{"published"}, "llm/published"},
+		{"wrong namespace", models{renamed}, nil, "other/backend", []string{"published"}, ""},
+		{"bare service name", models{renamed}, nil, "backend", []string{"published"}, ""},
+		{"unauthorized", models{renamed}, nil, "llm/backend", nil, ""},
+		{"two authorized refs", models{renamed, twin}, nil, "llm/backend", []string{"published", "twin"}, ""},
+		{"one authorized ref", models{twin, renamed}, nil, "llm/backend", []string{"published"}, ""},
+		{"same name and renamed", models{exact, renamed}, nil, "llm/backend", []string{"backend"}, ""},
+		{"unauthorized exact ref", models{other, renamed}, nil, "llm/backend", []string{"published"}, ""},
+		{"publisher ID resolves to another ref", models{renamed}, models{other}, "publishers/llm/models/other", []string{"published"}, ""},
+		{"unique slash alias", models{renamed}, models{slashA}, "llm/backend", []string{"published"}, ""},
+		{"shared slash alias", models{renamed}, models{slashA, slashB}, "llm/backend", []string{"published"}, ""},
+		{"external path in same tenant", models{internalA}, models{externalA}, "llm/backend", []string{"published"}, ""},
+		{"external path in another tenant", models{internalA}, models{externalB}, "llm/backend", []string{"published"}, "llm/published"},
+		{"exact before external alias", models{exact, externalPath}, nil, "llm/backend", []string{"backend"}, "llm/backend"},
+		{"external CR name", models{external}, nil, "llm/backend", []string{"ext"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs := make([]map[string]any, 0, len(tc.refs))
+			for _, ref := range tc.refs {
+				refs = append(refs, map[string]any{"namespace": ref.GetNamespace(), "name": ref.GetName()})
+			}
+			sub := createSubscriptionWithModelRefs("plan", []string{"users"}, refs)
+			if err := unstructured.SetNestedField(sub.Object, constant.RateLimitIdentityShort, "status", "rateLimitIdentity"); err != nil {
+				t.Fatal(err)
+			}
+			grants := map[authpolicy.ModelKey]bool{}
+			for _, name := range tc.allowed {
+				grants[authpolicy.ModelKey{Namespace: "llm", Name: name}] = true
+			}
+			selector := subscription.NewSelector(logger.New(false), &fakeLister{subscriptions: []*unstructured.Unstructured{sub}},
+				&fakeModelLister{items: slices.Concat(tc.refs, tc.others)}, &fakeAccessChecker{authorized: grants})
+			for _, requestedSub := range []string{"plan", "test-ns/plan", ""} {
+				got, err := selector.Select([]string{"users"}, "", requestedSub, tc.request)
+				if tc.want == "" {
+					var denied *subscription.ModelAccessDeniedError
+					if err == nil || (requestedSub != "" && (!errors.As(err, &denied) || denied.Model != tc.request)) {
+						t.Errorf("subscription %q: expected denial for %q, got %+v, %v", requestedSub, tc.request, got, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Errorf("subscription %q: %v", requestedSub, err)
+					continue
+				}
+				wantID := subscription.RateLimitIDFor("test-ns", "plan", tc.want)
+				if !got.AccessAllowed || got.ResolvedModel != tc.want || got.RateLimitID != wantID || got.BodyRoutedModel != nil {
+					t.Errorf("subscription %q: expected internal model %q with rate limit ID %q, got %+v", requestedSub, tc.want, wantID, got)
+				}
+			}
+		})
+	}
+
+	t.Run("two subscriptions for one service", func(t *testing.T) {
+		names := []string{"published", "twin"}
+		subs := make(models, 0, len(names))
+		grants := map[authpolicy.ModelKey]bool{}
+		for _, name := range names {
+			subs = append(subs, createSubscriptionWithModelRefs(name, []string{"users"}, []map[string]any{
+				{"name": name, "namespace": "llm"},
+			}))
+			grants[authpolicy.ModelKey{Namespace: "llm", Name: name}] = true
+		}
+		selector := subscription.NewSelector(logger.New(false), &fakeLister{subscriptions: subs},
+			&fakeModelLister{items: models{renamed, twin}}, &fakeAccessChecker{authorized: grants})
+		for _, name := range names {
+			got, err := selector.Select([]string{"users"}, "", name, "llm/backend")
+			if err != nil || !got.AccessAllowed || got.ResolvedModel != "llm/"+name {
+				t.Errorf("subscription %q: got %+v, %v", name, got, err)
+			}
+		}
+		_, err := selector.Select([]string{"users"}, "", "", "llm/backend")
+		var multiple *subscription.MultipleSubscriptionsError
+		if !errors.As(err, &multiple) {
+			t.Fatalf("expected explicit selection to be required, got %v", err)
+		}
+	})
+}
