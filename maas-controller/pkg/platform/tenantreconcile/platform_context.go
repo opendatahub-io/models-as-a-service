@@ -42,6 +42,10 @@ type PlatformContext struct {
 	ExternalOIDC *maasv1alpha1.TenantExternalOIDCConfig
 	SkipIPP      bool
 	Source       string
+	ClusterID    string
+	// SubscriptionIdentityMode is the controller-wide subscription identity
+	// lifecycle phase.
+	SubscriptionIdentityMode string
 }
 
 // ErrAITenantGatewayNotReady reports that a tenant's gateway reference cannot
