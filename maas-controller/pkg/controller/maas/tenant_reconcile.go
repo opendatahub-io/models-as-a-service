@@ -165,8 +165,12 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Handle management states
-	if result, err := r.handleManagementState(ctx, log, &tenant); result != nil {
+	result, err := r.handleManagementState(ctx, log, &tenant)
+	if result != nil {
 		return *result, err
+	}
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Validate config and gateway
@@ -182,6 +186,9 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	prereqReport, result, err := r.checkDependenciesAndPrerequisites(ctx, &tenant, mcfg)
 	if result != nil {
 		return *result, err
+	}
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// The Batch API routes get their creation limit whatever the state of the platform
