@@ -21,7 +21,7 @@
       
       
       <link rel="icon" href="../../assets/favicon.ico">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
@@ -29,10 +29,10 @@
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.ec1eaa64.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
       
         
-        <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
       
       
 
@@ -3745,8 +3745,8 @@ for details.</p>
 <code>odh-ai-gateway-infra</code> for ODH or <code>redhat-ai-gateway-infra</code> for RHOAI:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nv">INFRA_NAMESPACE</span><span class="o">=</span>odh-ai-gateway-infra
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>kubectl<span class="w"> </span>create<span class="w"> </span>secret<span class="w"> </span>generic<span class="w"> </span>maas-db-config<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">  </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$INFRA_NAMESPACE</span><span class="s2">&quot;</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">DB_CONNECTION_URL</span><span class="o">=</span><span class="s1">&#39;postgresql://username:password@hostname:5432/database?sslmode=require&#39;</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">  </span>-n<span class="w"> </span><span class="s2">"</span><span class="nv">$INFRA_NAMESPACE</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">DB_CONNECTION_URL</span><span class="o">=</span><span class="s1">'postgresql://username:password@hostname:5432/database?sslmode=require'</span>
 </code></pre></div>
 <p><strong>Connection string format:</strong>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>postgresql://USERNAME:PASSWORD@HOSTNAME:PORT/DATABASE?sslmode=require
@@ -3757,9 +3757,9 @@ read replica for API-key validation and administrative reads, add
 <code>DB_READ_CONNECTION_URL</code> to the same Secret:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nv">INFRA_NAMESPACE</span><span class="o">=</span>odh-ai-gateway-infra
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>secret<span class="w"> </span>maas-db-config<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$INFRA_NAMESPACE</span><span class="s2">&quot;</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span>-n<span class="w"> </span><span class="s2">"</span><span class="nv">$INFRA_NAMESPACE</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="w">  </span>--type<span class="w"> </span>merge<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">  </span>-p<span class="w"> </span><span class="s1">&#39;{&quot;stringData&quot;:{&quot;DB_READ_CONNECTION_URL&quot;:&quot;postgresql://username:password@maas-read-ro.maas-db.svc.cluster.local:5432/database?sslmode=require&quot;}}&#39;</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">  </span>-p<span class="w"> </span><span class="s1">'{"stringData":{"DB_READ_CONNECTION_URL":"postgresql://username:password@maas-read-ro.maas-db.svc.cluster.local:5432/database?sslmode=require"}}'</span>
 </code></pre></div>
 <p>Use <code>redhat-ai-gateway-infra</code> for the default RHOAI infrastructure namespace, or set
 <code>INFRA_NAMESPACE</code> to your configured custom infrastructure namespace. If namespace
@@ -3804,7 +3804,7 @@ validation.</p>
 <div class="admonition note">
 <p class="admonition-title">Using deploy.sh with an external database</p>
 <p>If you use <code>scripts/deploy.sh</code>, you can supply your own PostgreSQL connection string with the <code>--postgres-connection</code> flag. This skips the built-in POC PostgreSQL deployment and creates the <code>maas-db-config</code> Secret automatically:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>./scripts/deploy.sh<span class="w"> </span>--postgres-connection<span class="w"> </span><span class="s1">&#39;postgresql://username:password@hostname:5432/database?sslmode=require&#39;</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>./scripts/deploy.sh<span class="w"> </span>--postgres-connection<span class="w"> </span><span class="s1">'postgresql://username:password@hostname:5432/database?sslmode=require'</span>
 </code></pre></div>
 </div>
 <div class="admonition note">
@@ -3905,7 +3905,7 @@ see <a href="#odhdashboardconfig-feature-flags">OdhDashboardConfig Feature Flags
 <a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>kubectl<span class="w"> </span>get<span class="w"> </span>datasciencecluster<span class="w"> </span>default-dsc
 <a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a>
 <a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a><span class="c1"># Wait for MaaS to be ready (optional)</span>
-<a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.conditions[?(@.type==&quot;ModelControllerReady&quot;)].status}&#39;</span><span class="o">=</span>True<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.conditions[?(@.type=="ModelControllerReady")].status}'</span><span class="o">=</span>True<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a><span class="w">  </span>datasciencecluster/default-dsc<span class="w"> </span>--timeout<span class="o">=</span>300s
 <a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a>
 <a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a><span class="c1"># Verify maas-api deployment is running (use opendatahub for ODH, redhat-ods-applications for RHOAI)</span>
@@ -4034,7 +4034,7 @@ Dashboard component is deployed. Enable <code>genAiStudio</code> manually if you
 for RHOAI or <code>opendatahub</code> for ODH):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>odhdashboardconfig<span class="w"> </span>odh-dashboard-config<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a><span class="w">  </span>-n<span class="w"> </span>redhat-ods-applications<span class="w"> </span>--type<span class="o">=</span>merge<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a><span class="w">  </span>-p<span class="w"> </span><span class="s1">&#39;{&quot;spec&quot;:{&quot;dashboardConfig&quot;:{&quot;genAiStudio&quot;:true}}}&#39;</span>
+<a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a><span class="w">  </span>-p<span class="w"> </span><span class="s1">'{"spec":{"dashboardConfig":{"genAiStudio":true}}}'</span>
 </code></pre></div>
 <table>
 <thead>
@@ -4061,7 +4061,7 @@ for RHOAI or <code>opendatahub</code> for ODH):</p>
 the DSC), also enable the MaaS-specific dashboard flags:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>odhdashboardconfig<span class="w"> </span>odh-dashboard-config<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a><span class="w">  </span>-n<span class="w"> </span>redhat-ods-applications<span class="w"> </span>--type<span class="o">=</span>merge<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="w">  </span>-p<span class="w"> </span><span class="s1">&#39;{&quot;spec&quot;:{&quot;dashboardConfig&quot;:{&quot;modelAsService&quot;:true,&quot;vLLMDeploymentOnMaaS&quot;:true}}}&#39;</span>
+<a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="w">  </span>-p<span class="w"> </span><span class="s1">'{"spec":{"dashboardConfig":{"modelAsService":true,"vLLMDeploymentOnMaaS":true}}}'</span>
 </code></pre></div>
 <table>
 <thead>
@@ -4384,10 +4384,10 @@ usage logging, and so on) continue to be reconciled by <code>maas-controller</co
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.highlight", "search.share", "content.code.copy", "content.code.annotate", "search.suggest", "search.boost", "navigation.instant"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "latest", "provider": "mike"}}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.highlight", "search.share", "content.code.copy", "content.code.annotate", "search.suggest", "search.boost", "navigation.instant"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "latest", "provider": "mike"}}</script>
     
     
-      <script src="../../assets/javascripts/bundle.d7400e89.min.js"></script>
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>

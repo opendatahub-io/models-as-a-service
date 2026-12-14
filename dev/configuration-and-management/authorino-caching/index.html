@@ -21,7 +21,7 @@
       
       
       <link rel="icon" href="../../assets/favicon.ico">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
@@ -29,10 +29,10 @@
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.ec1eaa64.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
       
         
-        <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
       
       
 
@@ -3610,11 +3610,11 @@ metadata contains a denial.</p>
 <h4 id="via-controller-deployment-args-running-cluster">Via controller Deployment args (running cluster)</h4>
 <p>The cache TTL is configured as a command-line flag on the maas-controller Deployment. To change it on a running cluster, patch the Deployment args and restart:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nv">CONTROLLER_NS</span><span class="o">=</span>opendatahub
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nv">ARGS</span><span class="o">=</span><span class="k">$(</span>kubectl<span class="w"> </span>get<span class="w"> </span>deployment<span class="w"> </span>maas-controller<span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$CONTROLLER_NS</span><span class="s2">&quot;</span><span class="w"> </span>-o<span class="w"> </span>json<span class="w"> </span><span class="p">|</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">  </span>jq<span class="w"> </span>-c<span class="w"> </span><span class="s1">&#39;.spec.template.spec.containers[0].args | map(select(startswith(&quot;--metadata-cache-ttl=&quot;) | not)) + [&quot;--metadata-cache-ttl=300&quot;]&#39;</span><span class="k">)</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nv">ARGS</span><span class="o">=</span><span class="k">$(</span>kubectl<span class="w"> </span>get<span class="w"> </span>deployment<span class="w"> </span>maas-controller<span class="w"> </span>-n<span class="w"> </span><span class="s2">"</span><span class="nv">$CONTROLLER_NS</span><span class="s2">"</span><span class="w"> </span>-o<span class="w"> </span>json<span class="w"> </span><span class="p">|</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">  </span>jq<span class="w"> </span>-c<span class="w"> </span><span class="s1">'.spec.template.spec.containers[0].args | map(select(startswith("--metadata-cache-ttl=") | not)) + ["--metadata-cache-ttl=300"]'</span><span class="k">)</span>
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>deployment<span class="w"> </span>maas-controller<span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$CONTROLLER_NS</span><span class="s2">&quot;</span><span class="w"> </span>--type<span class="o">=</span><span class="s1">&#39;json&#39;</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">  </span>-p<span class="o">=</span><span class="s2">&quot;[{\&quot;op\&quot;:\&quot;replace\&quot;,\&quot;path\&quot;:\&quot;/spec/template/spec/containers/0/args\&quot;,\&quot;value\&quot;:</span><span class="si">${</span><span class="nv">ARGS</span><span class="si">}</span><span class="s2">}]&quot;</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>deployment<span class="w"> </span>maas-controller<span class="w"> </span>-n<span class="w"> </span><span class="s2">"</span><span class="nv">$CONTROLLER_NS</span><span class="s2">"</span><span class="w"> </span>--type<span class="o">=</span><span class="s1">'json'</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">  </span>-p<span class="o">=</span><span class="s2">"[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":</span><span class="si">${</span><span class="nv">ARGS</span><span class="si">}</span><span class="s2">}]"</span>
 </code></pre></div>
 <h4 id="via-manageryaml-base-deployment">Via manager.yaml (base deployment)</h4>
 <p>Edit <code>deployment/base/maas-controller/manager/manager.yaml</code> to change hardcoded values:</p>
@@ -3710,10 +3710,10 @@ metadata contains a denial.</p>
 <p>The group counts assume 33-character group names and were measured on OpenShift with RHCL 1.4.3. Usernames, subscription names, subscription headers and guardrail checks also count, so treat them as rough. The groups that count are the ones the user had when the key was created.</p>
 <p>To see how many groups an OpenShift user has and how long their names are:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>oc<span class="w"> </span>get<span class="w"> </span>groups<span class="w"> </span>-o<span class="w"> </span>json<span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span>--arg<span class="w"> </span>u<span class="w"> </span>alice<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span><span class="s1">&#39;[.items[] | select(.users // [] | index($u)) | .metadata.name] | &quot;\(length) groups, \(join(&quot;&quot;) | length) characters&quot;&#39;</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span><span class="s1">'[.items[] | select(.users // [] | index($u)) | .metadata.name] | "\(length) groups, \(join("") | length) characters"'</span>
 </code></pre></div>
 <p>To raise the limit, patch the Authorino CR in the Kuadrant namespace (<code>kuadrant-system</code> by default). Kuadrant does not manage this field, so the change persists:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>oc<span class="w"> </span>patch<span class="w"> </span>authorino<span class="w"> </span>authorino<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--type<span class="w"> </span>merge<span class="w"> </span>-p<span class="w"> </span><span class="s1">&#39;{&quot;spec&quot;:{&quot;evaluatorCacheSize&quot;:4}}&#39;</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>oc<span class="w"> </span>patch<span class="w"> </span>authorino<span class="w"> </span>authorino<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--type<span class="w"> </span>merge<span class="w"> </span>-p<span class="w"> </span><span class="s1">'{"spec":{"evaluatorCacheSize":4}}'</span>
 </code></pre></div>
 <p>The operator restarts the Authorino pods, so caches start empty. Each cached evaluator of every AuthConfig gets its own cache, and MaaS caches two evaluators per AuthConfig. Kuadrant creates one AuthConfig per HTTPRoute rule behind the gateway, so memory per Authorino pod can grow up to the number of AuthConfigs times 2 times <code>evaluatorCacheSize</code> MB. Each cache only fills with entries for requests on its own route.</p>
 <h3 id="when-to-tune">When to Tune</h3>
@@ -3824,10 +3824,10 @@ metadata contains a denial.</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.highlight", "search.share", "content.code.copy", "content.code.annotate", "search.suggest", "search.boost", "navigation.instant"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "latest", "provider": "mike"}}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.highlight", "search.share", "content.code.copy", "content.code.annotate", "search.suggest", "search.boost", "navigation.instant"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "latest", "provider": "mike"}}</script>
     
     
-      <script src="../../assets/javascripts/bundle.d7400e89.min.js"></script>
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>

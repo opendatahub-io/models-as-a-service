@@ -21,7 +21,7 @@
       
       
       <link rel="icon" href="../../assets/favicon.ico">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
@@ -29,10 +29,10 @@
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.ec1eaa64.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
       
         
-        <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
       
       
 
@@ -3583,7 +3583,7 @@ LeaderWorkerSet.</p>
 <a id="__codelineno-1-24" name="__codelineno-1-24" href="#__codelineno-1-24"></a><span class="l l-Scalar l-Scalar-Plain">EOF</span>
 </code></pre></div>
 <p>Wait for the subscription to install successfully:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.state}&#39;</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/openshift-cert-manager-operator<span class="w"> </span>-n<span class="w"> </span>cert-manager-operator<span class="w"> </span>--timeout<span class="o">=</span>300s
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.state}'</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/openshift-cert-manager-operator<span class="w"> </span>-n<span class="w"> </span>cert-manager-operator<span class="w"> </span>--timeout<span class="o">=</span>300s
 </code></pre></div>
 </div>
 </div>
@@ -3611,8 +3611,8 @@ LeaderWorkerSet.</p>
 <div class="tabbed-block">
 <p>Install the latest version of LWS by using the <em>kubectl</em> method from
 <a href="https://lws.sigs.k8s.io/docs/installation/#install-by-kubectl">LWS official documentation</a>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nv">GH_LATEST_LWS_ENTRY_URL</span><span class="o">=</span><span class="s2">&quot;https://api.github.com/repos/kubernetes-sigs/lws/releases&quot;</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="nv">LATEST_LWS_VERSION</span><span class="o">=</span><span class="k">$(</span>curl<span class="w"> </span>-sSf<span class="w"> </span><span class="si">${</span><span class="nv">GH_LATEST_LWS_ENTRY_URL</span><span class="si">}</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">&#39;sort_by(.tag_name|ltrimstr(&quot;v&quot;)|split(&quot;.&quot;)|map(tonumber)) | last | .tag_name&#39;</span><span class="k">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nv">GH_LATEST_LWS_ENTRY_URL</span><span class="o">=</span><span class="s2">"https://api.github.com/repos/kubernetes-sigs/lws/releases"</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="nv">LATEST_LWS_VERSION</span><span class="o">=</span><span class="k">$(</span>curl<span class="w"> </span>-sSf<span class="w"> </span><span class="si">${</span><span class="nv">GH_LATEST_LWS_ENTRY_URL</span><span class="si">}</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'sort_by(.tag_name|ltrimstr("v")|split(".")|map(tonumber)) | last | .tag_name'</span><span class="k">)</span>
 <a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
 <a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>kubectl<span class="w"> </span>apply<span class="w"> </span>--server-side<span class="w"> </span>-f<span class="w"> </span>https://github.com/kubernetes-sigs/lws/releases/download/<span class="si">${</span><span class="nv">LATEST_LWS_VERSION</span><span class="si">}</span>/manifests.yaml
 </code></pre></div>
@@ -3648,7 +3648,7 @@ LeaderWorkerSet.</p>
 <a id="__codelineno-7-27" name="__codelineno-7-27" href="#__codelineno-7-27"></a><span class="l l-Scalar l-Scalar-Plain">EOF</span>
 </code></pre></div>
 <p>Wait for the subscription to install successfully:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.state}&#39;</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/leader-worker-set<span class="w"> </span>-n<span class="w"> </span>openshift-lws-operator<span class="w"> </span>--timeout<span class="o">=</span>300s
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.state}'</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/leader-worker-set<span class="w"> </span>-n<span class="w"> </span>openshift-lws-operator<span class="w"> </span>--timeout<span class="o">=</span>300s
 </code></pre></div>
 <p>Once the LWS operator is ready, set up the LWS API:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="l l-Scalar l-Scalar-Plain">kubectl apply -f - &lt;&lt;EOF</span>
@@ -3761,7 +3761,7 @@ See <a href="../troubleshooting/#common-issues">Troubleshooting — GatewayClass
 <a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a><span class="nt">metadata</span><span class="p">:</span>
 <a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openshift-default</span>
 <a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a><span class="nt">spec</span><span class="p">:</span>
-<a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a><span class="w">  </span><span class="nt">controllerName</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;openshift.io/gateway-controller/v1&quot;</span>
+<a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a><span class="w">  </span><span class="nt">controllerName</span><span class="p">:</span><span class="w"> </span><span class="s">"openshift.io/gateway-controller/v1"</span>
 <a id="__codelineno-14-8" name="__codelineno-14-8" href="#__codelineno-14-8"></a><span class="l l-Scalar l-Scalar-Plain">EOF</span>
 </code></pre></div>
 <p>Wait until the GatewayClass resource is accepted:</p>
@@ -3794,8 +3794,8 @@ existence of multiple OperatorGroups if Kuadrant operator is not deployed
 successfully.</p>
 </div>
 <p>Configure Kuadrant's CatalogSource:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a><span class="l l-Scalar l-Scalar-Plain">GH_LATEST_KUADRANT_ENTRY_URL=&quot;https://api.github.com/repos/Kuadrant/kuadrant-operator/releases/latest&quot;</span>
-<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a><span class="l l-Scalar l-Scalar-Plain">LATEST_KUADRANT_VERSION=$(curl -sSf ${GH_LATEST_KUADRANT_ENTRY_URL} | jq -r &#39;.tag_name&#39;)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a><span class="l l-Scalar l-Scalar-Plain">GH_LATEST_KUADRANT_ENTRY_URL="https://api.github.com/repos/Kuadrant/kuadrant-operator/releases/latest"</span>
+<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a><span class="l l-Scalar l-Scalar-Plain">LATEST_KUADRANT_VERSION=$(curl -sSf ${GH_LATEST_KUADRANT_ENTRY_URL} | jq -r '.tag_name')</span>
 <a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a>
 <a id="__codelineno-18-4" name="__codelineno-18-4" href="#__codelineno-18-4"></a><span class="l l-Scalar l-Scalar-Plain">kubectl apply -f - &lt;&lt;EOF</span>
 <a id="__codelineno-18-5" name="__codelineno-18-5" href="#__codelineno-18-5"></a><span class="l l-Scalar l-Scalar-Plain">apiVersion</span><span class="p p-Indicator">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">operators.coreos.com/v1alpha1</span>
@@ -3824,21 +3824,21 @@ successfully.</p>
 <a id="__codelineno-19-12" name="__codelineno-19-12" href="#__codelineno-19-12"></a><span class="w">  </span><span class="nt">sourceNamespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">kuadrant-system</span>
 <a id="__codelineno-19-13" name="__codelineno-19-13" href="#__codelineno-19-13"></a><span class="w">  </span><span class="nt">config</span><span class="p">:</span>
 <a id="__codelineno-19-14" name="__codelineno-19-14" href="#__codelineno-19-14"></a><span class="w">    </span><span class="nt">env</span><span class="p">:</span>
-<a id="__codelineno-19-15" name="__codelineno-19-15" href="#__codelineno-19-15"></a><span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;ISTIO_GATEWAY_CONTROLLER_NAMES&quot;</span>
-<a id="__codelineno-19-16" name="__codelineno-19-16" href="#__codelineno-19-16"></a><span class="w">      </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;openshift.io/gateway-controller/v1&quot;</span>
+<a id="__codelineno-19-15" name="__codelineno-19-15" href="#__codelineno-19-15"></a><span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="s">"ISTIO_GATEWAY_CONTROLLER_NAMES"</span>
+<a id="__codelineno-19-16" name="__codelineno-19-16" href="#__codelineno-19-16"></a><span class="w">      </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="s">"openshift.io/gateway-controller/v1"</span>
 <a id="__codelineno-19-17" name="__codelineno-19-17" href="#__codelineno-19-17"></a><span class="l l-Scalar l-Scalar-Plain">EOF</span>
 </code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Rate limiting when Limitador is unavailable</p>
 <p>If the Limitador service is unavailable, rate limits may not be enforced unless the Kuadrant operator is configured to deny traffic on failure. Set <code>RATELIMIT_CHECK_SERVICE_FAILURE_MODE</code> and <code>RATELIMIT_REPORT_SERVICE_FAILURE_MODE</code> to <code>deny</code> on the operator Subscription (<code>spec.config.env</code>). Add them next to <code>ISTIO_GATEWAY_CONTROLLER_NAMES</code>, or apply the patch after install:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span>kuadrant-operator<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--type<span class="o">=</span><span class="s1">&#39;json&#39;</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">&#39;[</span>
-<a id="__codelineno-20-2" name="__codelineno-20-2" href="#__codelineno-20-2"></a><span class="s1">  {&quot;op&quot;:&quot;add&quot;,&quot;path&quot;:&quot;/spec/config/env/-&quot;,&quot;value&quot;:{&quot;name&quot;:&quot;RATELIMIT_CHECK_SERVICE_FAILURE_MODE&quot;,&quot;value&quot;:&quot;deny&quot;}},</span>
-<a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a><span class="s1">  {&quot;op&quot;:&quot;add&quot;,&quot;path&quot;:&quot;/spec/config/env/-&quot;,&quot;value&quot;:{&quot;name&quot;:&quot;RATELIMIT_REPORT_SERVICE_FAILURE_MODE&quot;,&quot;value&quot;:&quot;deny&quot;}}</span>
-<a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a><span class="s1">]&#39;</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span>kuadrant-operator<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--type<span class="o">=</span><span class="s1">'json'</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">'[</span>
+<a id="__codelineno-20-2" name="__codelineno-20-2" href="#__codelineno-20-2"></a><span class="s1">  {"op":"add","path":"/spec/config/env/-","value":{"name":"RATELIMIT_CHECK_SERVICE_FAILURE_MODE","value":"deny"}},</span>
+<a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a><span class="s1">  {"op":"add","path":"/spec/config/env/-","value":{"name":"RATELIMIT_REPORT_SERVICE_FAILURE_MODE","value":"deny"}}</span>
+<a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a><span class="s1">]'</span>
 </code></pre></div>
 </div>
 <p>Wait for the subscription to install successfully:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.state}&#39;</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/kuadrant-operator<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--timeout<span class="o">=</span>300s
+<div class="highlight"><pre><span></span><code><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.state}'</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/kuadrant-operator<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--timeout<span class="o">=</span>300s
 </code></pre></div>
 <p>Wait for the operator webhook to be ready:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">condition</span><span class="o">=</span>Available<span class="w"> </span>--timeout<span class="o">=</span>120s<span class="w"> </span>deployment/kuadrant-operator-controller-manager<span class="w"> </span>-n<span class="w"> </span>kuadrant-system
@@ -3884,12 +3884,12 @@ MaaS requires RHCL v1.3 or later:</p>
 <div class="admonition note">
 <p class="admonition-title">Rate limiting when Limitador is unavailable</p>
 <p>If the Limitador service is unavailable, rate limits may not be enforced unless the Kuadrant operator is configured to deny traffic on failure. Set <code>RATELIMIT_CHECK_SERVICE_FAILURE_MODE</code> and <code>RATELIMIT_REPORT_SERVICE_FAILURE_MODE</code> to <code>deny</code> on the operator Subscription (<code>spec.config.env</code>). Add a <code>config</code> section with those two variables before applying, or patch after install:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span>kuadrant-operator<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--type<span class="o">=</span><span class="s1">&#39;json&#39;</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">&#39;[</span>
-<a id="__codelineno-25-2" name="__codelineno-25-2" href="#__codelineno-25-2"></a><span class="s1">  {&quot;op&quot;:&quot;add&quot;,&quot;path&quot;:&quot;/spec/config&quot;,&quot;value&quot;:{&quot;env&quot;:[</span>
-<a id="__codelineno-25-3" name="__codelineno-25-3" href="#__codelineno-25-3"></a><span class="s1">    {&quot;name&quot;:&quot;RATELIMIT_CHECK_SERVICE_FAILURE_MODE&quot;,&quot;value&quot;:&quot;deny&quot;},</span>
-<a id="__codelineno-25-4" name="__codelineno-25-4" href="#__codelineno-25-4"></a><span class="s1">    {&quot;name&quot;:&quot;RATELIMIT_REPORT_SERVICE_FAILURE_MODE&quot;,&quot;value&quot;:&quot;deny&quot;}</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span>kuadrant-operator<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--type<span class="o">=</span><span class="s1">'json'</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">'[</span>
+<a id="__codelineno-25-2" name="__codelineno-25-2" href="#__codelineno-25-2"></a><span class="s1">  {"op":"add","path":"/spec/config","value":{"env":[</span>
+<a id="__codelineno-25-3" name="__codelineno-25-3" href="#__codelineno-25-3"></a><span class="s1">    {"name":"RATELIMIT_CHECK_SERVICE_FAILURE_MODE","value":"deny"},</span>
+<a id="__codelineno-25-4" name="__codelineno-25-4" href="#__codelineno-25-4"></a><span class="s1">    {"name":"RATELIMIT_REPORT_SERVICE_FAILURE_MODE","value":"deny"}</span>
 <a id="__codelineno-25-5" name="__codelineno-25-5" href="#__codelineno-25-5"></a><span class="s1">  ]}}</span>
-<a id="__codelineno-25-6" name="__codelineno-25-6" href="#__codelineno-25-6"></a><span class="s1">]&#39;</span>
+<a id="__codelineno-25-6" name="__codelineno-25-6" href="#__codelineno-25-6"></a><span class="s1">]'</span>
 </code></pre></div>
 </div>
 <h4 id="high-concurrency-authentication-timeout">High-concurrency authentication timeout</h4>
@@ -3907,31 +3907,31 @@ MaaS requires RHCL v1.3 or later:</p>
 <a id="__codelineno-27-2" name="__codelineno-27-2" href="#__codelineno-27-2"></a><span class="w">  </span><span class="nt">config</span><span class="p">:</span>
 <a id="__codelineno-27-3" name="__codelineno-27-3" href="#__codelineno-27-3"></a><span class="w">    </span><span class="nt">env</span><span class="p">:</span>
 <a id="__codelineno-27-4" name="__codelineno-27-4" href="#__codelineno-27-4"></a><span class="w">      </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">AUTH_SERVICE_TIMEOUT</span>
-<a id="__codelineno-27-5" name="__codelineno-27-5" href="#__codelineno-27-5"></a><span class="w">        </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;2s&quot;</span>
+<a id="__codelineno-27-5" name="__codelineno-27-5" href="#__codelineno-27-5"></a><span class="w">        </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="s">"2s"</span>
 </code></pre></div>
 <p>To configure the timeout after installation, choose the patch that matches the current Subscription shape:</p>
 <p>If <code>spec.config.env</code> already exists, append the timeout value:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">RHCL_SUBSCRIPTION</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">RHCL_NAMESPACE</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>--type<span class="o">=</span><span class="s1">&#39;json&#39;</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">&#39;[</span>
-<a id="__codelineno-28-2" name="__codelineno-28-2" href="#__codelineno-28-2"></a><span class="s1">  {&quot;op&quot;:&quot;add&quot;,&quot;path&quot;:&quot;/spec/config/env/-&quot;,&quot;value&quot;:{&quot;name&quot;:&quot;AUTH_SERVICE_TIMEOUT&quot;,&quot;value&quot;:&quot;2s&quot;}}</span>
-<a id="__codelineno-28-3" name="__codelineno-28-3" href="#__codelineno-28-3"></a><span class="s1">]&#39;</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">RHCL_SUBSCRIPTION</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span>-n<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">RHCL_NAMESPACE</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span>--type<span class="o">=</span><span class="s1">'json'</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">'[</span>
+<a id="__codelineno-28-2" name="__codelineno-28-2" href="#__codelineno-28-2"></a><span class="s1">  {"op":"add","path":"/spec/config/env/-","value":{"name":"AUTH_SERVICE_TIMEOUT","value":"2s"}}</span>
+<a id="__codelineno-28-3" name="__codelineno-28-3" href="#__codelineno-28-3"></a><span class="s1">]'</span>
 </code></pre></div>
 <p>If <code>spec.config</code> exists but <code>spec.config.env</code> does not, add the <code>env</code> array:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">RHCL_SUBSCRIPTION</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">RHCL_NAMESPACE</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>--type<span class="o">=</span><span class="s1">&#39;json&#39;</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">&#39;[</span>
-<a id="__codelineno-29-2" name="__codelineno-29-2" href="#__codelineno-29-2"></a><span class="s1">  {&quot;op&quot;:&quot;add&quot;,&quot;path&quot;:&quot;/spec/config/env&quot;,&quot;value&quot;:[</span>
-<a id="__codelineno-29-3" name="__codelineno-29-3" href="#__codelineno-29-3"></a><span class="s1">    {&quot;name&quot;:&quot;AUTH_SERVICE_TIMEOUT&quot;,&quot;value&quot;:&quot;2s&quot;}</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">RHCL_SUBSCRIPTION</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span>-n<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">RHCL_NAMESPACE</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span>--type<span class="o">=</span><span class="s1">'json'</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">'[</span>
+<a id="__codelineno-29-2" name="__codelineno-29-2" href="#__codelineno-29-2"></a><span class="s1">  {"op":"add","path":"/spec/config/env","value":[</span>
+<a id="__codelineno-29-3" name="__codelineno-29-3" href="#__codelineno-29-3"></a><span class="s1">    {"name":"AUTH_SERVICE_TIMEOUT","value":"2s"}</span>
 <a id="__codelineno-29-4" name="__codelineno-29-4" href="#__codelineno-29-4"></a><span class="s1">  ]}</span>
-<a id="__codelineno-29-5" name="__codelineno-29-5" href="#__codelineno-29-5"></a><span class="s1">]&#39;</span>
+<a id="__codelineno-29-5" name="__codelineno-29-5" href="#__codelineno-29-5"></a><span class="s1">]'</span>
 </code></pre></div>
 <p>If the Subscription does not have a <code>spec.config</code> section yet, create it with the timeout value:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">RHCL_SUBSCRIPTION</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>-n<span class="w"> </span><span class="s2">&quot;</span><span class="si">${</span><span class="nv">RHCL_NAMESPACE</span><span class="si">}</span><span class="s2">&quot;</span><span class="w"> </span>--type<span class="o">=</span><span class="s1">&#39;json&#39;</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">&#39;[</span>
-<a id="__codelineno-30-2" name="__codelineno-30-2" href="#__codelineno-30-2"></a><span class="s1">  {&quot;op&quot;:&quot;add&quot;,&quot;path&quot;:&quot;/spec/config&quot;,&quot;value&quot;:{&quot;env&quot;:[</span>
-<a id="__codelineno-30-3" name="__codelineno-30-3" href="#__codelineno-30-3"></a><span class="s1">    {&quot;name&quot;:&quot;AUTH_SERVICE_TIMEOUT&quot;,&quot;value&quot;:&quot;2s&quot;}</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a>kubectl<span class="w"> </span>patch<span class="w"> </span>subscription<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">RHCL_SUBSCRIPTION</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span>-n<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">RHCL_NAMESPACE</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span>--type<span class="o">=</span><span class="s1">'json'</span><span class="w"> </span>-p<span class="o">=</span><span class="s1">'[</span>
+<a id="__codelineno-30-2" name="__codelineno-30-2" href="#__codelineno-30-2"></a><span class="s1">  {"op":"add","path":"/spec/config","value":{"env":[</span>
+<a id="__codelineno-30-3" name="__codelineno-30-3" href="#__codelineno-30-3"></a><span class="s1">    {"name":"AUTH_SERVICE_TIMEOUT","value":"2s"}</span>
 <a id="__codelineno-30-4" name="__codelineno-30-4" href="#__codelineno-30-4"></a><span class="s1">  ]}}</span>
-<a id="__codelineno-30-5" name="__codelineno-30-5" href="#__codelineno-30-5"></a><span class="s1">]&#39;</span>
+<a id="__codelineno-30-5" name="__codelineno-30-5" href="#__codelineno-30-5"></a><span class="s1">]'</span>
 </code></pre></div>
 <p>After changing the operator Subscription, wait for RHCL-managed components to roll out and retest the concurrent workload. Keep the value as low as your workload allows: increasing it gives authentication calls more time under load, but failed auth service calls can also take longer before the gateway returns an error.</p>
 <p>Wait for the subscription to install successfully:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.state}&#39;</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/kuadrant-operator<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--timeout<span class="o">=</span>300s
+<div class="highlight"><pre><span></span><code><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.state}'</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/kuadrant-operator<span class="w"> </span>-n<span class="w"> </span>kuadrant-system<span class="w"> </span>--timeout<span class="o">=</span>300s
 </code></pre></div>
 <p>Wait for the operator webhook to be ready:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">condition</span><span class="o">=</span>Available<span class="w"> </span>--timeout<span class="o">=</span>120s<span class="w"> </span>deployment/kuadrant-operator-controller-manager<span class="w"> </span>-n<span class="w"> </span>kuadrant-system
@@ -3995,7 +3995,7 @@ preconfigured CatalogSource of community operators. MaaS requires ODH v3.0 or la
 <a id="__codelineno-39-13" name="__codelineno-39-13" href="#__codelineno-39-13"></a><span class="l l-Scalar l-Scalar-Plain">EOF</span>
 </code></pre></div>
 <p>Wait for the subscription to install successfully:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-40-1" name="__codelineno-40-1" href="#__codelineno-40-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.state}&#39;</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/opendatahub-operator<span class="w"> </span>-n<span class="w"> </span>openshift-operators<span class="w"> </span>--timeout<span class="o">=</span>300s
+<div class="highlight"><pre><span></span><code><a id="__codelineno-40-1" name="__codelineno-40-1" href="#__codelineno-40-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.state}'</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/opendatahub-operator<span class="w"> </span>-n<span class="w"> </span>openshift-operators<span class="w"> </span>--timeout<span class="o">=</span>300s
 </code></pre></div>
 <p>Wait for the operator webhook to be ready:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-41-1" name="__codelineno-41-1" href="#__codelineno-41-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">condition</span><span class="o">=</span>Available<span class="w"> </span>--timeout<span class="o">=</span>120s<span class="w"> </span>deployment/opendatahub-operator-controller-manager<span class="w"> </span>-n<span class="w"> </span>openshift-operators
@@ -4046,7 +4046,7 @@ MaaS requires RHOAI v3.0 or later:</p>
 <a id="__codelineno-43-24" name="__codelineno-43-24" href="#__codelineno-43-24"></a><span class="l l-Scalar l-Scalar-Plain">EOF</span>
 </code></pre></div>
 <p>Wait for the subscription to install successfully:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-44-1" name="__codelineno-44-1" href="#__codelineno-44-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{.status.state}&#39;</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/rhoai3-operator<span class="w"> </span>-n<span class="w"> </span>redhat-ods-operator<span class="w"> </span>--timeout<span class="o">=</span>300s
+<div class="highlight"><pre><span></span><code><a id="__codelineno-44-1" name="__codelineno-44-1" href="#__codelineno-44-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.state}'</span><span class="o">=</span>AtLatestKnown<span class="w"> </span>subscription/rhoai3-operator<span class="w"> </span>-n<span class="w"> </span>redhat-ods-operator<span class="w"> </span>--timeout<span class="o">=</span>300s
 </code></pre></div>
 <p>Wait for the operator webhook to be ready:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-45-1" name="__codelineno-45-1" href="#__codelineno-45-1"></a>kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">condition</span><span class="o">=</span>Available<span class="w"> </span>--timeout<span class="o">=</span>120s<span class="w"> </span>deployment/rhods-operator<span class="w"> </span>-n<span class="w"> </span>redhat-ods-operator
@@ -4147,10 +4147,10 @@ MaaS requires RHOAI v3.0 or later:</p>
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.highlight", "search.share", "content.code.copy", "content.code.annotate", "search.suggest", "search.boost", "navigation.instant"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "latest", "provider": "mike"}}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.expand", "navigation.top", "search.highlight", "search.share", "content.code.copy", "content.code.annotate", "search.suggest", "search.boost", "navigation.instant"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "latest", "provider": "mike"}}</script>
     
     
-      <script src="../../assets/javascripts/bundle.d7400e89.min.js"></script>
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>
