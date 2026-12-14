@@ -594,6 +594,9 @@ var allowedCELRegex = []string{
 	// Runs once per evaluation, not per group, and a valid org_id has to pass
 	// the full pattern anyway.
 	`auth.identity["org_id"].matches('` + celCanonicalOrganizationIDPattern + `')`,
+	// Request IDs are high-frequency and must use one bounded pattern across
+	// gateway authorization, callback forwarding, and maas-api normalization.
+	`request.headers["x-request-id"].split(",")[0].matches('` + safeRequestIDPattern + `')`,
 }
 
 // assertOnlyAllowedRegexCEL fails for any matches() call outside allowedCELRegex.

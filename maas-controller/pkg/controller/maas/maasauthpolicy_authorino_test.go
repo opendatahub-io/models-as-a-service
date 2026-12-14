@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	envoytype "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
@@ -54,18 +55,20 @@ var celTestInvalidAPIKey = map[string]any{"valid": false, "tenant": "", "reason"
 // guardrail checks.
 func celTestSubscriptionInfo() map[string]any {
 	return map[string]any{
-		"name":                    "gold",
-		"namespace":               "models-as-a-service",
-		"phase":                   "Active",
-		"accessAllowed":           true,
-		"resolvedModel":           "llm/model-a",
-		"rateLimitId":             "a1b2c3",
-		"objective":               "gold-objective",
-		"fairnessId":              "models-as-a-service",
-		"organizationId":          celTestOrganizationID,
-		"costCenter":              "cc-42",
-		"selectedGuardrailChecks": map[string]any{},
-		"headers":                 map[string]any{"x-grid-team": []any{"blue"}},
+		"name":                      "gold",
+		"namespace":                 "models-as-a-service",
+		"phase":                     "Active",
+		"accessAllowed":             true,
+		"resolvedModel":             "llm/model-a",
+		"rateLimitId":               "a1b2c3",
+		"objective":                 "gold-objective",
+		"fairnessId":                "models-as-a-service",
+		"priorityClass":             "sheddable",
+		"identityResolutionOutcome": "subscription",
+		"organizationId":            celTestOrganizationID,
+		"costCenter":                "cc-42",
+		"selectedGuardrailChecks":   map[string]any{},
+		"headers":                   map[string]any{"x-grid-team": []any{"blue"}},
 	}
 }
 
@@ -205,6 +208,10 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 	}
 	clientIdentityHeaderRequest := apiKeyRequest(celTestModelPath)
 	clientIdentityHeaderRequest.headers["x-maas-username"] = "mallory"
+	clientFlowControlHeaderRequest := apiKeyRequest(celTestModelPath)
+	clientFlowControlHeaderRequest.headers["x-llm-d-inference-fairness-id"] = "spoofed"
+	clientFlowControlHeaderRequest.headers["x-llm-d-inference-priority-class"] = "spoofed"
+	clientFlowControlHeaderRequest.headers["x-maas-identity-resolution-outcome"] = "spoofed"
 	bodyRoutedRequest := apiKeyRequest("/v1/chat/completions")
 	bodyRoutedRequest.headers["x-gateway-model-name"] = "llm/model-b"
 	validKey := celTestAPIKeyValidation("system:authenticated")
@@ -706,6 +713,42 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 			wantRateLimitIdentity: true,
 		},
 		{
+			name:             "client-supplied inference identity headers are replaced",
+			variants:         everyVariant,
+			request:          clientFlowControlHeaderRequest,
+			maasAPI:          maasAPIReplies{validateEndpoint: validKey, selectEndpoint: celTestSubscriptionInfo()},
+			wantAllowed:      true,
+			wantMaaSAPICalls: validateAndSelect,
+			wantHeaders: map[string]string{
+				"x-llm-d-inference-fairness-id":      "models-as-a-service",
+				"x-gateway-inference-fairness-id":    "models-as-a-service",
+				"x-llm-d-inference-priority-class":   "sheddable",
+				"x-maas-identity-resolution-outcome": "subscription",
+			},
+			wantRateLimitIdentity: true,
+		},
+		{
+			name:     "old maas-api selection does not activate a priority class",
+			variants: everyVariant,
+			request:  clientFlowControlHeaderRequest,
+			maasAPI: maasAPIReplies{
+				validateEndpoint: validKey,
+				selectEndpoint: subscription(func(info map[string]any) {
+					delete(info, "priorityClass")
+					delete(info, "identityResolutionOutcome")
+				}),
+			},
+			wantMaaSAPICalls: validateAndSelect,
+			wantAllowed:      true,
+			wantHeaders: map[string]string{
+				"x-llm-d-inference-fairness-id":      "models-as-a-service",
+				"x-gateway-inference-fairness-id":    "models-as-a-service",
+				"x-llm-d-inference-priority-class":   "",
+				"x-maas-identity-resolution-outcome": "subscription",
+			},
+			wantRateLimitIdentity: true,
+		},
+		{
 			// A batch path names no model, so the request is authenticated and no
 			// subscription is selected. batch-gateway reads the user from X-MaaS-Username.
 			name:             "valid API key on a batch path",
@@ -715,9 +758,13 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 			wantAllowed:      true,
 			wantMaaSAPICalls: []string{validateEndpoint},
 			wantHeaders: map[string]string{
-				"x-maas-username":     "alice",
-				"x-maas-group":        `["system:authenticated"]`,
-				"x-maas-subscription": "gold",
+				"x-maas-username":                    "alice",
+				"x-maas-group":                       `["system:authenticated"]`,
+				"x-maas-subscription":                "gold",
+				"x-llm-d-inference-fairness-id":      "unattributed",
+				"x-gateway-inference-fairness-id":    "unattributed",
+				"x-llm-d-inference-priority-class":   "critical",
+				"x-maas-identity-resolution-outcome": "unattributed",
 			},
 			wantNoHeaders: []string{"x-maas-subscription-rate-limit-id", "x-maas-cost-center"},
 			// Creating a job or a file publishes the identity the batch creation limit counts on.
@@ -913,6 +960,68 @@ func TestGatewayAuthPolicyOnAuthorino(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestGatewayAuthPolicyInvalidRequestIDIncrementsEvaluatorMetric(t *testing.T) {
+	spec := celPolicyVariants()["default"].spec(t)
+	labels := map[string]string{
+		"namespace":      "gateway-ns",
+		"authconfig":     "gateway-invalid-request-id-metrics",
+		"evaluator_name": "reject-invalid-request-id",
+	}
+	before := authorinoEvaluatorTotal(t, labels)
+
+	gateway := newAuthorinoGateway(t, spec, maasAPIReplies{
+		validateEndpoint: celTestAPIKeyValidation("system:authenticated"),
+		selectEndpoint:   celTestSubscriptionInfo(),
+	}, labels["authconfig"])
+	request := apiKeyRequest(celTestModelPath)
+	request.headers["x-request-id"] = "bad request id"
+
+	outcome := gateway.evaluate(t, request)
+
+	if outcome.allowed {
+		t.Fatalf("invalid request ID was allowed (status %v, body %q)", outcome.status, outcome.body)
+	}
+	if outcome.deniedBy != "reject-invalid-request-id" {
+		t.Fatalf("denied by %q, want reject-invalid-request-id", outcome.deniedBy)
+	}
+	after := authorinoEvaluatorTotal(t, labels)
+	if after != before+1 {
+		t.Fatalf("auth_server_evaluator_total = %v, want %v", after, before+1)
+	}
+}
+
+func authorinoEvaluatorTotal(t *testing.T, wantLabels map[string]string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather Authorino metrics: %v", err)
+	}
+
+	var total float64
+	for _, family := range families {
+		if family.GetName() != "auth_server_evaluator_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			gotLabels := map[string]string{}
+			for _, label := range metric.GetLabel() {
+				gotLabels[label.GetName()] = label.GetValue()
+			}
+			matched := true
+			for name, value := range wantLabels {
+				if gotLabels[name] != value {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				total += metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return total
 }
 
 func assertIdentityClaims(t *testing.T, header string, want map[string]any) {

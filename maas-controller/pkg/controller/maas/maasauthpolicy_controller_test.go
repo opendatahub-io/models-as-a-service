@@ -2047,25 +2047,33 @@ func TestMaaSAuthPolicyReconciler_IdentityHeadersUpstream(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Error checking headers: %v", err)
 		}
-		for header, field := range map[string]string{
-			"x-llm-d-inference-objective":     "objective",
-			"x-gateway-inference-objective":   "objective",
-			"x-llm-d-inference-fairness-id":   "fairnessId",
-			"x-gateway-inference-fairness-id": "fairnessId",
+		for _, tc := range []struct {
+			header string
+			want   string
+			why    string
+		}{
+			{"x-llm-d-inference-objective", subscriptionInfoFieldExpr("objective"), "objective"},
+			{"x-gateway-inference-objective", subscriptionInfoFieldExpr("objective"), "objective"},
+			{"x-llm-d-inference-fairness-id", subscriptionInfoFieldOrFallbackExpr("fairnessId", "unattributed"), "fairnessId with unattributed fallback"},
+			{"x-gateway-inference-fairness-id", subscriptionInfoFieldOrFallbackExpr("fairnessId", "unattributed"), "fairnessId with unattributed fallback"},
+			{"x-llm-d-inference-priority-class", subscriptionInfoPriorityClassExpr(), "rollout-compatible priorityClass"},
+			{"x-maas-identity-resolution-outcome", subscriptionInfoIdentityResolutionOutcomeExpr(), "rollout-compatible identity resolution outcome"},
 		} {
-			cfg, ok := headers[header].(map[string]any)
+			cfg, ok := headers[tc.header].(map[string]any)
 			if !ok {
-				t.Errorf("header %q missing from response.success.headers", header)
+				t.Errorf("header %q missing from response.success.headers", tc.header)
 				continue
 			}
-			if _, hasKey := cfg["key"]; hasKey {
-				t.Errorf("header %q must not override its lowercase name with key %v", header, cfg["key"])
+			if tc.header != "x-maas-identity-resolution-outcome" {
+				if _, hasKey := cfg["key"]; hasKey {
+					t.Errorf("header %q must not override its lowercase name with key %v", tc.header, cfg["key"])
+				}
 			}
 			if _, hasWhen := cfg["when"]; hasWhen {
-				t.Errorf("header %q must apply to every authorized request, got when %v", header, cfg["when"])
+				t.Errorf("header %q must apply to every authorized request, got when %v", tc.header, cfg["when"])
 			}
-			if expr, _, _ := unstructured.NestedString(cfg, "plain", "expression"); expr != subscriptionInfoFieldExpr(field) {
-				t.Errorf("header %q plain.expression = %q, want the subscription-info %s expression", header, expr, field)
+			if expr, _, _ := unstructured.NestedString(cfg, "plain", "expression"); expr != tc.want {
+				t.Errorf("header %q plain.expression = %q, want the %s expression", tc.header, expr, tc.why)
 			}
 		}
 	})
