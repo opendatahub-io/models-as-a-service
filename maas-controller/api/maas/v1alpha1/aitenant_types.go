@@ -26,6 +26,14 @@ const (
 
 	// AITenantConditionReady indicates whether the tenant bootstrap resources are reconciled.1
 	AITenantConditionReady = "Ready"
+
+	// AITenantConditionGatewayClaimed reports whether this tenant holds the
+	// exclusive claim on the Gateway in status.gatewayRef. It is False only when
+	// another tenant holds the claim, and Unknown when the last pass did not
+	// settle it. Treat a missing or stale observation as Unknown. Ready and
+	// phase do not depend on it. Reason identifiers (Claimed,
+	// ClaimedByAnotherTenant, ClaimPending, GetFailed, Unknown) are stable.
+	AITenantConditionGatewayClaimed = "GatewayClaimed"
 )
 
 // +kubebuilder:object:root=true
@@ -167,7 +175,8 @@ type AITenantStatus struct {
 	// +kubebuilder:validation:Optional
 	TenantNamespace string `json:"tenantNamespace,omitempty"`
 
-	// GatewayRef is the resolved existing Gateway reference.
+	// GatewayRef is the Gateway this tenant asks for. It may not exist, or
+	// another tenant may hold it. Check the GatewayClaimed condition.
 	// +kubebuilder:validation:Optional
 	GatewayRef TenantGatewayRef `json:"gatewayRef,omitempty"`
 
