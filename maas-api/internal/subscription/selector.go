@@ -28,6 +28,15 @@ const (
 	PhaseFailed   = "Failed"
 )
 
+// MaaSModelRef spec.modelRef.kind values.
+// modelRefLLMISvcLegacy is the pre-rename spelling; objects created before the
+// rename keep it, and the controller still registers a handler for it.
+const (
+	modelRefLLMISvc       = "LLMInferenceService"
+	modelRefLLMISvcLegacy = "llmisvc"
+	modelRefExternalModel = "ExternalModel"
+)
+
 // Lister provides access to MaaSSubscription resources from an informer cache.
 type Lister interface {
 	List() ([]*unstructured.Unstructured, error)
@@ -167,13 +176,13 @@ func resolveModelRequest(index map[string]*unstructured.Unstructured, client str
 		}
 		kind, _, _ := unstructured.NestedString(u.Object, "spec", "modelRef", "kind")
 		switch kind {
-		case "LLMInferenceService":
+		case modelRefLLMISvc, modelRefLLMISvcLegacy:
 			name, _, _ := unstructured.NestedString(u.Object, "spec", "modelRef", "name")
 			if name == service {
 				tenant, _, _ := unstructured.NestedString(u.Object, "status", "resolvedTenantRef")
 				req.serviceRefs[key] = tenant
 			}
-		case "ExternalModel":
+		case modelRefExternalModel:
 			// An external route can claim the same path even when the
 			// subscription does not include its ref. The cache spans tenants.
 			if alias == service {
@@ -959,9 +968,9 @@ func (s *Selector) enrichModelRefs(refs []ModelRefInfo, index map[string]*unstru
 			}
 			kind, _, _ := unstructured.NestedString(u.Object, "spec", "modelRef", "kind")
 			switch kind {
-			case "ExternalModel":
+			case modelRefExternalModel:
 				refs[i].Source = "external"
-			case "LLMInferenceService":
+			case modelRefLLMISvc, modelRefLLMISvcLegacy:
 				refs[i].Source = "internal"
 			}
 			if alias, ok, _ := unstructured.NestedString(u.Object, "status", "resolvedModelAlias"); ok && alias != "" {
