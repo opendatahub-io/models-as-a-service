@@ -29,3 +29,14 @@ patches:
       - op: replace
         path: /spec/host
         value: payload-pre-processing.openshift-ingress.svc.cluster.local
+      # payload-pre-processing runs a single replica and is fail-open, so there is
+      # no sibling to protect: eject the dead host on the first failure instead of
+      # the third, and allow the only endpoint to be ejected at all. A refused
+      # pre-processor then fails open after a few requests rather than a few
+      # hundred.
+      - op: replace
+        path: /spec/trafficPolicy/outlierDetection/consecutiveLocalOriginFailures
+        value: 1
+      - op: replace
+        path: /spec/trafficPolicy/outlierDetection/maxEjectionPercent
+        value: 100

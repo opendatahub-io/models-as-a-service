@@ -64,7 +64,9 @@ log = logging.getLogger(__name__)
 
 pytestmark = pytest.mark.xdist_group("tenant_ipp_ext_compat")
 
-DEFAULT_BACKEND_SWITCH_TIMEOUT = int(os.environ.get("E2E_TENANT_BACKEND_SWITCH_TIMEOUT", "420"))
+# The switch to Praxis hands over without a gap (RHAI-48850): the default Deployment stays IPP
+# until a Praxis standby has taken the gateway and IPP has drained for 2 minutes.
+DEFAULT_BACKEND_SWITCH_TIMEOUT = int(os.environ.get("E2E_TENANT_BACKEND_SWITCH_TIMEOUT", "600"))
 
 
 def _serve_in_tenant(resources: TenantExternalModelResources, case: dict, model: dict) -> dict:

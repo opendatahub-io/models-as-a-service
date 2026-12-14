@@ -184,6 +184,10 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return *result, err
 	}
 
+	// The Batch API routes get their creation limit whatever the state of the platform
+	// workloads, so this runs before the platform reconcile can return early.
+	batchLimitWarning := r.ensureBatchCreationLimits(ctx, log, &tenant, platformContext.GatewayRef, mcfg)
+
 	// Run platform reconciliation
 	storedIPP := storedIPPResponseModesCondition(&tenant)
 	runRes, result, err := r.reconcilePlatform(ctx, log, &tenant, platformContext, mcfg, storedIPP)
@@ -200,13 +204,27 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Aggregate all warnings and set Degraded condition once
-	r.aggregateWarningsAndSetDegraded(&tenant, prereqReport, runRes, usageLogsWarning)
+	r.aggregateWarningsAndSetDegraded(&tenant, prereqReport, runRes, usageLogsWarning, batchLimitWarning)
 
 	// Cleanup legacy resources
 	r.attemptLegacyCleanup(ctx, log)
 
 	// Set final status
-	return r.setFinalStatus(ctx, &tenant, storedIPP)
+	final, err := r.setFinalStatus(ctx, &tenant, storedIPP)
+	if err != nil {
+		// The error brings the retry: controller-runtime ignores a requeue delay returned with it.
+		return ctrl.Result{}, err
+	}
+	return requeueNoLaterThan(final, runRes.RetryAfter), nil
+}
+
+// requeueNoLaterThan shortens the requeue to retryAfter when the platform run asked to come
+// back sooner; zero asks for nothing.
+func requeueNoLaterThan(result ctrl.Result, retryAfter time.Duration) ctrl.Result {
+	if retryAfter > 0 && (result.RequeueAfter == 0 || retryAfter < result.RequeueAfter) {
+		result.RequeueAfter = retryAfter
+	}
+	return result
 }
 
 func (r *TenantReconciler) handleDeletion(ctx context.Context, log logr.Logger, tenant *maasv1alpha1.MaasTenantConfig) (ctrl.Result, error) {
@@ -454,7 +472,7 @@ func (r *TenantReconciler) reconcilePlatform(
 			return nil, nil, err
 		}
 		r.recordIPPResponseModesTransition(tenant, storedIPP)
-		res := ctrl.Result{RequeueAfter: 20 * time.Second}
+		res := requeueNoLaterThan(ctrl.Result{RequeueAfter: 20 * time.Second}, runRes.RetryAfter)
 		return nil, &res, nil
 	}
 
@@ -466,12 +484,14 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 	prereqReport tenantreconcile.PrerequisiteReport,
 	runRes *tenantreconcile.RunResult,
 	usageLogsWarning string,
+	batchLimitWarning string,
 ) {
 	var allWarnings []string
 	hasPrereqWarnings := len(prereqReport.Warnings) > 0
 	hasPlatformWarnings := runRes != nil && len(runRes.Warnings) > 0
 	hasKuadrantWarning := runRes != nil && runRes.KuadrantDetectionWarning != ""
 	hasUsageLogsWarning := usageLogsWarning != ""
+	hasBatchLimitWarning := batchLimitWarning != ""
 
 	if hasPrereqWarnings {
 		allWarnings = append(allWarnings, prereqReport.Warnings...)
@@ -484,6 +504,9 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 	}
 	if hasUsageLogsWarning {
 		allWarnings = append(allWarnings, usageLogsWarning)
+	}
+	if hasBatchLimitWarning {
+		allWarnings = append(allWarnings, batchLimitWarning)
 	}
 
 	if len(allWarnings) > 0 {
@@ -500,6 +523,9 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 		if hasUsageLogsWarning {
 			warningKinds++
 		}
+		if hasBatchLimitWarning {
+			warningKinds++
+		}
 
 		var reason string
 		switch {
@@ -511,8 +537,10 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 			reason = "InvalidReplicaAnnotation"
 		case hasKuadrantWarning:
 			reason = "KuadrantDetectionUnverified"
-		default:
+		case hasUsageLogsWarning:
 			reason = "UsageLoggingNotProvided"
+		default:
+			reason = "BatchCreationLimitNotApplied"
 		}
 		setTenantCondition(tenant, tenantreconcile.ConditionTypeDegraded, metav1.ConditionTrue,
 			reason, strings.Join(allWarnings, "; "))
@@ -871,7 +899,7 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 		log.Info("Deleted tenant resource", "gvk", res.gvk.Kind, "name", res.name, "namespace", res.namespace)
 	}
 
-	return nil
+	return r.deleteBatchCreationLimits(ctx, log, tenant, nil)
 }
 
 // cleanupMaaSSubscriptions deletes all MaaSSubscription CRs in the tenant namespace.

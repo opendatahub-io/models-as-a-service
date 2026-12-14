@@ -1,6 +1,11 @@
 - op: replace
   path: /metadata/name
   value: payload-pre-processing
+# The base runs two replicas so payload-processing can reject a dead endpoint and
+# still serve. This filter is fail-open and lightweight, so it keeps one.
+- op: replace
+  path: /spec/replicas
+  value: 1
 - op: replace
   path: /spec/selector/matchLabels/app
   value: payload-pre-processing

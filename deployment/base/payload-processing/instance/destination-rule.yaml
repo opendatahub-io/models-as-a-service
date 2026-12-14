@@ -9,3 +9,30 @@ spec:
     tls:
       mode: SIMPLE
       insecureSkipVerify: true
+    # Eject an unreachable payload-processing endpoint from the gateway's load
+    # balancing pool instead of letting ext_proc calls keep failing against it.
+    #
+    # Without this, an abruptly terminated pod (OOMKill, node failure without
+    # drain) stays in the endpoint list until kubelet removes it, and every
+    # inference request through the gateway fails with HTTP 500
+    # (ext_proc_error_gRPC_error_14) for that window. Failures are counted as
+    # local-origin because a dead gRPC endpoint produces no HTTP response.
+    #
+    # payload-processing is fail-closed, so ejection is capped at 50%: with two
+    # replicas at most one is ejected, and the other keeps serving.
+    #
+    # Envoy skips an ejection that would push the ejected share above
+    # maxEjectionPercent (see ejectHost() in outlier_detection_impl.cc), and
+    # always_eject_one_host is not exposed through Istio. A single-replica
+    # deployment therefore ejects nothing and this policy has no effect; the
+    # base deployment runs two replicas for that reason.
+    #
+    # payload-pre-processing shares this manifest but overrides the values: it is
+    # fail-open and wants the dead host out on the first failure.
+    outlierDetection:
+      splitExternalLocalOriginErrors: true
+      consecutiveLocalOriginFailures: 3
+      consecutive5xxErrors: 5
+      interval: 5s
+      baseEjectionTime: 10s
+      maxEjectionPercent: 50

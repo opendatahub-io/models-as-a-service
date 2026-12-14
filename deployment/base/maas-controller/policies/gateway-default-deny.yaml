@@ -4,9 +4,15 @@
 #
 # The when predicate below excludes /maas-api and the specific /v1/*
 # management endpoints (/v1/models, /v1/subscriptions, /v1/api-keys, /v1/me)
-# plus the consumer portal UI paths (/maas-portal, /oauth2), so
+# plus the consumer portal UI paths (/maas-portal, /oauth2) and the Batch API
+# paths that batch-gateway serves (/v1/batches, /v1/files), so
 # this deny applies to all other paths, including model inference paths
 # (e.g. /llm/..., /production/..., /v1/chat/completions via body-routing).
+#
+# Batch API calls manage jobs and files and consume no tokens themselves.
+# The two Batch API exemptions match request.url_path, the path without the
+# query string, and stop at a path segment, like the PathPrefix match of the
+# batch HTTPRoute, so /v1/filesystem stays denied.
 #
 # The PRIMARY default deny is maas-gateway-auth (AuthPolicy), which
 # returns 401/403 for unconfigured models. This TRLP is a defense-in-depth layer:
@@ -37,7 +43,7 @@ spec:
     limits:
       deny-all-by-default:
         when:
-          - predicate: '!request.path.startsWith("/maas-api") && !request.path.startsWith("/v1/models") && !request.path.startsWith("/v1/subscriptions") && !request.path.startsWith("/v1/api-keys") && !(request.path == "/v1/me") && !request.path.startsWith("/maas-portal") && !request.path.startsWith("/oauth2")'
+          - predicate: '!request.path.startsWith("/maas-api") && !request.path.startsWith("/v1/models") && !request.path.startsWith("/v1/subscriptions") && !request.path.startsWith("/v1/api-keys") && !(request.path == "/v1/me") && !request.path.startsWith("/maas-portal") && !request.path.startsWith("/oauth2") && !(request.url_path == "/v1/batches" || request.url_path.startsWith("/v1/batches/")) && !(request.url_path == "/v1/files" || request.url_path.startsWith("/v1/files/"))'
         rates:
           - limit: 0
             window: 1m
