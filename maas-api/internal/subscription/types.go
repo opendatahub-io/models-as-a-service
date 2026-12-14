@@ -13,6 +13,17 @@ const (
 	// PurposeSubscriptionAdmin requests a distinct organization-admin decision.
 	// It must never fall back to inference selection or reuse accessAllowed.
 	PurposeSubscriptionAdmin = "subscription-admin"
+	// InferencePriorityClassCritical preserves existing request behavior.
+	InferencePriorityClassCritical = "critical"
+	// InferencePriorityClassSheddable identifies traffic that may wait behind
+	// or be shed before critical traffic.
+	InferencePriorityClassSheddable = "sheddable"
+	// IdentityResolutionOutcomeSubscription means a MaaSSubscription supplied
+	// the authoritative inference identity.
+	IdentityResolutionOutcomeSubscription = "subscription"
+	// IdentityResolutionOutcomeUnattributed is the RHAIRFE-2710 fallback used
+	// only when an explicitly allowlisted route permits unmapped traffic.
+	IdentityResolutionOutcomeUnattributed = "unattributed"
 )
 
 // SelectRequest contains the user information for subscription selection.
@@ -79,6 +90,11 @@ type SelectResponse struct {
 	Objective string `json:"objective,omitempty"`
 	// FairnessID is the tenant name. AuthPolicy injects it as the llm-d fairness ID header.
 	FairnessID string `json:"fairnessId,omitempty"`
+	// PriorityClass is the authoritative llm-d request class for this subscription.
+	PriorityClass string `json:"priorityClass,omitempty"`
+	// IdentityResolutionOutcome reports whether identity came from a subscription
+	// or the unattributed fallback. It is telemetry only and never authorizes access.
+	IdentityResolutionOutcome string `json:"identityResolutionOutcome,omitempty"`
 	// SelectedGuardrailChecks is the sparse set of effective guardrail check IDs.
 	// When a guardrail resolver is configured, a successful model selection returns
 	// a non-nil map, including when no guardrail checks apply.
