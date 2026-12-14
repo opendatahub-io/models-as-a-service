@@ -18,8 +18,10 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -176,7 +178,7 @@ func (h *externalModelHandler) ReconcileRoute(ctx context.Context, log logr.Logg
 	// acceptedRouteParents or routeRejections: the HTTPRoute watch drops every other
 	// status write.
 	if gatewayFound {
-		gatewayAccepted = acceptedRouteParents(route).Has(types.NamespacedName{Name: expectedGatewayName, Namespace: expectedGatewayNamespace})
+		gatewayAccepted = servingRouteParents(route).Has(types.NamespacedName{Name: expectedGatewayName, Namespace: expectedGatewayNamespace})
 	}
 
 	var hostnames []string
@@ -194,7 +196,8 @@ func (h *externalModelHandler) ReconcileRoute(ctx context.Context, log logr.Logg
 	}
 
 	if !gatewayAccepted {
-		if rejected, ok := routeRejections(route)[types.NamespacedName{Name: expectedGatewayName, Namespace: expectedGatewayNamespace}]; ok {
+		gatewayKey := types.NamespacedName{Name: expectedGatewayName, Namespace: expectedGatewayNamespace}
+		if rejected, ok := routeRejections(route)[gatewayKey]; ok {
 			log = log.WithValues("gatewayReason", rejected.Reason, "gatewayMessage", rejected.Message)
 			message := fmt.Sprintf("Gateway %s/%s has not accepted HTTPRoute %s/%s (%s)",
 				expectedGatewayNamespace, expectedGatewayName, routeNS, routeName, rejected.Reason)
@@ -203,9 +206,23 @@ func (h *externalModelHandler) ReconcileRoute(ctx context.Context, log logr.Logg
 			}
 			h.notReadyReason = maasv1alpha1.ReasonNotAccepted
 			h.notReadyMessage = truncateConditionMessage(message)
+		} else {
+			notServingMessage := "acceptance or route resolution is pending"
+			for _, parent := range route.Status.Parents {
+				if routeParentGateway(route, parent.ParentRef) == gatewayKey {
+					notServingMessage = routeParentNotServingMessage(parent, route.Generation)
+					break
+				}
+			}
+			h.notReadyReason = maasv1alpha1.ReasonBackendNotReady
+			h.notReadyMessage = truncateConditionMessage(fmt.Sprintf(
+				"Gateway %s/%s has not made HTTPRoute %s/%s ready; %s",
+				expectedGatewayNamespace, expectedGatewayName, routeNS, routeName, notServingMessage,
+			))
 		}
-		log.Info("HTTPRoute references correct gateway but the gateway has not accepted it",
-			"routeName", routeName, "namespace", routeNS, "model", model.Name)
+		log.V(1).Info("HTTPRoute references correct gateway but the gateway has not made it ready",
+			"routeName", routeName, "routeNamespace", routeNS, "model", model.Name,
+			"gateway", fmt.Sprintf("%s/%s", expectedGatewayNamespace, expectedGatewayName))
 		model.Status.HTTPRouteName = routeName
 		model.Status.HTTPRouteNamespace = routeNS
 		// Clear what an earlier acceptance set: Status treats a gateway name as ready.
@@ -222,7 +239,7 @@ func (h *externalModelHandler) ReconcileRoute(ctx context.Context, log logr.Logg
 	model.Status.HTTPRouteHostnames = hostnames
 
 	log.Info("HTTPRoute validated for ExternalModel",
-		"routeName", routeName, "namespace", routeNS, "model", model.Name,
+		"routeName", routeName, "routeNamespace", routeNS, "model", model.Name,
 		"externalModel", externalModelName, "provider", providerInfo,
 		"gateway", fmt.Sprintf("%s/%s", gatewayNamespace, gatewayName), "hostnames", hostnames)
 
@@ -243,6 +260,81 @@ func acceptedRouteParents(route *gatewayapiv1.HTTPRoute) sets.Set[types.Namespac
 		accepted.Insert(routeParentGateway(route, parent.ParentRef))
 	}
 	return accepted
+}
+
+func servingRouteParents(route *gatewayapiv1.HTTPRoute) sets.Set[types.NamespacedName] {
+	serving := sets.New[types.NamespacedName]()
+	for _, parent := range route.Status.Parents {
+		if routeParentServing(parent, route.Generation) {
+			serving.Insert(routeParentGateway(route, parent.ParentRef))
+		}
+	}
+	return serving
+}
+
+func routeParentServing(parent gatewayapiv1.RouteParentStatus, routeGeneration int64) bool {
+	accepted := apimeta.FindStatusCondition(parent.Conditions, string(gatewayapiv1.RouteConditionAccepted))
+	if accepted == nil || accepted.Status != metav1.ConditionTrue || !routeConditionCurrent(accepted, routeGeneration) {
+		return false
+	}
+	resolvedRefs := apimeta.FindStatusCondition(parent.Conditions, string(gatewayapiv1.RouteConditionResolvedRefs))
+	if resolvedRefs == nil || resolvedRefs.Status != metav1.ConditionTrue ||
+		!routeConditionCurrent(resolvedRefs, routeGeneration) {
+		return false
+	}
+	programmed := apimeta.FindStatusCondition(parent.Conditions, routeConditionProgrammed)
+	return programmed == nil ||
+		(programmed.Status == metav1.ConditionTrue && routeConditionCurrent(programmed, routeGeneration))
+}
+
+func routeConditionCurrent(condition *metav1.Condition, routeGeneration int64) bool {
+	return routeGeneration == 0 || condition.ObservedGeneration == 0 || condition.ObservedGeneration == routeGeneration
+}
+
+func routeParentNotServingMessage(parent gatewayapiv1.RouteParentStatus, routeGeneration int64) string {
+	accepted := apimeta.FindStatusCondition(parent.Conditions, string(gatewayapiv1.RouteConditionAccepted))
+	if accepted == nil || accepted.Status != metav1.ConditionTrue {
+		return routeConditionNotServingMessage("acceptance", accepted)
+	}
+	if !routeConditionCurrent(accepted, routeGeneration) {
+		return staleRouteConditionMessage("acceptance", accepted, routeGeneration)
+	}
+	resolvedRefs := apimeta.FindStatusCondition(parent.Conditions, string(gatewayapiv1.RouteConditionResolvedRefs))
+	if resolvedRefs == nil || resolvedRefs.Status != metav1.ConditionTrue {
+		return routeConditionNotServingMessage("route reference resolution", resolvedRefs)
+	}
+	if !routeConditionCurrent(resolvedRefs, routeGeneration) {
+		return staleRouteConditionMessage("route references", resolvedRefs, routeGeneration)
+	}
+	programmed := apimeta.FindStatusCondition(parent.Conditions, routeConditionProgrammed)
+	if programmed != nil && programmed.Status != metav1.ConditionTrue {
+		return routeConditionNotServingMessage("route programming", programmed)
+	}
+	if programmed != nil && !routeConditionCurrent(programmed, routeGeneration) {
+		return staleRouteConditionMessage("the route", programmed, routeGeneration)
+	}
+	return "acceptance or route resolution is pending"
+}
+
+func routeConditionNotServingMessage(subject string, condition *metav1.Condition) string {
+	if condition == nil {
+		return subject + " condition is missing"
+	}
+	detail := fmt.Sprintf("%s is %s", subject, strings.ToLower(string(condition.Status)))
+	if condition.Reason != "" {
+		detail += " (" + condition.Reason
+		if condition.Message != "" {
+			detail += ": " + condition.Message
+		}
+		detail += ")"
+	}
+	return detail
+}
+
+func staleRouteConditionMessage(subject string, condition *metav1.Condition, routeGeneration int64) string {
+	return fmt.Sprintf(
+		"%s status is stale (observed generation %d, current generation %d)",
+		subject, condition.ObservedGeneration, routeGeneration)
 }
 
 // routeRejection is the reason and message of a gateway's Accepted=False condition.
@@ -366,11 +458,16 @@ func clearRouteStatus(model *maasv1alpha1.MaaSModelRef) {
 // ExternalModel is considered ready once the HTTPRoute is validated (no backend readiness probe).
 func (h *externalModelHandler) Status(ctx context.Context, log logr.Logger, model *maasv1alpha1.MaaSModelRef) (endpoint string, ready bool, err error) {
 	if model.Status.HTTPRouteName == "" || model.Status.HTTPRouteGatewayName == "" {
+		markOpenShiftRouteLookupNotEvaluated(
+			model, "OpenShift Route lookup was not evaluated: the HTTPRoute is not ready")
 		return "", false, nil
 	}
 
 	endpoint, err = h.GetModelEndpoint(ctx, log, model)
 	if err != nil {
+		if errors.Is(err, errOpenShiftRouteLookup) {
+			return "", true, err
+		}
 		return "", false, err
 	}
 
@@ -388,36 +485,45 @@ func (h *externalModelHandler) NotReadyReason() (maasv1alpha1.ConditionReason, s
 // Path-based HTTPRoute rules remain for backward-compatible clients.
 func (h *externalModelHandler) GetModelEndpoint(ctx context.Context, log logr.Logger, model *maasv1alpha1.MaaSModelRef) (string, error) {
 	extModelName := model.Spec.ModelRef.Name
+	gatewayName := model.Status.HTTPRouteGatewayName
+	gatewayNS := model.Status.HTTPRouteGatewayNamespace
+
 	if len(model.Status.HTTPRouteHostnames) > 0 {
+		markOpenShiftRouteLookupNotApplicable(
+			model, "OpenShift Route lookup is not applicable: the HTTPRoute hostname is used directly")
 		return fmt.Sprintf("https://%s", model.Status.HTTPRouteHostnames[0]), nil
 	}
 
-	// Status calls this only once ReconcileRoute has validated the route against this gateway.
-	gatewayName := model.Status.HTTPRouteGatewayName
-	gatewayNS := model.Status.HTTPRouteGatewayNamespace
 	gateway := &gatewayapiv1.Gateway{}
 	key := client.ObjectKey{Name: gatewayName, Namespace: gatewayNS}
 	if err := h.r.Get(ctx, key, gateway); err != nil {
+		markOpenShiftRouteLookupNotEvaluated(
+			model, "OpenShift Route lookup was not evaluated: the Gateway is unavailable")
 		return "", fmt.Errorf("failed to get gateway %s/%s: %w", gatewayNS, gatewayName, err)
 	}
 
 	for _, listener := range gateway.Spec.Listeners {
 		if listener.Hostname != nil {
-			return fmt.Sprintf("https://%s", string(*listener.Hostname)), nil
+			return h.r.withOpenShiftRouteFallback(
+				ctx, log, model, fmt.Sprintf("https://%s", string(*listener.Hostname)), gatewayName, gatewayNS)
 		}
 	}
 
 	for _, addr := range gateway.Status.Addresses {
 		if addr.Type != nil && *addr.Type == gatewayapiv1.HostnameAddressType {
-			return fmt.Sprintf("https://%s", addr.Value), nil
+			return h.r.withOpenShiftRouteFallback(
+				ctx, log, model, fmt.Sprintf("https://%s", addr.Value), gatewayName, gatewayNS)
 		}
 	}
 	if len(gateway.Status.Addresses) > 0 {
 		log.Info("Using IP-based gateway address; TLS hostname verification may fail",
 			"address", gateway.Status.Addresses[0].Value, "model", extModelName)
-		return fmt.Sprintf("https://%s", gateway.Status.Addresses[0].Value), nil
+		return h.r.withOpenShiftRouteFallback(
+			ctx, log, model, fmt.Sprintf("https://%s", gateway.Status.Addresses[0].Value), gatewayName, gatewayNS)
 	}
 
+	markOpenShiftRouteLookupNotEvaluated(
+		model, "OpenShift Route lookup was not evaluated: the Gateway has no hostname or addresses")
 	return "", fmt.Errorf("unable to determine endpoint: gateway %s/%s has no hostname or addresses", gatewayNS, gatewayName)
 }
 

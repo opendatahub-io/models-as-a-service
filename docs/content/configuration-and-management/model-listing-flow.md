@@ -190,10 +190,8 @@ The controller populates `status.endpoint` and `status.phase` during reconciliat
 |-------|---------|
 | **Pending** | Model exists but HTTPRoute or backend is not ready |
 | **Ready** | Model is ready for inference |
+| **Unhealthy** | Model is governed but has no endpoint: the backend is not ready, or the Gateway's OpenShift Route lookup failed |
 | **Failed** | Reconciliation failed (unknown `kind`, backend error, or unsupported) |
-
-!!! note "Unhealthy phase defined but unused"
-    The CRD enum includes `Unhealthy`, but the controller currently only sets `Pending`, `Ready`, or `Failed`.
 
 See [MaaSModelRef CRD reference](../reference/crds/maas-model-ref.md) for complete status field documentation.
 
