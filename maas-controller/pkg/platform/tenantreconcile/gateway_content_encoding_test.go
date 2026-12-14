@@ -24,9 +24,11 @@ import (
 )
 
 const (
-	envoyCompressorFilter   = "envoy.filters.http.compressor"
-	envoyDecompressorFilter = "envoy.filters.http.decompressor"
-	envoyRouterFilter       = "envoy.filters.http.router"
+	envoyPreAuthFilter       = "envoy.filters.http.header_to_metadata.request-id"
+	envoyCompressorFilter    = "envoy.filters.http.compressor"
+	envoyDecompressorFilter  = "envoy.filters.http.decompressor"
+	envoyIdentityStripFilter = "envoy.filters.http.header_to_metadata.llm-d-identity"
+	envoyRouterFilter        = "envoy.filters.http.router"
 )
 
 func TestGatewayContentEncodingEnvoyFilterName(t *testing.T) {
@@ -152,7 +154,68 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			patches, found, err := unstructured.NestedSlice(filter.Object, "spec", "configPatches")
 			require.NoError(t, err)
 			require.True(t, found)
-			require.Len(t, patches, 2)
+			require.Len(t, patches, 4)
+
+			var filterNames []string
+			for _, patchValue := range patches {
+				patch, ok := patchValue.(map[string]any)
+				require.True(t, ok, "config patch is not an object")
+				name, _, err := unstructured.NestedString(patch, "patch", "value", "name")
+				require.NoError(t, err)
+				filterNames = append(filterNames, name)
+			}
+			assert.Equal(t, []string{
+				envoyPreAuthFilter,
+				envoyCompressorFilter,
+				envoyDecompressorFilter,
+				envoyIdentityStripFilter,
+			}, filterNames)
+
+			// Although this pre-auth patch is declared first, its INSERT_FIRST operation is
+			// followed by the compressor's INSERT_FIRST, leaving compressor -> pre-auth.
+			preAuth := requireHTTPFilterPatch(t, patches, envoyPreAuthFilter)
+			assert.Equal(t, "INSERT_FIRST", nestedString(t, preAuth, "patch", "operation"))
+			_, preAuthAnchor, err := unstructured.NestedMap(
+				preAuth, "match", "listener", "filterChain", "filter", "subFilter")
+			require.NoError(t, err)
+			assert.False(t, preAuthAnchor, "pre-auth normalization must not depend on another filter's name")
+			preAuthRules, found, err := unstructured.NestedSlice(
+				preAuth, "patch", "value", "typed_config", "request_rules")
+			require.NoError(t, err)
+			require.True(t, found)
+			requestIDRule, ok := preAuthRules[0].(map[string]any)
+			require.True(t, ok, "request-ID rule is not an object")
+			assert.Equal(t, "X-Request-ID", nestedString(t, requestIDRule, "header"))
+			assert.Equal(t, `^([A-Za-z0-9._-]{1,128})(,.*)?$`, nestedString(
+				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "regex"))
+			assert.Equal(t, `\1`, nestedString(
+				t, requestIDRule, "on_header_present", "regex_value_rewrite", "substitution"))
+			preAuthRemovedHeaders := map[string]bool{}
+			for _, ruleValue := range preAuthRules[1:] {
+				rule, ok := ruleValue.(map[string]any)
+				require.True(t, ok, "pre-auth request rule is not an object")
+				header, _, err := unstructured.NestedString(rule, "header")
+				require.NoError(t, err)
+				remove, found, err := unstructured.NestedBool(rule, "remove")
+				require.NoError(t, err)
+				require.True(t, found, "pre-auth rule %s has no remove setting", header)
+				preAuthRemovedHeaders[header] = remove
+			}
+			for _, header := range []string{
+				"X-LLM-D-Inference-Priority-Class",
+				"X-Gateway-Inference-Fairness-Id",
+				"X-LLM-D-Inference-Fairness-Id",
+				"X-MaaS-Identity-Resolution-Outcome",
+				"X-MaaS-Group",
+				"X-MaaS-KeyName",
+				"X-MaaS-Cost-Center",
+				"X-MaaS-Username",
+				"X-MaaS-Organization-Id",
+			} {
+				assert.True(t, preAuthRemovedHeaders[header], "pre-auth filter does not remove %s", header)
+			}
+			assert.NotContains(t, preAuthRemovedHeaders, "X-MaaS-Subscription",
+				"token requests must retain their explicit subscription selector")
 
 			// The compressor goes first in the chain, so it is the last filter to see a
 			// response. It must not be anchored on a filter whose name another component owns.
@@ -193,6 +256,38 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			// Request bodies stay as the client sent them.
 			assert.False(t, nestedBool(t, decompressor,
 				"patch", "value", "typed_config", "request_direction_config", "common_config", "enabled", "default_value"))
+
+			// The identity strip runs after the EPP and immediately before the router,
+			// so tenant identity reaches llm-d but not the selected provider.
+			identityStrip := requireHTTPFilterPatch(t, patches, envoyIdentityStripFilter)
+			assert.Equal(t, "INSERT_BEFORE", nestedString(t, identityStrip, "patch", "operation"))
+			assert.Equal(t, envoyRouterFilter,
+				nestedString(t, identityStrip, "match", "listener", "filterChain", "filter", "subFilter", "name"))
+			rules, found, err := unstructured.NestedSlice(
+				identityStrip, "patch", "value", "typed_config", "request_rules")
+			require.NoError(t, err)
+			require.True(t, found)
+			removedHeaders := map[string]bool{}
+			for _, ruleValue := range rules {
+				rule, ok := ruleValue.(map[string]any)
+				require.True(t, ok, "identity strip request rule is not an object")
+				header, _, err := unstructured.NestedString(rule, "header")
+				require.NoError(t, err)
+				remove, found, err := unstructured.NestedBool(rule, "remove")
+				require.NoError(t, err)
+				require.True(t, found, "identity strip rule %s has no remove setting", header)
+				removedHeaders[header] = remove
+			}
+			for _, header := range []string{
+				"X-LLM-D-Inference-Objective",
+				"X-Gateway-Inference-Objective",
+				"X-LLM-D-Inference-Fairness-Id",
+				"X-Gateway-Inference-Fairness-Id",
+				"X-LLM-D-Inference-Priority-Class",
+				"X-MaaS-Identity-Resolution-Outcome",
+			} {
+				assert.True(t, removedHeaders[header], "identity strip does not remove %s", header)
+			}
 		})
 	}
 }
