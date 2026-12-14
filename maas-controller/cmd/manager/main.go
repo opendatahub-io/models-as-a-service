@@ -1320,6 +1320,7 @@ func main() {
 		TenantNamespace:                 maasSubscriptionNamespace,
 		GatewayName:                     gatewayName,
 		GatewayNamespace:                gatewayNamespace,
+		AITenantNamespace:               aitenantNamespace,
 		ClusterAudience:                 clusterAudience,
 		MetadataCacheTTL:                metadataCacheTTL,
 		AuthzCacheTTL:                   authzCacheTTL,

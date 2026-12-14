@@ -19,7 +19,6 @@ package maas
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -381,7 +380,7 @@ func TestMaaSAuthPolicyReconciler_UnmanagedGatewayPolicyDoesNotAuthorizeCutover(
 		GatewayName:      gatewayName,
 	}
 
-	ready, message, err := r.gatewayAuthPolicyReady(context.Background(), gatewayNS, gatewayName)
+	_, ready, message, err := r.gatewayAuthPolicyReady(context.Background(), gatewayNS, gatewayName)
 	if err != nil {
 		t.Fatalf("gatewayAuthPolicyReady: %v", err)
 	}
@@ -1187,10 +1186,7 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDefersLegacyCutover(t *
 			Subjects:  maasv1alpha1.SubjectSpec{Groups: []maasv1alpha1.GroupReference{{Name: "system:authenticated"}}},
 		},
 	}
-	legacyModelPolicy := &unstructured.Unstructured{}
-	legacyModelPolicy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
-	legacyModelPolicy.SetName(fmt.Sprintf("maas-auth-%s", modelName))
-	legacyModelPolicy.SetNamespace(modelNamespace)
+	legacyModelPolicy := newPreexistingAuthPolicy("maas-auth-"+modelName, modelNamespace, modelName, nil)
 
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -3881,7 +3877,7 @@ func TestMaaSAuthPolicyReconciler_RequeuesUntilEnforcedAfterUpdate(t *testing.T)
 	// Step 2: Set Accepted=True but Enforced=False → still requeues.
 	_ = unstructured.SetNestedSlice(gwAP.Object, []any{
 		map[string]any{"type": "Accepted", "status": "True"},
-		map[string]any{"type": "Enforced", "status": "False"},
+		map[string]any{"type": "Enforced", "status": "False", "reason": "Unknown", "lastTransitionTime": time.Now().UTC().Format(time.RFC3339)},
 	}, "status", "conditions")
 	_ = unstructured.SetNestedField(gwAP.Object, gwAP.GetGeneration(), "status", "observedGeneration")
 	if err := c.Update(ctx, gwAP); err != nil {

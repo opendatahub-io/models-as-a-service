@@ -52,6 +52,30 @@ At least one of `groups` or `users` must be specified.
 | conditions | []Condition | Latest observations of the policy's state |
 | authPolicies | []AuthPolicyRefStatus | Underlying Kuadrant AuthPolicies and their state |
 
+`phase` returns to `Pending` when the policy engine stops reporting enforcement of the Gateway's current access policy. It also stays `Pending` while that policy opts out of controller management (`opendatahub.io/managed: "false"`), even if `AccessEnforced` is `True`.
+
+A non-default tenant using the default Gateway keeps its `Active` phase and reports the shared policy in `AccessEnforced`. A policy restricted to one listener (`spec.targetRef.sectionName`) can also stay `Active`. The controller leaves the restriction in place and reports `AccessEnforced=False` because the policy covers only part of the Gateway.
+
+### AccessEnforced condition
+
+Every MaaSAuthPolicy of a tenant reports the policy engine's last observation of the same Gateway access policy. To verify access on a governed model, check that a request without credentials gets `401` and a request with a valid key but no grant gets `403`.
+
+| Status | Reason | Meaning |
+|--------|--------|---------|
+| `True` | `Enforced` | The policy is enforced at its current generation |
+| `Unknown` | `EnforcementUnconfirmed` | The policy engine has not reported on the current generation of the policy, or has reported "not enforced yet" for less than 2 minutes. Expected for some seconds after each change |
+| `Unknown` | `GetFailed` | The controller could not read the policy, resolve the tenant's Gateway or verify its claim. The message gives the error |
+| `Unknown` | `ClaimedByAnotherTenant` | Another tenant has claimed the Gateway, so the state of its access policy says nothing about this tenant |
+| `False` | `NotEnforced` | The policy has not been enforced for 2 minutes, or the policy engine gave another reason, which the message repeats. Normal until the first model is published |
+| `False` | `NotAccepted` | The policy engine rejected the policy, or something it needs is not installed |
+| `False` | `NotFound` | The Gateway has no access policy, or the policy does not apply to the whole Gateway |
+
+The controller does not probe the authorization service. During an outage or recovery the condition can retain its last value until the policy engine evaluates the policy again.
+
+The Gateway policy generation covers only changes already written to that policy. MaaS API evaluates `subjects` separately, so editing them leaves that generation unchanged. A removed user can keep access until the cached answer expires (60 seconds by default, see [Authorino caching](../../configuration-and-management/authorino-caching.md)).
+
+The two-minute timer starts at the policy engine's `Enforced` transition time when it reports "not enforced yet". A missing enforcement report or a report for an older generation stays `Unknown` indefinitely. If this persists, check that the policy engine is running.
+
 ## AuthPolicyRefStatus
 
 Reports the status of each underlying Kuadrant AuthPolicy created by this MaaSAuthPolicy.
