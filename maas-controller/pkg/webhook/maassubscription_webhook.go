@@ -64,6 +64,9 @@ func (v *MaaSSubscriptionValidator) ValidateCreate(ctx context.Context, sub *maa
 	if err := validateRateLimitIdentitySpec(sub); err != nil {
 		return nil, err
 	}
+	if err := validateInferencePriorityClassSpec(sub); err != nil {
+		return nil, err
+	}
 
 	return nil, nil
 }
@@ -75,6 +78,9 @@ func (v *MaaSSubscriptionValidator) ValidateCreate(ctx context.Context, sub *maa
 // previously set organization.id association.
 func (v *MaaSSubscriptionValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *maasv1alpha1.MaaSSubscription) (admission.Warnings, error) {
 	if err := validateRateLimitIdentitySpec(newObj); err != nil {
+		return nil, err
+	}
+	if err := validateInferencePriorityClassSpec(newObj); err != nil {
 		return nil, err
 	}
 
@@ -98,6 +104,23 @@ func validateRateLimitIdentitySpec(sub *maasv1alpha1.MaaSSubscription) error {
 		return fmt.Errorf(
 			"spec.rateLimitIdentity must be %q or %q (got %q)",
 			rateLimitIdentityShort, rateLimitIdentityLegacy, sub.Spec.RateLimitIdentity,
+		)
+	}
+}
+
+func validateInferencePriorityClassSpec(sub *maasv1alpha1.MaaSSubscription) error {
+	if sub == nil {
+		return nil
+	}
+	switch sub.Spec.InferencePriorityClass {
+	case "", maasv1alpha1.InferencePriorityClassCritical, maasv1alpha1.InferencePriorityClassSheddable:
+		return nil
+	default:
+		return fmt.Errorf(
+			"spec.inferencePriorityClass must be %q or %q (got %q)",
+			maasv1alpha1.InferencePriorityClassCritical,
+			maasv1alpha1.InferencePriorityClassSheddable,
+			sub.Spec.InferencePriorityClass,
 		)
 	}
 }

@@ -60,6 +60,15 @@ type MaaSSubscriptionSpec struct {
 	// +kubebuilder:validation:Maximum=2147483647
 	InferencePriority *int32 `json:"inferencePriority,omitempty"`
 
+	// InferencePriorityClass is the request-priority class sent to llm-d.
+	// It is independent of InferencePriority and never creates or changes an
+	// InferenceObjective. Omitted values are defaulted to critical for
+	// backward compatibility.
+	// +optional
+	// +kubebuilder:default=critical
+	// +kubebuilder:validation:Enum=critical;sheddable
+	InferencePriorityClass string `json:"inferencePriorityClass,omitempty"`
+
 	// Guardrails attaches reusable AIGuardrail policies for every model accessed
 	// through this subscription. References resolve in the AITenant target
 	// namespace; a namespace must not be specified on the reference. Selections
@@ -97,6 +106,24 @@ func (s *MaaSSubscriptionSpec) OrganizationID() string {
 		return ""
 	}
 	return s.Organization.ID
+}
+
+const (
+	// InferencePriorityClassCritical preserves existing request behavior.
+	InferencePriorityClassCritical = "critical"
+	// InferencePriorityClassSheddable marks traffic that may wait behind or be
+	// shed before critical traffic.
+	InferencePriorityClassSheddable = "sheddable"
+)
+
+// EffectiveInferencePriorityClass returns the contract class for a request,
+// treating an omitted value as critical for subscriptions created before the
+// field existed.
+func (s *MaaSSubscriptionSpec) EffectiveInferencePriorityClass() string {
+	if s == nil || s.InferencePriorityClass != InferencePriorityClassSheddable {
+		return InferencePriorityClassCritical
+	}
+	return InferencePriorityClassSheddable
 }
 
 // OwnerSpec defines the users and groups entitled to select a subscription.

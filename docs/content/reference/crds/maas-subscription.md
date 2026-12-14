@@ -16,6 +16,7 @@ By default, when a `MaaSSubscription` is deleted, its finalizer waits for a subs
 | tokenMetadata | TokenMetadata | No | Metadata for token attribution and metering. `tokenMetadata.organizationId` is the legacy fallback when `organization.id` is unset. |
 | priority | int32 | No | Subscription priority when user has multiple (higher = higher priority; default: 0) |
 | inferencePriority | int32 | No | Scheduling priority for inference requests made under this subscription (signed; higher = scheduled first, negative = below the scheduler default). Independent of `priority`, which only selects among subscriptions. Omitting the field creates no InferenceObjective and the scheduler applies priority `0`; setting it explicitly to `0` creates an InferenceObjective with priority `0`. |
+| inferencePriorityClass | string | No | Static llm-d request class: `critical` or `sheddable`. Defaults to `critical`. Independent of `inferencePriority`; it never creates or changes an InferenceObjective. |
 
 ## SubscriptionOrganization
 
