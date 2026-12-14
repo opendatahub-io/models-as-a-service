@@ -23,9 +23,13 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
@@ -608,6 +612,12 @@ func TestResolveGatewayRef_AutoResolve_AmbiguousMultipleTenants(t *testing.T) {
 		},
 	}
 
+	// Even a valid claim on the first Gateway cannot select between two Gateways.
+	tenants := AITenantReconciler{Client: c, Scheme: scheme, AITenantNamespace: testAITenantNamespace}
+	if err := tenants.ensureGatewayClaim(ctx, tenantA, tenantA.Status.GatewayRef); err != nil {
+		t.Fatal(err)
+	}
+	model.Status.ResolvedTenantRef = tenantA.Name
 	_, err := h.r.resolveGatewayRef(ctx, logr.Discard(), model, route)
 	if err == nil {
 		t.Fatal("resolveGatewayRef() expected error for ambiguous multi-tenant match, got nil")
@@ -623,10 +633,170 @@ func TestResolveGatewayRef_AutoResolve_AmbiguousMultipleTenants(t *testing.T) {
 	}
 }
 
+func TestMaaSModelRefKeepsEndpointWhenAnotherTenantFails(t *testing.T) {
+	for _, reason := range []string{"LegacyTenantMigrationFailed", "GatewayClaimFailed"} {
+		t.Run(reason, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			ctx := t.Context()
+			model := newMaaSModelRef("model", "default", "LLMInferenceService", "provider")
+			sub := newMaaSSubscription("sub", "admin-ns", "team", model.Name, 100)
+			sub.Spec.ModelRefs[0].Namespace = model.Namespace
+			auth := newMaaSAuthPolicy("auth", "admin-ns", "team",
+				maasv1alpha1.ModelRef{Name: model.Name, Namespace: model.Namespace})
+			r, c := newTestReconciler(model, sub, auth, newLLMISvc("provider", model.Namespace, corev1.ConditionTrue),
+				newLLMISvcRoute("provider", model.Namespace))
+			owner := defaultTestAITenant()
+			tenants := AITenantReconciler{Client: c, Scheme: scheme, AITenantNamespace: owner.Namespace}
+			g.Expect(tenants.ensureGatewayClaim(ctx, owner, owner.Status.GatewayRef)).To(gomega.Succeed())
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(model)}
+			checkReady := func() {
+				t.Helper()
+				_, err := r.Reconcile(ctx, req)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				var got maasv1alpha1.MaaSModelRef
+				g.Expect(c.Get(ctx, req.NamespacedName, &got)).To(gomega.Succeed())
+				g.Expect(got.Status.Phase).To(gomega.Equal("Ready"))
+				g.Expect(got.Status.ResolvedTenantRef).To(gomega.Equal(owner.Name))
+				g.Expect(got.Status.Endpoint).To(gomega.Equal("https://model.example.com/model"))
+			}
+			checkReady()
+
+			other := namedTestAITenant("other", "other-ns")
+			if reason == "GatewayClaimFailed" {
+				other.Spec.Gateway = &maasv1alpha1.AITenantGatewayRef{Name: testGatewayName}
+			}
+			// Migration fails before assignment, so the CRD defaults status to the same Gateway.
+			other.Status.GatewayRef = owner.Status.GatewayRef
+			setAITenantPhase(other, "Failed", reason, reason)
+			g.Expect(c.Create(ctx, other)).To(gomega.Succeed())
+			checkReady()
+		})
+	}
+}
+
+func TestResolveGatewayRef_DisputedClaim(t *testing.T) {
+	owner := defaultTestAITenant()
+	owner.Name, owner.UID, owner.Status.Phase = "tenant-b", "current", "Pending"
+	other := defaultTestAITenant()
+	other.Name, other.UID = "tenant-a", "other"
+	ref := owner.Status.GatewayRef
+	route := testRoute("route", "models", ref.Name, ref.Namespace)
+	route.Spec.ParentRefs = append(route.Spec.ParentRefs, route.Spec.ParentRefs[0])
+	claim := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: owner.Namespace, Name: gatewayClaimName(ref),
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, maasv1alpha1.GroupVersion.WithKind("AITenant"))},
+			Annotations:     map[string]string{aitenantNameAnnotation: owner.Name, aitenantNamespaceAnnotation: owner.Namespace},
+		},
+		Data: map[string]string{"gatewayName": ref.Name, "gatewayNamespace": ref.Namespace},
+	}
+	readErr := errors.New("claim unavailable")
+	for _, tc := range []struct {
+		name      string
+		change    func(*corev1.ConfigMap)
+		wantOwner bool
+		wantErr   error
+	}{
+		{name: "current owner", wantOwner: true},
+		{name: "legacy annotations", change: func(c *corev1.ConfigMap) { c.OwnerReferences = nil }, wantOwner: true},
+		{name: "previous tenant UID", change: func(c *corev1.ConfigMap) { c.OwnerReferences[0].UID = "previous" }},
+		{name: "different Gateway", change: func(c *corev1.ConfigMap) { c.Data["gatewayName"] = "different" }},
+		{name: "different namespace", change: func(c *corev1.ConfigMap) { c.Data["gatewayNamespace"] = "different" }},
+		{name: "read error", wantErr: readErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			live := claim.DeepCopy()
+			if tc.change != nil {
+				tc.change(live)
+			}
+			r := &MaaSModelRefReconciler{
+				Client:            fake.NewClientBuilder().WithScheme(scheme).WithObjects(owner, other).Build(),
+				APIReader:         fake.NewClientBuilder().WithScheme(scheme).WithObjects(live).Build(),
+				AITenantNamespace: owner.Namespace,
+			}
+			if tc.wantErr != nil {
+				r.APIReader = errorReader{err: tc.wantErr}
+			}
+			model := &maasv1alpha1.MaaSModelRef{}
+			model.Status.ResolvedTenantRef = other.Name
+			got, err := r.resolveGatewayRef(t.Context(), logr.Discard(), model, route)
+			if tc.wantOwner {
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(got).To(gomega.Equal(ref))
+				g.Expect(model.Status.ResolvedTenantRef).To(gomega.Equal(owner.Name))
+				return
+			}
+			g.Expect(err).To(gomega.HaveOccurred())
+			if tc.wantErr != nil {
+				g.Expect(err).To(gomega.MatchError(tc.wantErr))
+			}
+			g.Expect(model.Status.ResolvedTenantRef).To(gomega.BeEmpty())
+		})
+	}
+}
+
+func TestGatewayOwnershipEventsTargetAutoResolvedModels(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tenant := defaultTestAITenant()
+	ref := tenant.Status.GatewayRef
+	claim := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: gatewayClaimName(ref), Namespace: tenant.Namespace},
+		Data:       map[string]string{"gatewayName": ref.Name, "gatewayNamespace": ref.Namespace},
+	}
+	model := newMaaSModelRef("auto", "models", "LLMInferenceService", "provider")
+	model.Status.HTTPRouteGatewayName = ref.Name
+	model.Status.HTTPRouteGatewayNamespace = ref.Namespace
+	explicit := model.DeepCopy()
+	explicit.Name, explicit.Spec.TenantRef = "explicit", tenant.Name
+	elsewhere := model.DeepCopy()
+	elsewhere.Name, elsewhere.Status.HTTPRouteGatewayNamespace = "elsewhere", "another-ns"
+	unresolved := newMaaSModelRef("unresolved", "models", "LLMInferenceService", "provider")
+	r, _ := newTestReconciler(model, explicit, elsewhere, unresolved)
+
+	want := []ctrl.Request{{NamespacedName: client.ObjectKeyFromObject(model)}}
+	g.Expect(r.mapGatewayOwnershipToModels(t.Context(), claim)).To(gomega.Equal(want))
+	g.Expect(r.mapGatewayOwnershipToModels(t.Context(), tenant)).To(gomega.Equal(want))
+	unrelated := claim.DeepCopy()
+	unrelated.Name = "unrelated"
+	g.Expect(r.mapGatewayOwnershipToModels(t.Context(), unrelated)).To(gomega.BeEmpty())
+	claim.Namespace = "another-ns"
+	g.Expect(r.mapGatewayOwnershipToModels(t.Context(), claim)).To(gomega.BeEmpty())
+
+	changed := tenant.DeepCopy()
+	changed.Status.Phase = "Failed"
+	update := event.UpdateEvent{ObjectOld: tenant, ObjectNew: changed}
+	g.Expect(tenantGatewayChanged(update)).To(gomega.BeFalse())
+	changed.Status.GatewayRef.Name = "moved"
+	g.Expect(tenantGatewayChanged(update)).To(gomega.BeTrue())
+}
+
+func TestRecheckWhenAutoResolvedModelEntersGatewayIndex(t *testing.T) {
+	g := gomega.NewWithT(t)
+	model := newMaaSModelRef("auto", "models", "LLMInferenceService", "provider")
+	next := model.DeepCopy()
+	update := event.UpdateEvent{ObjectOld: model, ObjectNew: next}
+	next.Status.Phase = "Ready"
+	g.Expect(modelTenantAssociationChanged(update)).To(gomega.BeFalse())
+	// The claim might have changed between the live read and the first
+	// indexed status write, when the claim watch could not find the model.
+	next.Status.HTTPRouteGatewayName = "custom"
+	g.Expect(modelTenantAssociationChanged(update)).To(gomega.BeTrue())
+	model.Status = next.Status
+	next.Status.HTTPRouteGatewayNamespace = "other-ns"
+	g.Expect(modelTenantAssociationChanged(update)).To(gomega.BeTrue())
+	model.Status = next.Status
+	next.Status.ResolvedTenantRef = "other"
+	g.Expect(modelTenantAssociationChanged(update)).To(gomega.BeTrue())
+	next.Spec.TenantRef = "explicit"
+	g.Expect(modelTenantAssociationChanged(update)).To(gomega.BeFalse())
+}
+
 func TestResolveGatewayRef_AutoResolve_DuplicateGatewayOwnership(t *testing.T) {
 	ctx := context.Background()
 
-	// Two AITenants claiming the same gateway — should return ambiguity error
+	// Two AITenants report the same Gateway, but neither has a claim.
 	tenantA := &maasv1alpha1.AITenant{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "tenant-dup-a",
@@ -653,7 +823,6 @@ func TestResolveGatewayRef_AutoResolve_DuplicateGatewayOwnership(t *testing.T) {
 		WithStatusSubresource(&maasv1alpha1.AITenant{}).
 		Build()
 
-	// Both tenants claim the same gateway
 	sameGatewayRef := maasv1alpha1.TenantGatewayRef{
 		Name:      "shared-gateway",
 		Namespace: "gateway-ns",
@@ -692,8 +861,8 @@ func TestResolveGatewayRef_AutoResolve_DuplicateGatewayOwnership(t *testing.T) {
 	if err == nil {
 		t.Fatal("resolveGatewayRef() expected error for duplicate gateway ownership, got nil")
 	}
-	if !strings.Contains(err.Error(), "multiple gateways") {
-		t.Errorf("resolveGatewayRef() error = %v, want error containing 'multiple gateways'", err)
+	if !strings.Contains(err.Error(), "cannot verify the claim for Gateway gateway-ns/shared-gateway") {
+		t.Errorf("resolveGatewayRef() error = %v, want unverified Gateway claim", err)
 	}
 	if model.Status.ResolvedTenantRef != "" {
 		t.Errorf("resolveGatewayRef() ResolvedTenantRef = %q, want empty after duplicate gateway ownership", model.Status.ResolvedTenantRef)

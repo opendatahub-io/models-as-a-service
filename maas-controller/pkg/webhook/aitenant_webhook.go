@@ -64,12 +64,7 @@ func (v *AITenantValidator) ValidateCreate(ctx context.Context, aitenant *maasv1
 		)
 	}
 
-	// Check for Gateway conflicts with existing AITenants
-	if err := v.validateGatewayUniqueness(ctx, aitenant, nil); err != nil {
-		return nil, err
-	}
-
-	return nil, nil
+	return nil, v.validateGatewayUniqueness(ctx, aitenant, nil)
 }
 
 // ValidateUpdate validates AITenant on update.
@@ -87,15 +82,11 @@ func (v *AITenantValidator) ValidateUpdate(ctx context.Context, oldAITenant, new
 		return nil, errors.New("gateway namespace is not configured")
 	}
 
-	// Always validate gateway uniqueness on UPDATE to catch legacy duplicates
-	// (e.g., two AITenants sharing a gateway from pre-webhook data).
-	// Even if the gateway reference hasn't changed, we want to reject updates
-	// to AITenants that have duplicate gateway assignments.
-	if err := v.validateGatewayUniqueness(ctx, newAITenant, oldAITenant); err != nil {
-		return nil, err
+	// Existing duplicates must still allow finalizer updates.
+	if oldAITenant != nil && v.gatewayRefFor(oldAITenant) == v.gatewayRefFor(newAITenant) {
+		return nil, nil
 	}
-
-	return nil, nil
+	return nil, v.validateGatewayUniqueness(ctx, newAITenant, oldAITenant)
 }
 
 // ValidateDelete validates AITenant on deletion.

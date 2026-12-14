@@ -713,10 +713,20 @@ func (r *AITenantReconciler) gatewayRefFor(aitenant *maasv1alpha1.AITenant) maas
 	return ref
 }
 
-// cleanupGatewayLabelsOnDelete removes labels from the infrastructure namespace
-// that were applied by the gateway belonging to the deleted AITenant.
 func (r *AITenantReconciler) cleanupGatewayLabelsOnDelete(ctx context.Context, aitenant *maasv1alpha1.AITenant) error {
-	gatewayRef := r.gatewayRefFor(aitenant)
+	current := r.gatewayRefFor(aitenant)
+	err := r.releaseClaimedGatewayLabels(ctx, aitenant, current)
+
+	// The spec can change during deletion while status still names the original
+	// Gateway. Label ownership records only names, so stay in the configured namespace.
+	previous := aitenant.Status.GatewayRef
+	if previous.Namespace == current.Namespace && previous.Name != "" && previous.Name != current.Name {
+		err = errors.Join(err, r.releaseClaimedGatewayLabels(ctx, aitenant, previous))
+	}
+	return err
+}
+
+func (r *AITenantReconciler) releaseClaimedGatewayLabels(ctx context.Context, aitenant *maasv1alpha1.AITenant, gatewayRef maasv1alpha1.TenantGatewayRef) error {
 	if gatewayRef.Name == "" || gatewayRef.Namespace == "" {
 		return nil
 	}
