@@ -11,6 +11,7 @@ import (
 )
 
 func TestMaaSControllerSpecs(t *testing.T) {
+	t.Setenv("USE_EXISTING_CLUSTER", "false")
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "MaaS Controller Suite")
 }

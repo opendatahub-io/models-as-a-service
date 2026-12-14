@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"knative.dev/pkg/apis"
@@ -157,23 +159,19 @@ func gatewayAssociationIndexer(obj client.Object) []string {
 	return []string{gatewayAssociationDefault}
 }
 
-// backendNotReadyRequeueInterval is how often a model whose backend is not yet
-// ready is re-checked without an event.
-//
-// The LLMInferenceService watch normally delivers the Ready transition, but the
-// dynamic (late-CRD) path registers the watch asynchronously and may miss the
-// event if the backend becomes ready in the narrow window before the watch is
-// established. This backstop closes that gap. It is deliberately narrow: it
-// fires only while the backend itself is not ready, not for models that are
-// intentionally not Ready because governance is missing or the HTTPRoute has
-// not appeared yet — those have their own watches and do not need polling.
+// A backend can become ready before its watch starts when the CRD is installed late.
 const backendNotReadyRequeueInterval = 10 * time.Second
 
-// requeueWhileBackendNotReady returns a timed re-check when the backend is not
-// yet ready, so a dropped LLMInferenceService Ready event cannot strand the
-// phase. Returns an empty Result (event-only) once the backend is ready.
-func requeueWhileBackendNotReady(runtimeReady bool) ctrl.Result {
+func requeueWhileBackendNotReady(model *maasv1alpha1.MaaSModelRef, runtimeReady bool) ctrl.Result {
 	if runtimeReady {
+		return ctrl.Result{}
+	}
+	// The HTTPRoute watch queues models in the same namespace. Auto-resolved
+	// models still need a retry because the claim watch cannot find them
+	// until the route has a serving Gateway.
+	status := &model.Status
+	if model.Spec.TenantRef != "" && status.HTTPRouteNamespace == model.Namespace &&
+		status.HTTPRouteName != "" && status.HTTPRouteGatewayName == "" {
 		return ctrl.Result{}
 	}
 	return ctrl.Result{RequeueAfter: backendNotReadyRequeueInterval}
@@ -853,7 +851,7 @@ func (r *MaaSModelRefReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		model, previousGovernanceStatus, previousGovernanceReason, previousGovernanceExisted)
 	r.emitRuntimeTransitionEvent(
 		model, runtimePreviousStatus, runtimePreviousReason, runtimePreviousStatusExisted)
-	return requeueWhileBackendNotReady(runtimeReady), nil
+	return requeueWhileBackendNotReady(model, runtimeReady), nil
 }
 
 type governanceEvaluation struct {
@@ -1777,7 +1775,9 @@ func routeServingConditionGenerationsChanged(e event.UpdateEvent) bool {
 	for key, state := range newStates {
 		if state.Status == metav1.ConditionUnknown &&
 			key.condType == string(gatewayapiv1.RouteConditionAccepted) {
-			if _, existed := oldStates[key]; !existed {
+			// The first pending message is visible on the model even when
+			// the Gateway has never accepted the route.
+			if _, existed := oldStates[key]; !existed && !routeParentGateways(newRoute).Has(key.gateway) {
 				delete(newStates, key)
 			}
 		}
@@ -1812,7 +1812,11 @@ func routeServingConditionStates(route *gatewayapiv1.HTTPRoute) map[routeConditi
 					state.Reason = condition.Reason
 					state.Message = condition.Message
 				}
-				states[routeConditionStateKey{gateway: gateway, condType: condition.Type}] = state
+				// Both backends report the first matching parent's pending message.
+				key := routeConditionStateKey{gateway: gateway, condType: condition.Type}
+				if _, seen := states[key]; !seen {
+					states[key] = state
+				}
 			}
 		}
 	}
@@ -2556,124 +2560,107 @@ func (r *MaaSModelRefReconciler) modelRefsReferencing(ctx context.Context, kind 
 	return requests
 }
 
-// resolveGatewayRef resolves the gateway reference for a MaaSModelRef.
-// When spec.tenantRef is set, it looks up the named AITenant in the AITenant
-// infrastructure namespace and uses its Status.GatewayRef directly.
-// When spec.tenantRef is empty, it auto-resolves the tenant by performing a
-// reverse lookup: finding the AITenant whose Status.GatewayRef matches a
-// gateway parentRef on the HTTPRoute. If several tenants report the same
-// Gateway, its claim determines which one owns it.
+// resolveGatewayRef uses the named tenant's Gateway or finds the tenant from the HTTPRoute.
 func (r *MaaSModelRefReconciler) resolveGatewayRef(ctx context.Context, log logr.Logger, model *maasv1alpha1.MaaSModelRef, route *gatewayapiv1.HTTPRoute) (maasv1alpha1.TenantGatewayRef, error) {
-	if model.Spec.TenantRef != "" {
-		aitenant := &maasv1alpha1.AITenant{}
-		key := client.ObjectKey{
-			Name:      model.Spec.TenantRef,
-			Namespace: r.AITenantNamespace,
-		}
-		if err := r.Get(ctx, key, aitenant); err != nil {
-			if apierrors.IsNotFound(err) {
-				model.Status.ResolvedTenantRef = ""
-				return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("AITenant %q not found in namespace %s", model.Spec.TenantRef, r.AITenantNamespace)
-			}
-			return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("failed to get AITenant %q: %w", model.Spec.TenantRef, err)
-		}
-		ref := aitenant.Status.GatewayRef
-		if ref.Name == "" || ref.Namespace == "" {
-			model.Status.ResolvedTenantRef = ""
-			return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("AITenant %q has no gateway reference in status", model.Spec.TenantRef)
-		}
-		model.Status.ResolvedTenantRef = model.Spec.TenantRef
-		log.V(4).Info("Resolved gateway from AITenant", "aiTenant", model.Spec.TenantRef, "gateway", fmt.Sprintf("%s/%s", ref.Namespace, ref.Name))
-		return ref, nil
+	if model.Spec.TenantRef == "" {
+		return r.resolveGatewayRefFromHTTPRoute(ctx, log, model, route)
 	}
 
-	return r.resolveGatewayRefFromHTTPRoute(ctx, log, model, route)
+	key := client.ObjectKey{Namespace: r.AITenantNamespace, Name: model.Spec.TenantRef}
+	var tenant maasv1alpha1.AITenant
+	err := r.Get(ctx, key, &tenant)
+	if apierrors.IsNotFound(err) {
+		model.Status.ResolvedTenantRef = ""
+		return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("AITenant %q not found in namespace %s", key.Name, key.Namespace)
+	}
+	if err != nil {
+		return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("failed to get AITenant %q: %w", key.Name, err)
+	}
+	ref := tenant.Status.GatewayRef
+	if ref.Name == "" || ref.Namespace == "" {
+		model.Status.ResolvedTenantRef = ""
+		return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("AITenant %q has no gateway reference in status", key.Name)
+	}
+	model.Status.ResolvedTenantRef = tenant.Name
+	log.V(4).Info("Resolved gateway from AITenant", "aiTenant", tenant.Name, "gateway", ref.Namespace+"/"+ref.Name)
+	return ref, nil
 }
 
-// resolveGatewayRefFromHTTPRoute auto-resolves the tenant by finding the
-// AITenant whose Status.GatewayRef matches a gateway parentRef on the
-// HTTPRoute. Returns an error if multiple gateways match different tenants.
 func (r *MaaSModelRefReconciler) resolveGatewayRefFromHTTPRoute(ctx context.Context, log logr.Logger, model *maasv1alpha1.MaaSModelRef, route *gatewayapiv1.HTTPRoute) (maasv1alpha1.TenantGatewayRef, error) {
 	if len(route.Spec.ParentRefs) == 0 {
 		model.Status.ResolvedTenantRef = ""
 		return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("%w: HTTPRoute %s/%s has no gateway parentRefs", ErrTenantResolutionPending, route.Namespace, route.Name)
 	}
 
-	tenantList := &maasv1alpha1.AITenantList{}
-	if err := r.List(ctx, tenantList, client.InNamespace(r.AITenantNamespace)); err != nil {
+	var tenants maasv1alpha1.AITenantList
+	if err := r.List(ctx, &tenants, client.InNamespace(r.AITenantNamespace)); err != nil {
 		return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("failed to list AITenants for auto-resolution: %w", err)
 	}
 
-	tenantsByGateway := make(map[types.NamespacedName][]*maasv1alpha1.AITenant, len(tenantList.Items))
-	for i := range tenantList.Items {
-		tenant := &tenantList.Items[i]
-		ref := tenant.Status.GatewayRef
-		if ref.Name != "" && ref.Namespace != "" {
-			key := types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}
-			tenantsByGateway[key] = append(tenantsByGateway[key], tenant)
-		}
+	tenant, err := r.tenantForHTTPRoute(ctx, route, tenants.Items)
+	if err != nil {
+		model.Status.ResolvedTenantRef = ""
+		return maasv1alpha1.TenantGatewayRef{}, err
 	}
-
-	var matches []*maasv1alpha1.AITenant
-	for _, parentRef := range route.Spec.ParentRefs {
-		if !parentRefTargetsGateway(parentRef) {
-			continue
-		}
-		key := routeParentGateway(route, parentRef)
-		matches = append(matches, tenantsByGateway[key]...)
-		delete(tenantsByGateway, key) // Multiple listeners can reference the same Gateway.
-	}
-
-	model.Status.ResolvedTenantRef = ""
-	if len(matches) > 0 {
-		tenant := matches[0]
-		if len(matches) > 1 {
-			owner, err := r.resolveDisputedGateway(ctx, route, matches)
-			if err != nil {
-				return maasv1alpha1.TenantGatewayRef{}, err
-			}
-			tenant = owner
-		}
-		ref := tenant.Status.GatewayRef
-		model.Status.ResolvedTenantRef = tenant.Name
-		log.Info("Auto-resolved tenant from HTTPRoute gateway",
-			"tenant", tenant.Name, "gateway", fmt.Sprintf("%s/%s", ref.Namespace, ref.Name),
-			"model", fmt.Sprintf("%s/%s", model.Namespace, model.Name))
-		return ref, nil
-	}
-
-	gwDescs := make([]string, 0, len(route.Spec.ParentRefs))
-	for _, pr := range route.Spec.ParentRefs {
-		if !parentRefTargetsGateway(pr) {
-			continue
-		}
-
-		ns := route.Namespace
-		if pr.Namespace != nil {
-			ns = string(*pr.Namespace)
-		}
-		gwDescs = append(gwDescs, fmt.Sprintf("%s/%s", ns, pr.Name))
-	}
-	return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("no AITenant found for any gateway referenced by HTTPRoute %s/%s (gateways: %v); "+
-		"ensure an AITenant exists with a matching gateway, or set spec.tenantRef explicitly",
-		route.Namespace, route.Name, gwDescs)
+	model.Status.ResolvedTenantRef = tenant.Name
+	ref := tenant.Status.GatewayRef
+	log.Info("Auto-resolved tenant from HTTPRoute gateway",
+		"tenant", tenant.Name, "gateway", ref.Namespace+"/"+ref.Name, "model", client.ObjectKeyFromObject(model))
+	return ref, nil
 }
 
-// An AITenant can report a Gateway before claiming it. Only a claim for that
-// exact Gateway can break a tie, never a choice between distinct Gateways.
+func routeParentGateways(route *gatewayapiv1.HTTPRoute) sets.Set[types.NamespacedName] {
+	// Several listeners on the same Gateway count as one match.
+	gateways := sets.New[types.NamespacedName]()
+	for _, parent := range route.Spec.ParentRefs {
+		if parentRefTargetsGateway(parent) {
+			gateways.Insert(routeParentGateway(route, parent))
+		}
+	}
+	return gateways
+}
+
+func (r *MaaSModelRefReconciler) tenantForHTTPRoute(ctx context.Context, route *gatewayapiv1.HTTPRoute, tenants []maasv1alpha1.AITenant) (*maasv1alpha1.AITenant, error) {
+	gateways := routeParentGateways(route)
+	var matches []*maasv1alpha1.AITenant
+	for i := range tenants {
+		ref := tenants[i].Status.GatewayRef
+		if gateways.Has(types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}) {
+			matches = append(matches, &tenants[i])
+		}
+	}
+
+	switch len(matches) {
+	case 0:
+		names := make([]string, 0, len(gateways))
+		for gateway := range gateways {
+			names = append(names, gateway.String())
+		}
+		slices.Sort(names)
+		return nil, fmt.Errorf("no AITenant found for any gateway referenced by HTTPRoute %s/%s (gateways: %v); "+
+			"ensure an AITenant exists with a matching gateway, or set spec.tenantRef explicitly",
+			route.Namespace, route.Name, names)
+	case 1:
+		return matches[0], nil
+	default:
+		return r.resolveDisputedGateway(ctx, route, matches)
+	}
+}
+
+// resolveDisputedGateway checks the claim when several tenants report the same Gateway.
+// If they report different Gateways, the model must name its tenant.
 func (r *MaaSModelRefReconciler) resolveDisputedGateway(ctx context.Context, route *gatewayapiv1.HTTPRoute, matches []*maasv1alpha1.AITenant) (*maasv1alpha1.AITenant, error) {
 	ref := matches[0].Status.GatewayRef
-	for _, tenant := range matches[1:] {
-		if tenant.Status.GatewayRef != ref {
-			descs := make([]string, 0, len(matches))
-			for _, match := range matches {
-				gw := match.Status.GatewayRef
-				descs = append(descs, fmt.Sprintf("%s/%s (tenant %s)", gw.Namespace, gw.Name, match.Name))
-			}
-			return nil, fmt.Errorf("multiple gateways on HTTPRoute %s/%s match different AITenants: %v; "+
-				"set spec.tenantRef explicitly to select the desired tenant",
-				route.Namespace, route.Name, descs)
+	if slices.ContainsFunc(matches, func(t *maasv1alpha1.AITenant) bool { return t.Status.GatewayRef != ref }) {
+		descs := make([]string, 0, len(matches))
+		for _, tenant := range matches {
+			gw := tenant.Status.GatewayRef
+			descs = append(descs, fmt.Sprintf("%s/%s (tenant %s)", gw.Namespace, gw.Name, tenant.Name))
 		}
+		slices.Sort(descs)
+		return nil, fmt.Errorf("multiple gateways on HTTPRoute %s/%s match different AITenants: %v; "+
+			"set spec.tenantRef explicitly to select the desired tenant",
+			route.Namespace, route.Name, descs)
 	}
 
 	key := client.ObjectKey{Namespace: r.AITenantNamespace, Name: gatewayClaimName(ref)}
