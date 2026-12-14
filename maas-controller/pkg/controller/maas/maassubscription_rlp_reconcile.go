@@ -23,13 +23,12 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
+	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
-
-	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 )
 
 // reconcileRLPForModel builds or updates the aggregated RateLimitPolicy for a specific model.
@@ -119,8 +118,8 @@ func (r *MaaSSubscriptionReconciler) reconcileRLPForModel(ctx context.Context, l
 
 	// Set labels
 	labels := map[string]string{
-		rlpLabelModel:                 modelName,
-		rlpLabelModelNamespace:        modelNamespace,
+		rlpLabelModel:                  modelName,
+		rlpLabelModelNamespace:         modelNamespace,
 		"app.kubernetes.io/managed-by": "maas-controller",
 		"app.kubernetes.io/part-of":    "maas-subscription",
 		"app.kubernetes.io/component":  "rate-limit-policy",

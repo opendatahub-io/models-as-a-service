@@ -7,7 +7,7 @@ import (
 // TestMaaSSubscriptionReconciler_RLP_Wiring verifies that reconcileRLPForModel
 // is correctly wired into the main controller reconciliation loop without breaking
 // the TRLP reconciliation that occurs alongside it.
-// 
+//
 // This is a smoke test that the three wiring points compile and don't cause panics:
 // 1. Main reconciliation in reconcileTokenRateLimitPolicies (line ~651)
 // 2. Sibling rebuild in reconcileSiblingTRLPsForModel (line ~715)

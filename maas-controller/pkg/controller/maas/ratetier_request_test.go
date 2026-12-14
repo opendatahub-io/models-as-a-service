@@ -410,7 +410,7 @@ func TestParseDurationToSeconds(t *testing.T) {
 		{"1h", 3600},
 		{"2h", 7200},
 		{"1d", 86400},
-		{"", 60}, // default
+		{"", 60},        // default
 		{"invalid", 60}, // default
 	}
 

@@ -29,10 +29,10 @@ import (
 // and the subscription's name for the RLP's tracking annotation.
 type requestSubInfo struct {
 	subNamespace, subName string
-	limit                 int64         // maxRequests
-	window                string        // window string (e.g., "1m", "1h")
-	modelScoped           string        // {subNS}/{subName}@{modelNS}/{modelName}
-	groupKey              string        // {limit}:{window}
+	limit                 int64  // maxRequests
+	window                string // window string (e.g., "1m", "1h")
+	modelScoped           string // {subNS}/{subName}@{modelNS}/{modelName}
+	groupKey              string // {limit}:{window}
 }
 
 // buildGroupedLimitsForRequests turns the valid (subscription, modelRef) pairs
