@@ -110,6 +110,17 @@ check "required limitador triage pass empty" 1 "limitador triage must not be emp
     --limitador-triage
 
 check "report path forwarded by the caller" 0 "$completed" "full_suite:pass" -- --junit-xml "$workdir/own.xml"
+# shellcheck disable=SC2016  # pytest expands both variables in the pass environment
+check "report path with environment variables" 0 "$completed" "full_suite:pass" \
+    REPORT_ROOT="$workdir" -- '--junitxml=$REPORT_ROOT/$E2E_PYTEST_PASS.xml'
+
+echo "--junitxml=$workdir/redirected.xml" >"$workdir/pytest.args"
+check "report path from a pytest argument file" 0 "$completed" "full_suite:pass" -- "@$workdir/pytest.args"
+# A redirected rerun leaves the first run's successful default report in place.
+check "first run in shared artifacts directory" 0 "$completed" "full_suite:pass" ARTIFACTS_DIR="$workdir/shared"
+check "redirected rerun ignores stale success" 1 "$all_skipped" "full_suite:skip" \
+    ARTIFACTS_DIR="$workdir/shared" -- "@$workdir/pytest.args"
+check "invalid report fails the pass" 1 "cannot read JUnit report" "full_suite:pass" -- --junitxml=/dev/null
 
 check "failed pass next to a skipped one" 1 "failed (parallel_rc=0, serial_rc=1, nightly_rc=0)" \
     "full_suite:skip serial:fail"
