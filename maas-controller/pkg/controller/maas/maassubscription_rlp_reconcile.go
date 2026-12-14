@@ -112,7 +112,7 @@ func (r *MaaSSubscriptionReconciler) reconcileRLPForModel(ctx context.Context, l
 	// Build the RateLimitPolicy
 	policyName := fmt.Sprintf("maas-rlp-%s", modelName)
 	policy := &unstructured.Unstructured{}
-	policy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "RateLimitPolicy"})
+	policy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "RateLimitPolicy"})
 	policy.SetName(policyName)
 	policy.SetNamespace(httpRouteNS)
 
@@ -181,7 +181,7 @@ func (r *MaaSSubscriptionReconciler) deleteModelRLP(ctx context.Context, log log
 	if err == nil {
 		// HTTPRoute found, delete RLP in that namespace
 		rlp := &unstructured.Unstructured{}
-		rlp.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1alpha1", Kind: "RateLimitPolicy"})
+		rlp.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "RateLimitPolicy"})
 		rlp.SetName(policyName)
 		rlp.SetNamespace(httpRouteNS)
 		if delErr := r.Delete(ctx, rlp); delErr != nil && !apierrors.IsNotFound(delErr) {
