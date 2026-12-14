@@ -1543,6 +1543,7 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&maasv1alpha1.MaaSModelRef{}, builder.WithPredicates(predicate.Or(
 			predicate.GenerationChangedPredicate{},
 			predicate.Funcs{UpdateFunc: deletionTimestampSet},
+			predicate.Funcs{UpdateFunc: modelTenantAssociationChanged},
 		))).
 		// Watch HTTPRoutes so we re-reconcile when KServe creates/updates a route
 		// (fixes race condition where MaaSModelRef is created before HTTPRoute exists).
@@ -1669,6 +1670,11 @@ func (r *MaaSModelRefReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}, builder.WithPredicates(predicate.Funcs{
 			UpdateFunc: maaSAuthPolicyGovernanceChanged,
 		})).
+		// A claim and its holder's Gateway status can reach the cache in either
+		// order. Revisit models on the Gateway even if they still name another tenant.
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapGatewayOwnershipToModels)).
+		Watches(&maasv1alpha1.AITenant{}, handler.EnqueueRequestsFromMapFunc(r.mapGatewayOwnershipToModels),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: tenantGatewayChanged})).
 		// Watch AITenants so models without explicit spec.tenantRef are
 		// re-reconciled when a tenant is created, updated, or deleted —
 		// enabling auto-resolution of tenantRef from HTTPRoute gateway.
@@ -2413,6 +2419,62 @@ func maaSAuthPolicyGovernanceChanged(e event.UpdateEvent) bool {
 		!equality.Semantic.DeepEqual(oldPolicy.DeletionTimestamp, newPolicy.DeletionTimestamp)
 }
 
+// A claim event can race the first status write for a Gateway. Check once
+// more when the model appears under its new Gateway or tenant in the cache.
+func modelTenantAssociationChanged(e event.UpdateEvent) bool {
+	oldModel, oldOK := e.ObjectOld.(*maasv1alpha1.MaaSModelRef)
+	newModel, newOK := e.ObjectNew.(*maasv1alpha1.MaaSModelRef)
+	if !oldOK || !newOK || newModel.Spec.TenantRef != "" {
+		return false
+	}
+	oldStatus, newStatus := &oldModel.Status, &newModel.Status
+	return oldStatus.HTTPRouteGatewayName != newStatus.HTTPRouteGatewayName ||
+		oldStatus.HTTPRouteGatewayNamespace != newStatus.HTTPRouteGatewayNamespace ||
+		oldStatus.ResolvedTenantRef != newStatus.ResolvedTenantRef
+}
+
+func tenantGatewayChanged(e event.UpdateEvent) bool {
+	oldTenant, oldOK := e.ObjectOld.(*maasv1alpha1.AITenant)
+	newTenant, newOK := e.ObjectNew.(*maasv1alpha1.AITenant)
+	return oldOK && newOK && oldTenant.Status.GatewayRef != newTenant.Status.GatewayRef
+}
+
+// EnqueueRequestsFromMapFunc maps both sides of an update, so moving a
+// tenant or invalidating claim data also wakes models on the old Gateway.
+func (r *MaaSModelRefReconciler) mapGatewayOwnershipToModels(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetNamespace() != r.AITenantNamespace {
+		return nil
+	}
+	var ref maasv1alpha1.TenantGatewayRef
+	switch o := obj.(type) {
+	case *corev1.ConfigMap:
+		ref.Name, ref.Namespace = o.Data["gatewayName"], o.Data["gatewayNamespace"]
+		if ref.Name == "" || ref.Namespace == "" || o.Name != gatewayClaimName(ref) {
+			return nil
+		}
+	case *maasv1alpha1.AITenant:
+		ref = o.Status.GatewayRef
+		if ref.Name == "" || ref.Namespace == "" {
+			return nil
+		}
+	default:
+		return nil
+	}
+
+	models, err := r.listGatewayAssociatedModels(ctx, ref.Name, ref.Namespace)
+	if err != nil {
+		oteljson.FromContext(ctx).Error(err, "failed to list models for Gateway ownership change",
+			"gatewayName", ref.Name, "gatewayNamespace", ref.Namespace)
+	}
+	var requests []reconcile.Request
+	for i := range models {
+		if models[i].Spec.TenantRef == "" && models[i].Status.HTTPRouteGatewayName != "" {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&models[i])})
+		}
+	}
+	return requests
+}
+
 // mapAITenantToMaaSModelRefs returns reconcile requests for MaaSModelRefs that
 // may need re-reconciliation when an AITenant changes. This enables auto-resolution
 // of tenantRef from HTTPRoute gateway parentRefs.
@@ -2499,8 +2561,8 @@ func (r *MaaSModelRefReconciler) modelRefsReferencing(ctx context.Context, kind 
 // infrastructure namespace and uses its Status.GatewayRef directly.
 // When spec.tenantRef is empty, it auto-resolves the tenant by performing a
 // reverse lookup: finding the AITenant whose Status.GatewayRef matches a
-// gateway parentRef on the HTTPRoute. This relies on the enforced 1:1
-// Gateway-to-Tenant mapping.
+// gateway parentRef on the HTTPRoute. If several tenants report the same
+// Gateway, its claim determines which one owns it.
 func (r *MaaSModelRefReconciler) resolveGatewayRef(ctx context.Context, log logr.Logger, model *maasv1alpha1.MaaSModelRef, route *gatewayapiv1.HTTPRoute) (maasv1alpha1.TenantGatewayRef, error) {
 	if model.Spec.TenantRef != "" {
 		aitenant := &maasv1alpha1.AITenant{}
@@ -2542,67 +2604,44 @@ func (r *MaaSModelRefReconciler) resolveGatewayRefFromHTTPRoute(ctx context.Cont
 		return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("failed to list AITenants for auto-resolution: %w", err)
 	}
 
-	type gatewayKey struct{ name, namespace string }
-	tenantsByGateway := make(map[gatewayKey][]string, len(tenantList.Items))
-	for _, tenant := range tenantList.Items {
+	tenantsByGateway := make(map[types.NamespacedName][]*maasv1alpha1.AITenant, len(tenantList.Items))
+	for i := range tenantList.Items {
+		tenant := &tenantList.Items[i]
 		ref := tenant.Status.GatewayRef
 		if ref.Name != "" && ref.Namespace != "" {
-			k := gatewayKey{ref.Name, ref.Namespace}
-			tenantsByGateway[k] = append(tenantsByGateway[k], tenant.Name)
+			key := types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}
+			tenantsByGateway[key] = append(tenantsByGateway[key], tenant)
 		}
 	}
 
-	type match struct {
-		tenant string
-		ref    maasv1alpha1.TenantGatewayRef
-	}
-	var matches []match
-	seenTenants := make(map[string]struct{})
-
+	var matches []*maasv1alpha1.AITenant
 	for _, parentRef := range route.Spec.ParentRefs {
 		if !parentRefTargetsGateway(parentRef) {
 			continue
 		}
-
-		gwName := string(parentRef.Name)
-		gwNamespace := route.Namespace
-		if parentRef.Namespace != nil {
-			gwNamespace = string(*parentRef.Namespace)
-		}
-
-		for _, tenantName := range tenantsByGateway[gatewayKey{gwName, gwNamespace}] {
-			if _, dup := seenTenants[tenantName]; dup {
-				continue
-			}
-			seenTenants[tenantName] = struct{}{}
-			matches = append(matches, match{
-				tenant: tenantName,
-				ref:    maasv1alpha1.TenantGatewayRef{Name: gwName, Namespace: gwNamespace},
-			})
-		}
-	}
-
-	if len(matches) == 1 {
-		m := matches[0]
-		model.Status.ResolvedTenantRef = m.tenant
-		log.Info("Auto-resolved tenant from HTTPRoute gateway",
-			"tenant", m.tenant, "gateway", fmt.Sprintf("%s/%s", m.ref.Namespace, m.ref.Name),
-			"model", fmt.Sprintf("%s/%s", model.Namespace, model.Name))
-		return m.ref, nil
-	}
-
-	if len(matches) > 1 {
-		model.Status.ResolvedTenantRef = ""
-		descs := make([]string, 0, len(matches))
-		for _, m := range matches {
-			descs = append(descs, fmt.Sprintf("%s/%s (tenant %s)", m.ref.Namespace, m.ref.Name, m.tenant))
-		}
-		return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("multiple gateways on HTTPRoute %s/%s match different AITenants: %v; "+
-			"set spec.tenantRef explicitly to select the desired tenant",
-			route.Namespace, route.Name, descs)
+		key := routeParentGateway(route, parentRef)
+		matches = append(matches, tenantsByGateway[key]...)
+		delete(tenantsByGateway, key) // Multiple listeners can reference the same Gateway.
 	}
 
 	model.Status.ResolvedTenantRef = ""
+	if len(matches) > 0 {
+		tenant := matches[0]
+		if len(matches) > 1 {
+			owner, err := r.resolveDisputedGateway(ctx, route, matches)
+			if err != nil {
+				return maasv1alpha1.TenantGatewayRef{}, err
+			}
+			tenant = owner
+		}
+		ref := tenant.Status.GatewayRef
+		model.Status.ResolvedTenantRef = tenant.Name
+		log.Info("Auto-resolved tenant from HTTPRoute gateway",
+			"tenant", tenant.Name, "gateway", fmt.Sprintf("%s/%s", ref.Namespace, ref.Name),
+			"model", fmt.Sprintf("%s/%s", model.Namespace, model.Name))
+		return ref, nil
+	}
+
 	gwDescs := make([]string, 0, len(route.Spec.ParentRefs))
 	for _, pr := range route.Spec.ParentRefs {
 		if !parentRefTargetsGateway(pr) {
@@ -2618,4 +2657,37 @@ func (r *MaaSModelRefReconciler) resolveGatewayRefFromHTTPRoute(ctx context.Cont
 	return maasv1alpha1.TenantGatewayRef{}, fmt.Errorf("no AITenant found for any gateway referenced by HTTPRoute %s/%s (gateways: %v); "+
 		"ensure an AITenant exists with a matching gateway, or set spec.tenantRef explicitly",
 		route.Namespace, route.Name, gwDescs)
+}
+
+// An AITenant can report a Gateway before claiming it. Only a claim for that
+// exact Gateway can break a tie, never a choice between distinct Gateways.
+func (r *MaaSModelRefReconciler) resolveDisputedGateway(ctx context.Context, route *gatewayapiv1.HTTPRoute, matches []*maasv1alpha1.AITenant) (*maasv1alpha1.AITenant, error) {
+	ref := matches[0].Status.GatewayRef
+	for _, tenant := range matches[1:] {
+		if tenant.Status.GatewayRef != ref {
+			descs := make([]string, 0, len(matches))
+			for _, match := range matches {
+				gw := match.Status.GatewayRef
+				descs = append(descs, fmt.Sprintf("%s/%s (tenant %s)", gw.Namespace, gw.Name, match.Name))
+			}
+			return nil, fmt.Errorf("multiple gateways on HTTPRoute %s/%s match different AITenants: %v; "+
+				"set spec.tenantRef explicitly to select the desired tenant",
+				route.Namespace, route.Name, descs)
+		}
+	}
+
+	key := client.ObjectKey{Namespace: r.AITenantNamespace, Name: gatewayClaimName(ref)}
+	var claim corev1.ConfigMap
+	if err := r.apiReader().Get(ctx, key, &claim); client.IgnoreNotFound(err) != nil {
+		return nil, fmt.Errorf("get gateway claim %s for tenant resolution: %w", key, err)
+	}
+	if claim.Data["gatewayName"] == ref.Name && claim.Data["gatewayNamespace"] == ref.Namespace {
+		for _, tenant := range matches {
+			if isClaimOwnedByAITenant(&claim, tenant) {
+				return tenant, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("multiple AITenants report the same Gateway on HTTPRoute %s/%s, cannot verify the claim for Gateway %s/%s",
+		route.Namespace, route.Name, ref.Namespace, ref.Name)
 }

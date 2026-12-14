@@ -106,7 +106,7 @@ The override does not bypass backend validation. The controller still checks tha
 
 ## Multi-Tenant Models
 
-The controller auto-resolves the tenant for a MaaSModelRef from the HTTPRoute's gateway parentRef. Because the platform enforces a 1:1 Gateway-to-Tenant mapping (via the AITenant webhook), the controller can unambiguously derive which tenant owns a model by finding the AITenant whose gateway matches the HTTPRoute's parentRef.
+The controller matches the HTTPRoute's Gateway parent references against each AITenant's `status.gatewayRef`. An AITenant can report a Gateway before it claims it. If several AITenants report the same Gateway, the controller uses the Gateway claim to identify the owner. If it cannot verify the owner, or if different Gateways match different tenants, the MaaSModelRef enters `Failed` and `status.resolvedTenantRef` is cleared.
 
 **Recommended (auto-resolve):** Omit `spec.tenantRef`. The controller resolves the tenant automatically from the gateway configured on the backend resource (LLMInferenceService or ExternalModel HTTPRoute). The MaaSModelRef enters `Pending` state during resolution and moves to `Ready` once the tenant is resolved and governance is attached. If no matching AITenant is found, the model enters `Failed` state with a descriptive message.
 
