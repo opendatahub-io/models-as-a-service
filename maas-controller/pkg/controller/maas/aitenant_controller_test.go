@@ -2255,6 +2255,45 @@ func TestAITenantReconcile_RefusedTenantDeletionPreservesGateway(t *testing.T) {
 	}
 }
 
+func TestAITenantReconcile_GatewayChangeDuringDeletionReleasesOriginalLabels(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	s := aitenantTestScheme(t)
+	tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{
+		Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace, UID: "a",
+		Finalizers: []string{aitenantFinalizer}, Annotations: map[string]string{aitenantAPIKeysRevokedAnnotation: "true"},
+	}}
+	peer := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Name: "team-b", Namespace: tenant.Namespace, UID: "b"}}
+	infra := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "opendatahub", Labels: map[string]string{"a": "true", "shared": "true"},
+		Annotations: map[string]string{gatewayLabelsAnnotation: `{"a":["team-a"],"shared":["team-a","team-b"]}`},
+	}}
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(tenant).WithObjects(infra, peer).Build()
+	r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, AppNamespace: infra.Name, GatewayNamespace: "openshift-ingress"}
+	original, occupied := r.gatewayRefFor(tenant), r.gatewayRefFor(peer)
+	tenant.Status.GatewayRef = original
+	g.Expect(cl.Create(ctx, tenant)).To(Succeed())
+	g.Expect(r.ensureGatewayClaim(ctx, tenant, original)).To(Succeed())
+	g.Expect(r.ensureGatewayClaim(ctx, peer, occupied)).To(Succeed())
+
+	key := client.ObjectKeyFromObject(tenant)
+	g.Expect(cl.Delete(ctx, tenant)).To(Succeed())
+	g.Expect(cl.Get(ctx, key, tenant)).To(Succeed())
+	tenant.Spec.Gateway = &maasv1alpha1.AITenantGatewayRef{Name: occupied.Name}
+	g.Expect(cl.Update(ctx, tenant)).To(Succeed())
+
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(cl.Get(ctx, key, tenant))).To(BeTrue())
+	g.Expect(apierrors.IsNotFound(cl.Get(ctx, client.ObjectKey{Namespace: tenant.Namespace, Name: gatewayClaimName(original)}, &corev1.ConfigMap{}))).To(BeTrue())
+	g.Expect(r.ownsGatewayClaim(ctx, peer, occupied)).To(BeTrue())
+	var got corev1.Namespace
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(infra), &got)).To(Succeed())
+	g.Expect(got.Labels).NotTo(HaveKey("a"))
+	g.Expect(got.Labels).To(HaveKeyWithValue("shared", "true"))
+	g.Expect(got.Annotations).To(HaveKeyWithValue(gatewayLabelsAnnotation, `{"shared":["team-b"]}`))
+}
+
 func TestAITenantGatewayCleanupRequiresMatchingClaim(t *testing.T) {
 	for _, tt := range []struct {
 		name, status, spec, claimed, target string

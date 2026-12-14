@@ -297,7 +297,7 @@ The AITenant admission webhook enforces two rules:
 
 1. **Namespace restriction**: AITenant must be created in the configured infrastructure namespace (default: `ai-tenants`). Creating it in any other namespace is rejected.
 
-2. **Gateway uniqueness**: Each AITenant must reference a unique Gateway. Two AITenants cannot use the same Gateway. The webhook checks all existing AITenants and rejects duplicates.
+2. Each AITenant requires a **unique Gateway**. The webhook checks for conflicts when you create an AITenant or change its Gateway. It skips this check during deletion and on updates that keep the same Gateway. If two AITenants already reference the same Gateway, move one to an unused Gateway or [delete only the unwanted AITenant](#delete-a-tenant).
 
 ## Operator Behavior
 
@@ -336,8 +336,9 @@ The controller finalizer cleans up:
 !!! warning
     User-created RoleBindings are **not** deleted. Remove them manually before or after deleting the AITenant. Stale RoleBindings that reference recreated Roles can re-enable access.
 
-!!! tip "Automated cleanup"
-    Use the `scripts/delete-ai-tenant.sh` script for full cleanup including Gateway:
+!!! warning "Full cleanup deletes the Gateway and tenant namespace"
+    The cleanup script deletes the Gateway named after the tenant and the `ai-tenant-${TENANT_NAME}` namespace, including its contents. If another AITenant references that Gateway or you need to keep the namespace, use only the `oc delete aitenant` command above.
+
     ```bash
     ./scripts/delete-ai-tenant.sh red-team
     ```
