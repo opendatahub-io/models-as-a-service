@@ -24,6 +24,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -47,12 +50,107 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 		pkgtest.WithScheme(clientgoscheme.AddToScheme, maasv1alpha1.AddToScheme),
 		pkgtest.WithCRDs(
 			filepath.Join(crdBases, "maas.opendatahub.io_maassubscriptions.yaml"),
+			filepath.Join(crdBases, "maas.opendatahub.io_maasauthpolicies.yaml"),
 			filepath.Join(crdBases, "maas.opendatahub.io_maastenantconfigs.yaml"),
 			// The AITenant status schema checks share this API server.
 			filepath.Join(crdBases, "maas.opendatahub.io_aitenants.yaml"),
 		),
 	).Start()
 	Expect(envTest.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "maas-subscription-organization"}})).To(Succeed())
+})
+
+var _ = Describe("ConditionReason status admission boundaries", func() {
+	const namespace = "maas-subscription-organization"
+
+	It("validates subscription model and token-rate-limit reasons", func(ctx SpecContext) {
+		strict := client.FieldValidation(metav1.FieldValidationStrict)
+		updateReasons := func(name string, modelReason, rateLimitReason maasv1alpha1.ConditionReason) error {
+			sub := organizationSubscription(name, "")
+			Expect(envTest.Create(ctx, sub, strict)).To(Succeed())
+
+			var current maasv1alpha1.MaaSSubscription
+			Expect(envTest.Get(ctx, client.ObjectKeyFromObject(sub), &current)).To(Succeed())
+			current.Status.ModelRefStatuses = []maasv1alpha1.ModelRefStatus{{
+				ResourceRefStatus: maasv1alpha1.ResourceRefStatus{
+					Name: "model", Namespace: namespace, Ready: true, Reason: modelReason,
+				},
+			}}
+			current.Status.TokenRateLimitStatuses = []maasv1alpha1.TokenRateLimitStatus{{
+				ResourceRefStatus: maasv1alpha1.ResourceRefStatus{
+					Name: "model-trlp", Namespace: namespace, Ready: true, Reason: rateLimitReason,
+				},
+				Model: "model",
+			}}
+			return envTest.Status().Update(ctx, &current, strict)
+		}
+
+		Expect(updateReasons("subscription-reason-valid",
+			maasv1alpha1.ReasonNotApplicable, maasv1alpha1.ReasonNotApplicable)).To(Succeed())
+
+		err := updateReasons("subscription-model-reason-unknown", "VendorSpecificReason", maasv1alpha1.ReasonNotApplicable)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("status.modelRefStatuses[0].reason"))
+		Expect(err.Error()).NotTo(ContainSubstring("status.tokenRateLimitStatuses[0].reason"))
+
+		err = updateReasons("subscription-rate-limit-reason-unknown", maasv1alpha1.ReasonNotApplicable, "VendorSpecificReason")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+		Expect(err.Error()).To(ContainSubstring("status.tokenRateLimitStatuses[0].reason"))
+		Expect(err.Error()).NotTo(ContainSubstring("status.modelRefStatuses[0].reason"))
+	})
+
+	It("validates auth policy reasons", func(ctx SpecContext) {
+		strict := client.FieldValidation(metav1.FieldValidationStrict)
+		updateReason := func(name string, reason maasv1alpha1.ConditionReason) (*maasv1alpha1.MaaSAuthPolicy, error) {
+			policy := authPolicyWithReason(name, reason)
+			status := policy.Status
+			Expect(envTest.Create(ctx, policy, strict)).To(Succeed())
+			var current maasv1alpha1.MaaSAuthPolicy
+			Expect(envTest.Get(ctx, client.ObjectKeyFromObject(policy), &current)).To(Succeed())
+			current.Status = status
+			return &current, envTest.Status().Update(ctx, &current, strict)
+		}
+
+		_, err := updateReason("auth-policy-reason-valid", maasv1alpha1.ReasonNotApplicable)
+		Expect(err).To(Succeed())
+		_, err = updateReason("auth-policy-reason-unknown", "VendorSpecificReason")
+		Expect(apierrors.IsInvalid(err)).To(BeTrue())
+		Expect(err.Error()).To(ContainSubstring("reason"))
+	})
+
+	It("rejects a raw empty subscription reason in each status list", func(ctx SpecContext) {
+		dynamicClient, err := dynamic.NewForConfig(envTest.Config)
+		Expect(err).NotTo(HaveOccurred())
+
+		for _, tc := range []struct {
+			name  string
+			field string
+			entry map[string]any
+		}{
+			{"subscription-empty-model-reason", "modelRefStatuses", map[string]any{
+				"name": "model", "namespace": namespace, "ready": true, "reason": "",
+			}},
+			{"subscription-empty-rate-limit-reason", "tokenRateLimitStatuses", map[string]any{
+				"name": "model-trlp", "namespace": namespace, "ready": true, "reason": "", "model": "model",
+			}},
+		} {
+			By(tc.field)
+			sub := organizationSubscription(tc.name, "")
+			Expect(envTest.Create(ctx, sub)).To(Succeed())
+
+			current := &unstructured.Unstructured{}
+			current.SetGroupVersionKind(schema.GroupVersionKind{
+				Group: "maas.opendatahub.io", Version: "v1alpha1", Kind: "MaaSSubscription",
+			})
+			Expect(envTest.Get(ctx, client.ObjectKeyFromObject(sub), current)).To(Succeed())
+			Expect(unstructured.SetNestedSlice(current.Object, []any{tc.entry}, "status", tc.field)).To(Succeed())
+
+			_, err = dynamicClient.Resource(schema.GroupVersionResource{
+				Group: "maas.opendatahub.io", Version: "v1alpha1", Resource: "maassubscriptions",
+			}).Namespace(namespace).UpdateStatus(ctx, current, metav1.UpdateOptions{})
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "%v", err)
+			Expect(err.Error()).To(ContainSubstring("status." + tc.field + "[0].reason"))
+		}
+	})
 })
 
 var _ = Describe("MaaSSubscription organization association", func() {
@@ -159,4 +257,26 @@ func organizationSubscription(name, organizationID string) *maasv1alpha1.MaaSSub
 		sub.Spec.Organization = &maasv1alpha1.SubscriptionOrganization{ID: organizationID}
 	}
 	return sub
+}
+
+func authPolicyWithReason(name string, reason maasv1alpha1.ConditionReason) *maasv1alpha1.MaaSAuthPolicy {
+	const namespace = "maas-subscription-organization"
+	return &maasv1alpha1.MaaSAuthPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: maasv1alpha1.MaaSAuthPolicySpec{
+			ModelRefs: []maasv1alpha1.ModelRef{{Name: "model", Namespace: namespace}},
+			Subjects: maasv1alpha1.SubjectSpec{
+				Groups: []maasv1alpha1.GroupReference{{Name: "grid-users"}},
+			},
+		},
+		Status: maasv1alpha1.MaaSAuthPolicyStatus{
+			AuthPolicies: []maasv1alpha1.AuthPolicyRefStatus{{
+				ResourceRefStatus: maasv1alpha1.ResourceRefStatus{
+					Name: name + "-kuadrant", Namespace: namespace, Ready: true, Reason: reason,
+				},
+				Model:          "model",
+				ModelNamespace: namespace,
+			}},
+		},
+	}
 }

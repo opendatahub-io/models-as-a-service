@@ -100,7 +100,7 @@ spec:
   endpointOverride: "https://correct-hostname.example.com/my-model"
 ```
 
-The override does not bypass backend validation. The controller still checks that the backend is ready (HTTPRoute accepted, LLMInferenceService ready, etc.). The override only determines the final value written to `status.endpoint` **after** the backend becomes ready. While the backend is not ready, the controller clears `status.endpoint` (sets it to empty string) and sets `status.phase` to `Pending`, regardless of the override value.
+The override does not bypass backend validation. The controller still checks that the backend is ready (HTTPRoute accepted, LLMInferenceService ready, etc.). The override only determines the final value written to `status.endpoint` **after** the backend becomes ready. While the backend is not ready, the controller clears `status.endpoint` (sets it to empty string) and sets `status.phase` to `Pending`, regardless of the override value. While the override is set, the controller doesn't look up the Gateway's OpenShift Route, since the override replaces the endpoint that lookup would produce.
 
 ---
 
@@ -150,7 +150,7 @@ For step-by-step instructions, see [Multi-Tenant Setup — Configure Models](../
 
 | Field | Type | Description |
 |-------|------|-------------|
-| phase | string | One of: `Pending`, `Ready`, `Failed` |
+| phase | string | One of: `Pending`, `Ready`, `Unhealthy`, `Failed`, `Invalid` |
 | endpoint | string | Endpoint URL for the model (auto-discovered or from `endpointOverride`) |
 | httpRouteName | string | Name of the HTTPRoute associated with this model |
 | httpRouteNamespace | string | Namespace of the HTTPRoute |
