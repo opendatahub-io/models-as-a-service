@@ -3739,7 +3739,7 @@
 <p>The override does not bypass backend validation. The controller still checks that the backend is ready (HTTPRoute accepted, LLMInferenceService ready, etc.). The override only determines the final value written to <code>status.endpoint</code> <strong>after</strong> the backend becomes ready. While the backend is not ready, the controller clears <code>status.endpoint</code> (sets it to empty string) and sets <code>status.phase</code> to <code>Pending</code>, regardless of the override value. While the override is set, the controller doesn't look up the Gateway's OpenShift Route, since the override replaces the endpoint that lookup would produce.</p>
 <hr />
 <h2 id="multi-tenant-models">Multi-Tenant Models</h2>
-<p>The controller auto-resolves the tenant for a MaaSModelRef from the HTTPRoute's gateway parentRef. Because the platform enforces a 1:1 Gateway-to-Tenant mapping (via the AITenant webhook), the controller can unambiguously derive which tenant owns a model by finding the AITenant whose gateway matches the HTTPRoute's parentRef.</p>
+<p>The controller matches the HTTPRoute's Gateway parent references against each AITenant's <code>status.gatewayRef</code>. An AITenant can report a Gateway before it claims it. If several AITenants report the same Gateway, the controller uses the Gateway claim to identify the owner. If it cannot verify the owner, or if different Gateways match different tenants, the MaaSModelRef enters <code>Failed</code> and <code>status.resolvedTenantRef</code> is cleared.</p>
 <p><strong>Recommended (auto-resolve):</strong> Omit <code>spec.tenantRef</code>. The controller resolves the tenant automatically from the gateway configured on the backend resource (LLMInferenceService or ExternalModel HTTPRoute). The MaaSModelRef enters <code>Pending</code> state during resolution and moves to <code>Ready</code> once the tenant is resolved and governance is attached. If no matching AITenant is found, the model enters <code>Failed</code> state with a descriptive message.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">maas.opendatahub.io/v1alpha1</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">MaaSModelRef</span>
@@ -3935,7 +3935,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 14, 2026 12:01:33 UTC">December 14, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 14, 2026 22:18:34 UTC">December 14, 2026</span>
   </span>
 
     

@@ -3928,7 +3928,7 @@ Label any other model namespaces manually:
 <p><strong>Namespace restriction</strong>: AITenant must be created in the configured infrastructure namespace (default: <code>ai-tenants</code>). Creating it in any other namespace is rejected.</p>
 </li>
 <li>
-<p><strong>Gateway uniqueness</strong>: Each AITenant must reference a unique Gateway. Two AITenants cannot use the same Gateway. The webhook checks all existing AITenants and rejects duplicates.</p>
+<p>Each AITenant requires a <strong>unique Gateway</strong>. The webhook checks for conflicts when you create an AITenant or change its Gateway. Updates that keep the same Gateway can proceed, including finalizer changes during deletion. If two AITenants already reference the same Gateway, move one to an unused Gateway or <a href="#delete-a-tenant">delete only the unwanted AITenant</a>.</p>
 </li>
 </ol>
 <h2 id="operator-behavior">Operator Behavior</h2>
@@ -3987,11 +3987,11 @@ Label any other model namespaces manually:
 <p class="admonition-title">Warning</p>
 <p>User-created RoleBindings are <strong>not</strong> deleted. Remove them manually before or after deleting the AITenant. Stale RoleBindings that reference recreated Roles can re-enable access.</p>
 </div>
-<div class="admonition tip">
-<p class="admonition-title">Automated cleanup</p>
-<p>Use the <code>scripts/delete-ai-tenant.sh</code> script for full cleanup including Gateway:
+<div class="admonition warning">
+<p class="admonition-title">Full cleanup deletes the Gateway and tenant namespace</p>
+<p>The cleanup script deletes the Gateway named after the tenant and the <code>ai-tenant-${TENANT_NAME}</code> namespace, including its contents. If another AITenant references that Gateway or you need to keep the namespace, use only the <code>oc delete aitenant</code> command above.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>./scripts/delete-ai-tenant.sh<span class="w"> </span>red-team
-</code></pre></div></p>
+</code></pre></div>
 </div>
 <h2 id="known-limitations">Known Limitations</h2>
 <div class="admonition warning">
@@ -4028,7 +4028,7 @@ Label any other model namespaces manually:
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="November 25, 2026 02:17:26 UTC">November 25, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 14, 2026 22:18:34 UTC">December 14, 2026</span>
   </span>
 
     
