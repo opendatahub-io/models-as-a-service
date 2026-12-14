@@ -1092,6 +1092,11 @@ func TestEnrichModelRefsSource(t *testing.T) {
 			expectedSource: "internal",
 		},
 		{
+			name:           "legacy llmisvc kind maps to internal",
+			modelRefKind:   "llmisvc",
+			expectedSource: "internal",
+		},
+		{
 			name:           "empty kind leaves source empty",
 			modelRefKind:   "",
 			expectedSource: "",
@@ -2672,6 +2677,7 @@ func TestSelectLLMInferenceServicePath(t *testing.T) {
 		return ref
 	}
 	renamed := modelRef("published", "LLMInferenceService", "backend", alias)
+	legacyKind := modelRef("published", "llmisvc", "backend", alias)
 	twin := modelRef("twin", "LLMInferenceService", "backend", alias)
 	exact := modelRef("backend", "LLMInferenceService", "backend", alias)
 	other := modelRef("backend", "LLMInferenceService", "other", "publishers/llm/models/other")
@@ -2701,6 +2707,7 @@ func TestSelectLLMInferenceServicePath(t *testing.T) {
 		want    string // empty means denied
 	}{
 		{"service path", models{renamed}, nil, "llm/backend", []string{"published"}, "llm/published"},
+		{"legacy llmisvc kind service path", models{legacyKind}, nil, "llm/backend", []string{"published"}, "llm/published"},
 		{"publisher ID", models{renamed}, nil, alias, []string{"published"}, "llm/published"},
 		{"second ref outside subscription", models{renamed}, models{twin}, "llm/backend", []string{"published"}, "llm/published"},
 		{"wrong namespace", models{renamed}, nil, "other/backend", []string{"published"}, ""},
