@@ -1817,10 +1817,7 @@ func TestAITenantReconcile_DeletionCleansOwnedResourcesButPreservesNamespaceAndU
 	gateway := existingAITenantGateway("team-del")
 	gateway.Labels[aiGatewayTenantLabel] = "preexisting-value"
 	gateway.Annotations[aitenantNameAnnotation] = "team-del"
-	gatewayAuthPolicy := &unstructured.Unstructured{}
-	gatewayAuthPolicy.SetGroupVersionKind(tenantreconcile.GVKAuthPolicy)
-	gatewayAuthPolicy.SetNamespace("openshift-ingress")
-	gatewayAuthPolicy.SetName("team-del-maas-auth")
+	gatewayAuthPolicy := tenantGatewayPolicy(t, gateway.Name, "team-del-maas-auth")
 
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
@@ -1836,6 +1833,7 @@ func TestAITenantReconcile_DeletionCleansOwnedResourcesButPreservesNamespaceAndU
 		GatewayNamespace: "openshift-ingress",
 	}
 
+	g.Expect(r.ensureGatewayClaim(ctx, aitenant, r.gatewayRefFor(aitenant))).To(Succeed())
 	g.Expect(cl.Delete(ctx, aitenant)).To(Succeed())
 
 	key := types.NamespacedName{Name: aitenant.Name, Namespace: aitenant.Namespace}
@@ -2175,6 +2173,257 @@ func TestAITenantReconcile_GatewayClaimBlocksDuplicateGateway(t *testing.T) {
 	g.Expect(ready.Reason).To(Equal("GatewayClaimFailed"))
 	g.Expect(ready.Message).To(ContainSubstring("already claimed"))
 	g.Expect(ready.Message).To(ContainSubstring("team-first"))
+}
+
+func tenantGatewayPolicy(t *testing.T, gateway, name string) *unstructured.Unstructured {
+	t.Helper()
+	policy := newReadyGatewayAuthPolicy("openshift-ingress", name)
+	policy.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "maas-controller"})
+	NewWithT(t).Expect(unstructured.SetNestedMap(policy.Object, map[string]any{
+		"group": gatewayapiv1.GroupVersion.Group, "kind": "Gateway", "name": gateway,
+	}, "spec", "targetRef")).To(Succeed())
+	return policy
+}
+
+func TestAITenantReconcile_RefusedTenantDeletionPreservesGateway(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{"normal", 0},
+		{"forced", time.Nanosecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			s := aitenantTestScheme(t)
+			gw := gatewayWithMatchLabels("gw-a", map[string]string{"example.com/route": "true"})
+			infra := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "opendatahub"}}
+			owner := &maasv1alpha1.AITenant{
+				ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace, UID: "a"},
+				Spec:       maasv1alpha1.AITenantSpec{Gateway: &maasv1alpha1.AITenantGatewayRef{Name: gw.Name}},
+			}
+			cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(owner).WithObjects(owner, gw, infra).Build()
+			recorder := events.NewFakeRecorder(10)
+			r := &AITenantReconciler{
+				Client: cl, Scheme: s, APIReader: cl, AppNamespace: infra.Name,
+				TenantNamespace: "models-as-a-service", GatewayNamespace: gw.Namespace,
+				DeletionTimeout: tt.timeout, Recorder: recorder,
+			}
+			ownerKey := client.ObjectKeyFromObject(owner)
+			reconcileAITenantToActive(t, r, ownerKey)
+			policy := tenantGatewayPolicy(t, gw.Name, "gw-a-maas-auth")
+			g.Expect(cl.Create(ctx, policy)).To(Succeed())
+			claimKey := client.ObjectKey{Namespace: owner.Namespace, Name: gatewayClaimName(r.gatewayRefFor(owner))}
+
+			// The new Gateway is missing, so team-a still holds the old claim.
+			g.Expect(cl.Get(ctx, ownerKey, owner)).To(Succeed())
+			owner.Spec.Gateway.Name = "gw-b"
+			g.Expect(cl.Update(ctx, owner)).To(Succeed())
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: ownerKey})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(cl.Get(ctx, ownerKey, owner)).To(Succeed())
+			g.Expect(apimeta.FindStatusCondition(owner.Status.Conditions, maasv1alpha1.AITenantConditionReady)).To(HaveField("Reason", "GatewayCheckFailed"))
+
+			refused := &maasv1alpha1.AITenant{
+				ObjectMeta: metav1.ObjectMeta{Name: "team-b", Namespace: owner.Namespace, UID: "b"},
+				Spec:       maasv1alpha1.AITenantSpec{Gateway: &maasv1alpha1.AITenantGatewayRef{Name: gw.Name}},
+			}
+			g.Expect(cl.Create(ctx, refused)).To(Succeed())
+			key := client.ObjectKeyFromObject(refused)
+			reconcileAITenantTwice(t, r, key)
+			g.Expect(cl.Get(ctx, key, refused)).To(Succeed())
+			g.Expect(apimeta.FindStatusCondition(refused.Status.Conditions, maasv1alpha1.AITenantConditionReady)).To(HaveField("Reason", "GatewayClaimFailed"))
+			setMapValue(&refused.Annotations, aitenantAPIKeysRevokedAnnotation, "true")
+			g.Expect(cl.Update(ctx, refused)).To(Succeed())
+			g.Expect(cl.Delete(ctx, refused)).To(Succeed())
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(apierrors.IsNotFound(cl.Get(ctx, key, refused))).To(BeTrue())
+			if tt.timeout > 0 {
+				g.Expect(recorder.Events).To(Receive(ContainSubstring("AITenantCleanupForced")))
+			}
+
+			var claim corev1.ConfigMap
+			g.Expect(cl.Get(ctx, claimKey, &claim)).To(Succeed())
+			g.Expect(metav1.IsControlledBy(&claim, owner)).To(BeTrue())
+			g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(policy), policy)).To(Succeed())
+			g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(infra), infra)).To(Succeed())
+			g.Expect(infra.Labels).To(HaveKeyWithValue("example.com/route", "true"))
+			g.Expect(infra.Annotations).To(HaveKeyWithValue(gatewayLabelsAnnotation, `{"example.com/route":["gw-a"]}`))
+		})
+	}
+}
+
+func TestAITenantGatewayCleanupRequiresMatchingClaim(t *testing.T) {
+	for _, tt := range []struct {
+		name, status, spec, claimed, target string
+		deletePolicy, removeLabel           bool
+		unmanaged                           bool
+		claimData                           map[string]string
+	}{
+		{name: "missing claim", spec: "gw-a", target: "gw-a"},
+		{name: "empty claim data", spec: "gw-a", claimed: "gw-a", target: "gw-a", claimData: map[string]string{}},
+		{name: "mismatched claim data", spec: "gw-a", claimed: "gw-a", target: "gw-a", claimData: map[string]string{"gatewayNamespace": "openshift-ingress", "gatewayName": "gw-b"}},
+		{name: "unmanaged policy", spec: "gw-a", claimed: "gw-a", target: "gw-a", unmanaged: true, removeLabel: true},
+		{name: "owned status only", status: "gw-a", spec: "gw-b", claimed: "gw-a", target: "gw-a", deletePolicy: true},
+		{name: "owned spec only", status: "gw-b", spec: "gw-a", claimed: "gw-a", target: "gw-b", removeLabel: true},
+		{name: "different policy target", spec: "gw-a", claimed: "gw-a", target: "gw-b", removeLabel: true},
+		{name: "retargeted default", spec: "gw-a", claimed: "gw-a", target: "gw-a", deletePolicy: true, removeLabel: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			s := aitenantTestScheme(t)
+			tenant := &maasv1alpha1.AITenant{
+				ObjectMeta: metav1.ObjectMeta{Name: tenantreconcile.DefaultAITenantName, Namespace: tenantreconcile.DefaultAITenantNamespace},
+				Spec:       maasv1alpha1.AITenantSpec{Gateway: &maasv1alpha1.AITenantGatewayRef{Name: tt.spec}},
+			}
+			infra := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "opendatahub",
+				Labels:      map[string]string{"route": "true"},
+				Annotations: map[string]string{gatewayLabelsAnnotation: `{"route":["` + tt.spec + `"]}`},
+			}}
+			name := tt.spec
+			if tt.status != "" {
+				tenant.Status.GatewayRef = maasv1alpha1.TenantGatewayRef{Namespace: "openshift-ingress", Name: tt.status}
+				name = tt.status
+			}
+			policy := tenantGatewayPolicy(t, tt.target, name+"-maas-auth")
+			if tt.unmanaged {
+				policy.SetAnnotations(map[string]string{ManagedByODHOperator: "false"})
+			}
+			singleton := tenantGatewayPolicy(t, legacyDefaultGatewayName, maasGatewayAuthPolicyName)
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(infra, policy, singleton).Build()
+			r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, AppNamespace: infra.Name, GatewayNamespace: policy.GetNamespace(), GatewayName: legacyDefaultGatewayName}
+			if tt.claimed != "" {
+				ref := maasv1alpha1.TenantGatewayRef{Namespace: r.GatewayNamespace, Name: tt.claimed}
+				g.Expect(r.ensureGatewayClaim(ctx, tenant, ref)).To(Succeed())
+				if tt.claimData != nil {
+					var claim corev1.ConfigMap
+					g.Expect(cl.Get(ctx, client.ObjectKey{Namespace: tenant.Namespace, Name: gatewayClaimName(ref)}, &claim)).To(Succeed())
+					claim.Data = tt.claimData
+					g.Expect(cl.Update(ctx, &claim)).To(Succeed())
+				}
+			}
+			g.Expect(r.deleteTenantGatewayAuthPolicy(ctx, tenant)).To(Succeed())
+			g.Expect(r.cleanupGatewayLabelsOnDelete(ctx, tenant)).To(Succeed())
+			g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(singleton), singleton)).To(Succeed())
+			err := cl.Get(ctx, client.ObjectKeyFromObject(policy), policy)
+			if tt.deletePolicy {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			var got corev1.Namespace
+			g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(infra), &got)).To(Succeed())
+			if tt.removeLabel {
+				g.Expect(got.Labels).NotTo(HaveKey("route"))
+			} else {
+				g.Expect(got.Labels).To(HaveKeyWithValue("route", "true"))
+			}
+		})
+	}
+}
+
+func TestAITenantGatewayCleanupUsesLiveClaim(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	s := aitenantTestScheme(t)
+	tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{
+		Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace, UID: "old",
+	}}
+	policy := tenantGatewayPolicy(t, tenant.Name, "team-a-maas-auth")
+	infra := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "opendatahub", Labels: map[string]string{"route": "true"},
+		Annotations: map[string]string{gatewayLabelsAnnotation: `{"route":["team-a"]}`},
+	}}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(policy, infra).Build()
+	r := &AITenantReconciler{Client: cl, Scheme: s, AppNamespace: infra.Name, GatewayNamespace: policy.GetNamespace()}
+	ref := r.gatewayRefFor(tenant)
+	g.Expect(r.ensureGatewayClaim(ctx, tenant, ref)).To(Succeed())
+
+	// Simulate a claim handoff while each target is fetched. Only the live
+	// reader sees the new tenant UID. A cached or premature read sees the old one.
+	targetRead := false
+	r.APIReader = interceptor.NewClient(cl, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if claim, ok := obj.(*corev1.ConfigMap); ok {
+				if targetRead {
+					claim.OwnerReferences[0].UID = "new"
+				}
+			} else {
+				targetRead = true
+			}
+			return nil
+		},
+	})
+	g.Expect(r.deleteTenantGatewayAuthPolicy(ctx, tenant)).To(Succeed())
+	targetRead = false
+	g.Expect(r.cleanupGatewayLabelsOnDelete(ctx, tenant)).To(Succeed())
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(policy), policy)).To(Succeed())
+	var got corev1.Namespace
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(infra), &got)).To(Succeed())
+	g.Expect(got.Labels).To(HaveKeyWithValue("route", "true"))
+}
+
+func TestAITenantReconcile_RetriesGatewayCleanupBeforeReleasingClaim(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	s := aitenantTestScheme(t)
+	tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{
+		Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace, UID: "owner",
+		Finalizers: []string{aitenantFinalizer}, Annotations: map[string]string{aitenantAPIKeysRevokedAnnotation: "true"},
+	}}
+	infra := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "opendatahub", Labels: map[string]string{"route": "true"},
+		Annotations: map[string]string{gatewayLabelsAnnotation: `{"route":["team-a"]}`},
+	}}
+	policy := tenantGatewayPolicy(t, tenant.Name, "team-a-maas-auth")
+	failure := errors.New("temporary read error")
+	failRead, failPatch := true, true
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(tenant).WithObjects(tenant, infra, policy).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok && failRead {
+					failRead = false
+					return failure
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*corev1.Namespace); ok && failPatch {
+					failPatch = false
+					return apierrors.NewConflict(schema.GroupResource{Resource: "namespaces"}, obj.GetName(), errors.New("concurrent patch"))
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, AppNamespace: infra.Name, GatewayNamespace: policy.GetNamespace()}
+	ref := r.gatewayRefFor(tenant)
+	g.Expect(r.ensureGatewayClaim(ctx, tenant, ref)).To(Succeed())
+	claimKey := client.ObjectKey{Namespace: tenant.Namespace, Name: gatewayClaimName(ref)}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)}
+	g.Expect(cl.Delete(ctx, tenant)).To(Succeed())
+
+	_, err := r.Reconcile(ctx, req)
+	g.Expect(err).To(MatchError(failure))
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(policy), policy)).To(Succeed())
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+	g.Expect(cl.Get(ctx, claimKey, &corev1.ConfigMap{})).To(Succeed())
+	g.Expect(cl.Get(ctx, req.NamespacedName, tenant)).To(Succeed())
+	g.Expect(tenant.Finalizers).To(ContainElement(aitenantFinalizer))
+
+	_, err = r.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(cl.Get(ctx, claimKey, &corev1.ConfigMap{}))).To(BeTrue())
+	g.Expect(apierrors.IsNotFound(cl.Get(ctx, req.NamespacedName, tenant))).To(BeTrue())
+	var got corev1.Namespace
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(infra), &got)).To(Succeed())
+	g.Expect(got.Labels).NotTo(HaveKey("route"))
 }
 
 func TestAITenantReconcile_GatewayClaimCleanedOnDeletion(t *testing.T) {
@@ -3225,13 +3474,7 @@ func TestAITenantReconcile_DefaultTenantDeletionCompletesInZeroTenantState(t *te
 	userSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "user-preserved", Namespace: tenantNamespace.Name},
 	}
-	gatewayAuthPolicy := &unstructured.Unstructured{}
-	gatewayAuthPolicy.SetGroupVersionKind(tenantreconcile.GVKAuthPolicy)
-	gatewayAuthPolicy.SetName(maasGatewayAuthPolicyName)
-	gatewayAuthPolicy.SetNamespace(gatewayRef.Namespace)
-	gatewayAuthPolicy.SetLabels(map[string]string{
-		"app.kubernetes.io/managed-by": "maas-controller",
-	})
+	gatewayAuthPolicy := tenantGatewayPolicy(t, gatewayRef.Name, maasGatewayAuthPolicyName)
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&maasv1alpha1.AITenant{}).
@@ -4049,6 +4292,7 @@ func TestCleanupGatewayLabelsOnDelete(t *testing.T) {
 		GatewayNamespace: "openshift-ingress",
 	}
 
+	g.Expect(r.ensureGatewayClaim(ctx, aitenant, r.gatewayRefFor(aitenant))).To(Succeed())
 	g.Expect(r.cleanupGatewayLabelsOnDelete(ctx, aitenant)).To(Succeed())
 
 	var ns corev1.Namespace
@@ -4093,6 +4337,7 @@ func TestCleanupGatewayLabelsOnDeletePreservesSharedLabel(t *testing.T) {
 		GatewayNamespace: "openshift-ingress",
 	}
 
+	g.Expect(r.ensureGatewayClaim(ctx, aitenant, r.gatewayRefFor(aitenant))).To(Succeed())
 	g.Expect(r.cleanupGatewayLabelsOnDelete(ctx, aitenant)).To(Succeed())
 
 	var ns corev1.Namespace
@@ -4574,6 +4819,26 @@ func TestAITenantReconcile_RetriesFailedTenantNamespaceLabelPatch(t *testing.T) 
 	g.Expect(ns.Labels).To(HaveKeyWithValue("maas.opendatahub.io/gateway-access-team-a", "true"))
 	g.Expect(cl.Get(ctx, key, &updated)).To(Succeed())
 	g.Expect(apimeta.FindStatusCondition(updated.Status.Conditions, tenantreconcile.ConditionTypeDegraded)).To(BeNil())
+}
+
+func TestReleaseTenantNamespacePreservesSharedGatewayLabels(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	s := aitenantTestScheme(t)
+	tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{
+		Name: tenantreconcile.DefaultAITenantName, Namespace: tenantreconcile.DefaultAITenantNamespace,
+	}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "opendatahub"}}
+	applyAITenantMetadata(ns, tenant, ns.Name)
+	ns.Annotations[gatewayLabelsAnnotation] = `{"` + tenantreconcile.LabelGatewayAccess + `":["other"]}`
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
+	r := &AITenantReconciler{Client: cl, Scheme: s, AppNamespace: ns.Name, TenantNamespace: ns.Name}
+	g.Expect(r.releaseTenantNamespace(ctx, tenant)).To(Succeed())
+	var got corev1.Namespace
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(ns), &got)).To(Succeed())
+	g.Expect(got.Annotations).NotTo(HaveKey(aitenantNameAnnotation))
+	g.Expect(got.Labels).To(Equal(map[string]string{tenantreconcile.LabelGatewayAccess: "true"}))
+	g.Expect(got.Annotations).To(HaveKeyWithValue(gatewayLabelsAnnotation, ns.Annotations[gatewayLabelsAnnotation]))
 }
 
 func TestReleaseTenantNamespaceRemovesGatewayLabels(t *testing.T) {
