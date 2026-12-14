@@ -35,6 +35,7 @@ import (
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/oidcprobe"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
+	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/webhook"
 
 	. "github.com/onsi/gomega"
 )
@@ -1218,6 +1219,94 @@ func TestAITenantReconcile_IgnoresLegacyDefaultGatewayForNonDefaultTenant(t *tes
 	var config maasv1alpha1.MaasTenantConfig
 	g.Expect(cl.Get(context.Background(), client.ObjectKey{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: "ai-tenant-team-migrateme"}, &config)).To(Succeed())
 	g.Expect(config.Annotations).To(HaveKeyWithValue(aitenantNameAnnotation, "team-migrateme"))
+}
+
+func TestAITenantReconcile_RetriesLegacyMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failRead bool
+		message  string
+	}{
+		{name: "legacy Gateway still claimed", message: "already claimed by AITenant"},
+		{name: "temporary legacy Tenant read failure", failRead: true, message: "legacy Tenant unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			ns := tenantreconcile.DefaultAITenantNamespace
+			tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{
+				Name: "migrating", Namespace: ns, UID: "migrating-uid", Finalizers: []string{aitenantFinalizer},
+			}}
+			r := &AITenantReconciler{Scheme: aitenantTestScheme(t), GatewayNamespace: "openshift-ingress"}
+			ref := maasv1alpha1.TenantGatewayRef{Namespace: r.GatewayNamespace, Name: "previous"}
+			legacy := &maasv1alpha1.Tenant{
+				ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.TenantInstanceName, Namespace: r.tenantNamespaceName(tenant)},
+				Spec:       maasv1alpha1.TenantSpec{GatewayRef: ref},
+			}
+			cl := fake.NewClientBuilder().WithScheme(r.Scheme).WithStatusSubresource(tenant).
+				WithObjects(tenant, legacy, existingAITenantGateway(ref.Name)).Build()
+			r.APIReader = cl
+			r.Client = cl
+
+			// The new tenant's implicit Gateway is free. Only the migration patch requests the held Gateway.
+			holder := &maasv1alpha1.AITenant{
+				ObjectMeta: metav1.ObjectMeta{Name: "holder", Namespace: ns, UID: "holder-uid"},
+				Spec:       maasv1alpha1.AITenantSpec{Gateway: &maasv1alpha1.AITenantGatewayRef{Name: "missing"}},
+			}
+			if tc.failRead {
+				r.APIReader = interceptor.NewClient(cl, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*maasv1alpha1.Tenant); ok {
+							return errors.New("legacy Tenant unavailable")
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			} else {
+				g.Expect(cl.Create(ctx, holder)).To(Succeed())
+				g.Expect(r.ensureGatewayClaim(ctx, holder, ref)).To(Succeed())
+				validator := &webhook.AITenantValidator{Client: cl, AITenantNamespace: ns, GatewayNamespace: r.GatewayNamespace}
+				r.Client = interceptor.NewClient(cl, interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if updated, ok := obj.(*maasv1alpha1.AITenant); ok {
+							if _, err := validator.ValidateUpdate(ctx, tenant, updated); err != nil {
+								return err
+							}
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				})
+			}
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)}
+			result, err := r.Reconcile(ctx, req)
+			g.Expect(err).NotTo(HaveOccurred())
+			var current maasv1alpha1.AITenant
+			g.Expect(cl.Get(ctx, req.NamespacedName, &current)).To(Succeed())
+			g.Expect(current.Spec.Gateway).To(BeNil())
+			ready := apimeta.FindStatusCondition(current.Status.Conditions, maasv1alpha1.AITenantConditionReady)
+			g.Expect(ready).To(HaveField("Reason", "LegacyTenantMigrationFailed"))
+			g.Expect(ready.Message).To(ContainSubstring(tc.message))
+			g.Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+
+			// An unchanged failure status must keep the retry scheduled.
+			result, err = r.Reconcile(ctx, req)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+
+			// Neither recovery generates a watched event. Run the scheduled retry.
+			if tc.failRead {
+				r.APIReader = cl
+			} else {
+				g.Expect(r.deleteGatewayClaim(ctx, holder)).To(Succeed())
+			}
+			result, err = r.Reconcile(ctx, req)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(Equal(time.Second))
+			g.Expect(cl.Get(ctx, req.NamespacedName, &current)).To(Succeed())
+			g.Expect(current.Spec.Gateway).To(HaveField("Name", ref.Name))
+		})
+	}
 }
 
 func TestAITenantReconcile_LegacyGatewayNamespaceMismatchFailsMigration(t *testing.T) {

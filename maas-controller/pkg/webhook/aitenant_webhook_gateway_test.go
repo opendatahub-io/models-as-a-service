@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -29,10 +28,7 @@ import (
 )
 
 func TestAITenantValidator_ValidateCreate_GatewayConflict(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := maasv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add scheme: %v", err)
-	}
+	scheme := tenantWebhookScheme(t)
 
 	tests := []struct {
 		name             string
@@ -228,10 +224,7 @@ func TestAITenantValidator_ValidateCreate_GatewayConflict(t *testing.T) {
 }
 
 func TestAITenantValidator_ValidateUpdate_GatewayConflict(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := maasv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add scheme: %v", err)
-	}
+	scheme := tenantWebhookScheme(t)
 
 	tests := []struct {
 		name             string

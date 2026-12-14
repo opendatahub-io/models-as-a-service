@@ -65,6 +65,8 @@ The `MaasTenantConfig/default-tenant` object in each tenant namespace owns MaaS-
 
 The Gateway namespace is controller configuration, not an `AITenant` spec field. The Gateway must already exist, normally after network or cluster administrator approval. The controller only reads the Gateway and reports the resolved reference in `status.gatewayRef`; it does not create, label, annotate, reconcile, adopt, or delete Gateway resources.
 
+When you change `spec.gateway.name`, the tenant keeps its claim on the previous Gateway until it claims the new one. If the new Gateway is missing, the webhook rejects attempts to assign the previous Gateway to another tenant. Create the missing Gateway or correct the first tenant's reference, then retry the assignment after the controller releases the previous claim. The first tenant can also switch back to its previous Gateway.
+
 ### Experimental large-response buffer
 
 For large inference responses such as batched embeddings, MaaS applies a default `64 MB` Envoy listener buffer to the tenant Gateway. Platform administrators may override the experimental value with a Gateway annotation:

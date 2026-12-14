@@ -18,8 +18,6 @@ package maas
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -185,11 +183,14 @@ func (r *AITenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	tenantNamespace := r.tenantNamespaceName(&aitenant)
 	aitenant.Status.TenantNamespace = tenantNamespace
 
-	if migrated, err := r.migrateLegacyTenantPlatformContext(ctx, &aitenant, tenantNamespace); err != nil {
+	if after, err := r.migrateLegacyTenantPlatformContext(ctx, &aitenant, tenantNamespace); err != nil {
 		setAITenantPhase(&aitenant, "Failed", "LegacyTenantMigrationFailed", err.Error())
-		return ctrl.Result{}, r.updateAITenantStatus(ctx, &aitenant, statusSnapshot)
-	} else if migrated {
-		return ctrl.Result{RequeueAfter: time.Second}, nil
+		if statusErr := r.updateAITenantStatus(ctx, &aitenant, statusSnapshot); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: after}, nil
+	} else if after > 0 {
+		return ctrl.Result{RequeueAfter: after}, nil
 	}
 
 	gatewayRef := r.gatewayRefFor(&aitenant)
@@ -854,11 +855,17 @@ func (r *AITenantReconciler) enqueueAITenantForGateway(ctx context.Context, obj 
 	return requests
 }
 
-func (r *AITenantReconciler) migrateLegacyTenantPlatformContext(ctx context.Context, aitenant *maasv1alpha1.AITenant, tenantNamespace string) (bool, error) {
+// migrateLegacyTenantPlatformContext returns the delay before the next pass.
+// Retry failed reads and patches because neither the legacy Tenant nor the
+// Gateway claim blocking a migration patch is watched by this controller.
+func (r *AITenantReconciler) migrateLegacyTenantPlatformContext(ctx context.Context, aitenant *maasv1alpha1.AITenant, tenantNamespace string) (time.Duration, error) {
 	var legacy maasv1alpha1.Tenant
 	key := client.ObjectKey{Name: maasv1alpha1.TenantInstanceName, Namespace: tenantNamespace}
 	if err := r.get(ctx, key, &legacy); err != nil {
-		return false, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 30 * time.Second, err
 	}
 
 	base := aitenant.DeepCopy()
@@ -866,7 +873,7 @@ func (r *AITenantReconciler) migrateLegacyTenantPlatformContext(ctx context.Cont
 		aitenant.Spec.OIDC = legacy.Spec.ExternalOIDC.DeepCopy()
 	}
 	if legacy.Spec.GatewayRef.Namespace != "" && legacy.Spec.GatewayRef.Namespace != r.GatewayNamespace {
-		return false, fmt.Errorf(
+		return 0, fmt.Errorf(
 			"legacy Tenant %s/%s spec.gatewayRef.namespace=%q does not match configured gateway namespace %q; "+
 				"AITenant supports gateway name migration only, so update --gateway-namespace or clear the legacy namespace before migration",
 			legacy.Namespace, legacy.Name, legacy.Spec.GatewayRef.Namespace, r.GatewayNamespace)
@@ -881,12 +888,12 @@ func (r *AITenantReconciler) migrateLegacyTenantPlatformContext(ctx context.Cont
 		aitenant.Spec.Gateway.Name = legacy.Spec.GatewayRef.Name
 	}
 	if equality.Semantic.DeepEqual(base.Spec, aitenant.Spec) {
-		return false, nil
+		return 0, nil
 	}
 	if err := r.Patch(ctx, aitenant, client.MergeFrom(base)); err != nil {
-		return false, fmt.Errorf("patch AITenant with legacy Tenant platform context: %w", err)
+		return 30 * time.Second, fmt.Errorf("patch AITenant with legacy Tenant platform context: %w", err)
 	}
-	return true, nil
+	return time.Second, nil
 }
 
 func (r *AITenantReconciler) isDefaultGateway(gatewayName string) bool {
@@ -1822,44 +1829,12 @@ func (r *AITenantReconciler) upsertWithCreate(ctx context.Context, obj client.Ob
 	return nil
 }
 
-// gatewayClaimName returns a deterministic ConfigMap name for a gateway claim.
-// The name is derived from the gateway namespace and name to ensure uniqueness.
-// Uses 32 hex chars (128 bits) from SHA256 to provide strong collision resistance
-// while staying within the 63-character ConfigMap name limit (14 + 32 = 46 chars).
-// Collision probability with 128 bits: ~1 in 2^64 for birthday attack, which is
-// 18 quintillion operations - effectively zero for realistic cluster sizes.
-func gatewayClaimName(gatewayRef maasv1alpha1.TenantGatewayRef) string {
-	raw := gatewayRef.Namespace + "/" + gatewayRef.Name
-	sum := sha256.Sum256([]byte(raw))
-	hash := hex.EncodeToString(sum[:])[:32]
-	return "gateway-claim-" + hash
+func gatewayClaimName(ref maasv1alpha1.TenantGatewayRef) string {
+	return tenantreconcile.GatewayClaimName(ref)
 }
 
-// isClaimOwnedByAITenant verifies gateway claim ConfigMap ownership using
-// OwnerReferences when present (UID-based, tamper-resistant) with a fallback to
-// annotation-based checks for legacy claims created before OwnerReferences were
-// added. This mitigates the TOCTOU window between the Create-AlreadyExists
-// check and the subsequent Get: if a controller OwnerReference exists but points
-// to a different owner, the claim is rejected even if annotations were spoofed.
-func isClaimOwnedByAITenant(claim *corev1.ConfigMap, aitenant *maasv1alpha1.AITenant) bool {
-	for _, ref := range claim.GetOwnerReferences() {
-		if ref.Controller != nil && *ref.Controller {
-			// Reject if Kind or Name don't match - this claim belongs to someone else.
-			if ref.Kind != "AITenant" || ref.Name != aitenant.Name {
-				return false
-			}
-			// If both UIDs are present, perform strict UID validation for tamper-resistance.
-			if aitenant.UID != "" && ref.UID != "" {
-				return ref.UID == aitenant.UID
-			}
-			// If either UID is missing (legacy claims or test environments), we cannot
-			// perform UID-based validation. Fall through to annotation-based check for
-			// backward compatibility, but ONLY if the Kind and Name already matched above.
-			// Note: this means we trust Kind+Name match when UIDs aren't available.
-			break
-		}
-	}
-	return ownedByAITenant(claim, aitenant)
+func isClaimOwnedByAITenant(claim *corev1.ConfigMap, tenant *maasv1alpha1.AITenant) bool {
+	return tenantreconcile.GatewayClaimOwnedBy(claim, tenant)
 }
 
 // Status records the requested Gateway even when the claim failed. Check the
