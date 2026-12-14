@@ -159,14 +159,30 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Surface the infrastructure namespace so operators know where maas-db-config lives.
 	tenant.Status.InfraNamespace = r.appNamespaceForTenant()
 
+	storedUsageLogs := storedUsageLogsCondition(&tenant)
 	if err := r.deleteUsageLogsEnvoyFilterIfTelemetryDisabled(ctx, log, &tenant); err != nil {
-		log.Error(err, "failed to delete usage-logs EnvoyFilter after telemetry disabled")
+		failureLog := log.WithValues("namespace", tenant.Namespace, "name", tenant.Name)
+		failureLog.Error(err, "failed to delete usage-logs EnvoyFilter after telemetry disabled")
+		if statusErr := r.setUsageLogsCleanupFailureStatus(ctx, &tenant, storedUsageLogs, err); statusErr != nil {
+			failureLog.Error(statusErr, "failed to record usage-logs cleanup failure")
+			return ctrl.Result{}, statusErr
+		}
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+	if !tenantreconcile.IsTelemetryEnabled(tenant.Spec.Telemetry) {
+		setUsageLogsCondition(&tenant, metav1.ConditionFalse, "TelemetryDisabled",
+			"usage-logs EnvoyFilter is not deployed because tenant telemetry is disabled")
+	} else {
+		setUsageLogsCondition(&tenant, metav1.ConditionUnknown, "UsageLogsReconciling",
+			"usage-logs EnvoyFilter reconciliation is pending")
 	}
 
 	// Handle management states
 	result, err := r.handleManagementState(ctx, log, &tenant)
 	if result != nil {
+		if err == nil {
+			r.recordUsageLogsTransition(&tenant, storedUsageLogs)
+		}
 		return *result, err
 	}
 	if err != nil {
@@ -176,6 +192,9 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Validate config and gateway
 	mcfg, platformContext, result, err := r.validateConfigAndGateway(ctx, log, &tenant)
 	if result != nil {
+		if err == nil {
+			r.recordUsageLogsTransition(&tenant, storedUsageLogs)
+		}
 		return *result, err
 	}
 	if err != nil {
@@ -185,6 +204,9 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	// Check dependencies and prerequisites
 	prereqReport, result, err := r.checkDependenciesAndPrerequisites(ctx, &tenant, mcfg)
 	if result != nil {
+		if err == nil {
+			r.recordUsageLogsTransition(&tenant, storedUsageLogs)
+		}
 		return *result, err
 	}
 	if err != nil {
@@ -197,18 +219,24 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// Run platform reconciliation
 	storedIPP := storedIPPResponseModesCondition(&tenant)
-	runRes, result, err := r.reconcilePlatform(ctx, log, &tenant, platformContext, mcfg, storedIPP)
+	runRes, result, usageLogsStatusPersisted, err := r.reconcilePlatform(
+		ctx, log, &tenant, platformContext, mcfg, storedIPP)
 	if result != nil {
+		if err == nil && usageLogsStatusPersisted {
+			r.recordUsageLogsTransition(&tenant, storedUsageLogs)
+		}
 		return *result, err
 	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	usageLogsWarning, err := r.ensureUsageLogsEnvoyFilter(ctx, log, &tenant, platformContext, mcfg)
+	usageLogsWarning, err := r.ensureUsageLogsAndSetFailureStatus(
+		ctx, log, &tenant, storedUsageLogs, platformContext, mcfg)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	preserveUsageLogsSteadyState(&tenant, storedUsageLogs)
 
 	// Aggregate all warnings and set Degraded condition once
 	r.aggregateWarningsAndSetDegraded(&tenant, prereqReport, runRes, usageLogsWarning, batchLimitWarning)
@@ -222,6 +250,7 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 		// The error brings the retry: controller-runtime ignores a requeue delay returned with it.
 		return ctrl.Result{}, err
 	}
+	r.recordUsageLogsTransition(&tenant, storedUsageLogs)
 	return requeueNoLaterThan(final, runRes.RetryAfter), nil
 }
 
@@ -437,7 +466,7 @@ func (r *TenantReconciler) reconcilePlatform(
 	platformContext tenantreconcile.PlatformContext,
 	mcfg *maasv1alpha1.Config,
 	storedIPP *metav1.Condition,
-) (*tenantreconcile.RunResult, *ctrl.Result, error) {
+) (*tenantreconcile.RunResult, *ctrl.Result, bool, error) {
 	appNs := r.appNamespaceForTenant()
 	runRes, err := tenantreconcile.RunPlatformWithReader(
 		ctx, log, r.Client, r.APIReader, r.Scheme, tenant, platformContext,
@@ -448,10 +477,10 @@ func (r *TenantReconciler) reconcilePlatform(
 		log.Error(err, "Tenant platform reconcile failed")
 		setDeploymentsAvailableCondition(tenant, false, "PlatformReconcileFailed", err.Error())
 		if err2 := r.patchStatus(ctx, tenant, "Failed", metav1.ConditionFalse, "PlatformReconcileFailed", err.Error()); err2 != nil {
-			return nil, nil, err2
+			return nil, nil, false, err2
 		}
 		res := ctrl.Result{RequeueAfter: 45 * time.Second}
-		return nil, &res, nil
+		return nil, &res, true, nil
 	}
 	// The apply has happened. The status write in the DeploymentPending branch or in
 	// setFinalStatus stores the condition and records its transition event; the early returns
@@ -461,7 +490,7 @@ func (r *TenantReconciler) reconcilePlatform(
 	if err := r.ensureGatewayManagementAuth(ctx, log, tenant); err != nil {
 		log.Error(err, "failed to ensure gateway management auth, will retry")
 		res := ctrl.Result{RequeueAfter: 45 * time.Second}
-		return nil, &res, nil
+		return nil, &res, false, nil
 	}
 
 	if runRes.DeploymentPending {
@@ -476,14 +505,14 @@ func (r *TenantReconciler) reconcilePlatform(
 			LastTransitionTime: metav1.Now(),
 		})
 		if err := r.Status().Update(ctx, tenant); err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		r.recordIPPResponseModesTransition(tenant, storedIPP)
 		res := requeueNoLaterThan(ctrl.Result{RequeueAfter: 20 * time.Second}, runRes.RetryAfter)
-		return nil, &res, nil
+		return nil, &res, true, nil
 	}
 
-	return runRes, nil, nil
+	return runRes, nil, true, nil
 }
 
 func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
@@ -554,6 +583,121 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 	} else {
 		setTenantCondition(tenant, tenantreconcile.ConditionTypeDegraded, metav1.ConditionFalse, "NoWarnings", "")
 	}
+}
+
+// ensureUsageLogsAndSetFailureStatus keeps MaasTenantConfig status truthful when the
+// usage-log EnvoyFilter itself fails. Without this write, a previously Ready tenant
+// would keep advertising Active while gateway usage records were no longer reconciled.
+func (r *TenantReconciler) ensureUsageLogsAndSetFailureStatus(
+	ctx context.Context,
+	log logr.Logger,
+	tenant *maasv1alpha1.MaasTenantConfig,
+	storedUsageLogs *metav1.Condition,
+	platformContext tenantreconcile.PlatformContext,
+	mcfg *maasv1alpha1.Config,
+) (string, error) {
+	warning, err := r.ensureUsageLogsEnvoyFilter(ctx, log, tenant, platformContext, mcfg)
+	if err == nil {
+		return warning, nil
+	}
+	failureLog := log.WithValues("namespace", tenant.Namespace, "name", tenant.Name)
+	failureLog.Error(err, "failed to reconcile usage-logs EnvoyFilter")
+	if statusErr := r.setUsageLogsFailureStatus(ctx, tenant, storedUsageLogs, err); statusErr != nil {
+		failureLog.Error(statusErr, "failed to mark MaasTenantConfig degraded after usage-logs failure")
+		return "", statusErr
+	}
+	return "", err
+}
+
+func (r *TenantReconciler) setUsageLogsFailureStatus(
+	ctx context.Context,
+	tenant *maasv1alpha1.MaasTenantConfig,
+	stored *metav1.Condition,
+	cause error,
+) error {
+	const reason = "UsageLogsReconcileFailed"
+	tenant.Status.Phase = "Degraded"
+	setDeploymentsAvailableCondition(
+		tenant, true, "DeploymentsReady",
+		"maas-api deployment and payload-processing EnvoyFilter are available",
+	)
+	setUsageLogsCondition(tenant, metav1.ConditionFalse, reason, cause.Error())
+	setTenantCondition(tenant, tenantreconcile.ReadyConditionType, metav1.ConditionFalse,
+		reason, cause.Error())
+	setTenantCondition(tenant, tenantreconcile.ConditionTypeDegraded, metav1.ConditionTrue,
+		reason, cause.Error())
+	if err := r.Status().Update(ctx, tenant); err != nil {
+		return err
+	}
+	r.recordUsageLogsTransition(tenant, stored)
+	return nil
+}
+
+func (r *TenantReconciler) setUsageLogsCleanupFailureStatus(
+	ctx context.Context,
+	tenant *maasv1alpha1.MaasTenantConfig,
+	stored *metav1.Condition,
+	cause error,
+) error {
+	const reason = "UsageLogsCleanupFailed"
+	tenant.Status.Phase = "Degraded"
+	setUsageLogsCondition(tenant, metav1.ConditionFalse, reason, cause.Error())
+	setTenantCondition(tenant, tenantreconcile.ReadyConditionType, metav1.ConditionFalse,
+		reason, cause.Error())
+	setTenantCondition(tenant, tenantreconcile.ConditionTypeDegraded, metav1.ConditionTrue,
+		reason, cause.Error())
+	if err := r.Status().Update(ctx, tenant); err != nil {
+		return err
+	}
+	r.recordUsageLogsTransition(tenant, stored)
+	return nil
+}
+
+func setUsageLogsCondition(
+	tenant *maasv1alpha1.MaasTenantConfig,
+	status metav1.ConditionStatus,
+	reason,
+	message string,
+) {
+	setTenantCondition(tenant, tenantreconcile.ConditionUsageLogsAvailable, status, reason, message)
+}
+
+func storedUsageLogsCondition(tenant *maasv1alpha1.MaasTenantConfig) *metav1.Condition {
+	cond := apimeta.FindStatusCondition(tenant.Status.Conditions, tenantreconcile.ConditionUsageLogsAvailable)
+	if cond == nil {
+		return nil
+	}
+	stored := *cond
+	return &stored
+}
+
+func preserveUsageLogsSteadyState(tenant *maasv1alpha1.MaasTenantConfig, stored *metav1.Condition) {
+	if stored == nil {
+		return
+	}
+	cond := apimeta.FindStatusCondition(tenant.Status.Conditions, tenantreconcile.ConditionUsageLogsAvailable)
+	if cond == nil || cond.Status != stored.Status || cond.Reason != stored.Reason {
+		return
+	}
+	cond.LastTransitionTime = stored.LastTransitionTime
+}
+
+func (r *TenantReconciler) recordUsageLogsTransition(
+	tenant *maasv1alpha1.MaasTenantConfig,
+	stored *metav1.Condition,
+) {
+	cond := apimeta.FindStatusCondition(tenant.Status.Conditions, tenantreconcile.ConditionUsageLogsAvailable)
+	if r.Recorder == nil || cond == nil || (stored != nil && stored.Status == cond.Status && stored.Reason == cond.Reason) {
+		return
+	}
+	eventType := corev1.EventTypeWarning
+	if cond.Status == metav1.ConditionTrue ||
+		cond.Reason == "UsageLogsReconciling" ||
+		cond.Reason == "TelemetryDisabled" {
+		eventType = corev1.EventTypeNormal
+	}
+	r.Recorder.Eventf(tenant, nil, eventType, cond.Reason, "ReconcileUsageLogsEnvoyFilter",
+		"%s", truncateMessage(cond.Message, eventNoteMaxLen))
 }
 
 func (r *TenantReconciler) attemptLegacyCleanup(ctx context.Context, log logr.Logger) {
@@ -860,11 +1004,6 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 		},
 		{
 			gvk:       tenantreconcile.GVKEnvoyFilter,
-			name:      tenantreconcile.UsageLogsEnvoyFilterName(tenantID),
-			namespace: gatewayNs,
-		},
-		{
-			gvk:       tenantreconcile.GVKEnvoyFilter,
 			name:      tenantreconcile.GatewayContentEncodingEnvoyFilterName(tenantID),
 			namespace: gatewayNs,
 		},
@@ -904,6 +1043,11 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 			return err
 		}
 		log.Info("Deleted tenant resource", "gvk", res.gvk.Kind, "name", res.name, "namespace", res.namespace)
+	}
+
+	if err := r.deleteUsageLogsEnvoyFilterIfExists(ctx, log,
+		tenantreconcile.UsageLogsEnvoyFilterName(tenantID)); err != nil {
+		return err
 	}
 
 	return r.deleteBatchCreationLimits(ctx, log, tenant, nil)

@@ -16,6 +16,7 @@ func TestPatchUsageLogsClusterAddress(t *testing.T) {
 			"spec": map[string]any{
 				"configPatches": []any{
 					map[string]any{
+						"applyTo": "CLUSTER",
 						"patch": map[string]any{
 							"value": map[string]any{
 								"load_assignment": map[string]any{
