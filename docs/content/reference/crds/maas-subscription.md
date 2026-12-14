@@ -80,6 +80,10 @@ When `inferencePriority` is set, the `InferenceObjectivesReady` condition summar
 
 Request priority never fails a subscription. When `inferencePriority` is set and a model reports `ReconcileFailed`, `ObjectiveConflict`, `NotOnTenantGateway`, or `Unsupported`, an otherwise `Active` subscription becomes `Degraded`, which keeps access. Pending states and a missing InferenceObjective API do not change the phase. The status reports controller progress, not confirmation that the inference scheduler has applied the priority.
 
+## Status: BillingAttributionWarning
+
+The controller sets `BillingAttributionWarning` to `True` with reason `NoOrganization` when `spec.organization` is not set. This is a non-fatal warning: inference remains available, but usage cannot be attributed to a stable organization for billing. Legacy `spec.tokenMetadata.organizationId` may still be used by existing telemetry, but it does not clear this warning because it is not the stable subscription organization association. The condition is removed when `spec.organization.id` is present.
+
 ## Annotations
 
 MaaSSubscription supports standard Kubernetes and OpenShift annotations for use by `kubectl`, the OpenShift console, and other tooling.

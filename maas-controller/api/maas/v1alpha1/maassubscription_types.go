@@ -236,6 +236,10 @@ type TokenRateLimitStatus struct {
 // spec.inferencePriority are reconciled. It is only set when spec.inferencePriority is set.
 const ConditionInferenceObjectivesReady = "InferenceObjectivesReady"
 
+// ConditionBillingAttributionWarning is a non-fatal warning that usage lacks a
+// stable organization association for billing.
+const ConditionBillingAttributionWarning = "BillingAttributionWarning"
+
 // FlowControlReason is a machine-readable reason for a model's request-priority status.
 // It is intentionally not an enum in the CRD so reasons can be added without a CRD update.
 // +kubebuilder:validation:MaxLength=64
