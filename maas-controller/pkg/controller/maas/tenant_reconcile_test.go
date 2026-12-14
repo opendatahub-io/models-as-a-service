@@ -3,6 +3,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
@@ -636,6 +639,60 @@ func TestTenantReconcile_UnexpectedManagementStateSetsFailedPhase(t *testing.T) 
 	readyCond := apimeta.FindStatusCondition(updated.Status.Conditions, tenantreconcile.ReadyConditionType)
 	g.Expect(readyCond).NotTo(BeNil())
 	g.Expect(readyCond.Reason).To(Equal("UnexpectedManagementState"))
+}
+
+func TestTenantReconcile_StopsOnStatusWriteError(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		state      string
+		wantReason string
+	}{
+		{"invalid management state", "InvalidState", "UnexpectedManagementState"},
+		{"missing AuthConfig CRD", managementStateManaged, "DependenciesNotAvailable"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			s := tenantTestScheme(t)
+			utilruntime.Must(gatewayapiv1.Install(s))
+
+			tenant := &maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+				Name:        maasv1alpha1.MaasTenantConfigInstanceName,
+				Namespace:   "models-as-a-service",
+				Annotations: map[string]string{managementStateAnnotation: tt.state},
+			}}
+			config := &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: "ct-uid"}}
+			gateway := &gatewayapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: testTenantGatewayName, Namespace: testTenantGatewayNamespace}}
+
+			writeErr := errors.New("tenant status update failed")
+			var reasons []string
+			cl := fake.NewClientBuilder().WithScheme(s).
+				WithObjects(tenant, config, gateway).
+				WithStatusSubresource(tenant).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						attempt, ok := obj.(*maasv1alpha1.MaasTenantConfig)
+						g.Expect(ok).To(BeTrue())
+						ready := apimeta.FindStatusCondition(attempt.Status.Conditions, tenantreconcile.ReadyConditionType)
+						g.Expect(ready).NotTo(BeNil())
+						reasons = append(reasons, ready.Reason)
+						if len(reasons) == 1 {
+							g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+							return writeErr
+						}
+						return c.SubResource(sub).Update(ctx, obj, opts...)
+					},
+				}).Build()
+			r := &TenantReconciler{
+				Client: cl, Scheme: s, AppNamespace: tenant.Namespace, ManifestPath: t.TempDir(),
+				GatewayName: gateway.Name, GatewayNamespace: gateway.Namespace,
+			}
+
+			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)})
+			g.Expect(reasons).To(Equal([]string{tt.wantReason}))
+			g.Expect(err).To(MatchError(writeErr))
+			g.Expect(res).To(BeZero())
+		})
+	}
 }
 
 func TestTenantReconcile_ConfigMissingSkipsPlatform(t *testing.T) {
