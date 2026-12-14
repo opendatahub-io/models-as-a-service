@@ -2540,6 +2540,60 @@ func TestAITenantReconcile_DeletionCleansAllClaimsIncludingStale(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 }
 
+func TestAPIKeyRevocationJobSecurityContext(t *testing.T) {
+	const appNS = "maas-system"
+	scheme := aitenantTestScheme(t)
+	for _, tc := range []struct {
+		name string
+		xks  bool
+	}{
+		{name: "xKS", xks: true},
+		{name: "OpenShift"},
+	} {
+		checkJob := func(t *testing.T, c client.Client) {
+			t.Helper()
+			g := NewWithT(t)
+			var jobs batcv1.JobList
+			g.Expect(c.List(t.Context(), &jobs, client.InNamespace(appNS))).To(Succeed())
+			g.Expect(jobs.Items).To(HaveLen(1))
+			pod := jobs.Items[0].Spec.Template.Spec
+			g.Expect(pod.SecurityContext).NotTo(BeNil())
+			g.Expect(pod.SecurityContext.RunAsNonRoot).To(HaveValue(BeTrue()))
+			g.Expect(pod.Containers).To(HaveLen(1))
+			g.Expect(pod.Containers[0].SecurityContext).NotTo(BeNil())
+			g.Expect(pod.Containers[0].SecurityContext.RunAsNonRoot).To(HaveValue(BeTrue()))
+			g.Expect(pod.Containers[0].SecurityContext.RunAsUser).To(BeNil())
+			if tc.xks {
+				g.Expect(pod.SecurityContext.RunAsUser).To(HaveValue(Equal(int64(1001))))
+			} else {
+				g.Expect(pod.SecurityContext.RunAsUser).To(BeNil())
+			}
+		}
+
+		t.Run(tc.name+"/AITenant", func(t *testing.T) {
+			tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(aitenantRevocationOperandObjects(appNS, tenant.Name)...).Build()
+			r := &AITenantReconciler{Client: c, AppNamespace: appNS, IsXKS: tc.xks}
+			_, err := r.ensureTenantAPIKeysRevoked(t.Context(), tenant)
+			NewWithT(t).Expect(err).NotTo(HaveOccurred())
+			checkJob(t, c)
+		})
+
+		t.Run(tc.name+"/MaaSSubscription", func(t *testing.T) {
+			sub := newMaaSSubscription("sub-delete", "models-as-a-service", "team-a", "llm", 100)
+			config := &maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+				Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: sub.Namespace,
+			}}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(config).Build()
+			r := &MaaSSubscriptionReconciler{Client: c, AppNamespace: appNS, IsXKS: tc.xks}
+			_, err := r.ensureSubscriptionAPIKeysRevoked(t.Context(), ctrl.Log, sub)
+			NewWithT(t).Expect(err).NotTo(HaveOccurred())
+			checkJob(t, c)
+		})
+	}
+}
+
 func TestAITenantReconcile_DeletionCreatesAPIKeyRevocationJob(t *testing.T) {
 	g := NewWithT(t)
 	s := aitenantTestScheme(t)
