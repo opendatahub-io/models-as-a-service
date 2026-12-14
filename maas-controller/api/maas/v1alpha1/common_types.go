@@ -49,6 +49,12 @@ const (
 	ConditionOpenShiftRouteLookupReady = "OpenShiftRouteLookupReady"
 )
 
+// ReasonEnforcementUnconfirmed is the reason of an enforcement condition with status Unknown.
+// The policy engine has not reported on the current generation of the policy, which has no time
+// limit, or it has reported "not enforced yet" for less than two minutes. It is not a
+// ConditionReason: the per-item statuses do not accept it.
+const ReasonEnforcementUnconfirmed = "EnforcementUnconfirmed"
+
 // ConditionReason represents a machine-readable reason for a status condition.
 // +kubebuilder:validation:Enum=Reconciled;ReconcileFailed;PartialFailure;Valid;NotFound;GetFailed;Accepted;AcceptedEnforced;NotAccepted;Enforced;NotEnforced;BackendNotReady;ConditionsNotFound;InvalidSpec;Unknown;NotApplicable;NoPairingFound;GovernancePaired;GovernanceGap;GovernanceParentMissing;GovernanceParentTerminating;GovernanceTenantMismatch;RuntimeHealthy;RuntimeHealthFailure
 type ConditionReason string
@@ -86,7 +92,7 @@ const (
 	// ReasonEnforced indicates the policy is actively enforced.
 	ReasonEnforced ConditionReason = "Enforced"
 
-	// ReasonNotEnforced indicates the policy is not yet enforced.
+	// ReasonNotEnforced indicates the policy engine reports that the policy is not enforced.
 	ReasonNotEnforced ConditionReason = "NotEnforced"
 
 	// ReasonBackendNotReady indicates the backend service is not ready.
