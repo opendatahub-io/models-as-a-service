@@ -1,5 +1,8 @@
 # ExternalModel RBAC: Service Creation Failures
 
+!!! note "Applies to the deprecated kind only"
+    This page covers existing `maas.opendatahub.io` ExternalModels, which maas-controller reconciles. RHOAI 3.6 rejects new ones, and ai-gateway-controller reconciles the current `inference.opendatahub.io` kind: see the [ExternalModel reference](../reference/crds/external-model.md#deprecated-maasopendatahubio-externalmodel).
+
 ## Symptoms
 
 ExternalModel-backed MaaSModelRef objects remain `Pending` with backend-not-ready status. The `external-model-reconciler` logs show:
@@ -54,7 +57,7 @@ Verify the ServiceAccount has the required permission:
 # Replace NAMESPACE with the ExternalModel namespace (e.g., llm)
 # Replace SA_NAMESPACE with the controller namespace (e.g., opendatahub)
 
-oc auth can-i update externalmodels --subresource=finalizers \
+oc auth can-i update externalmodels.maas.opendatahub.io --subresource=finalizers \
   -n NAMESPACE \
   --as=system:serviceaccount:SA_NAMESPACE:maas-controller
 ```
@@ -62,7 +65,7 @@ oc auth can-i update externalmodels --subresource=finalizers \
 Expected output: `yes`
 
 !!! warning "Common Pitfall"
-    Do not use `oc auth can-i update externalmodels/finalizers` (slash notation). This form often returns `no` even when the permission exists. Always use `--subresource=finalizers` for accurate results.
+    Do not use `oc auth can-i update externalmodels.maas.opendatahub.io/finalizers` (slash notation). This form often returns `no` even when the permission exists. Always use `--subresource=finalizers` for accurate results.
 
 ## Related
 
