@@ -3,6 +3,7 @@ package tenantreconcile
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,14 +14,19 @@ import (
 	"strings"
 	"testing"
 
+	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
+
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/matcher/action/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_to_metadata/v3"
 )
 
 const (
@@ -189,7 +195,7 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			assert.Equal(t, `^([A-Za-z0-9._-]{1,128})(,.*)?$`, nestedString(
 				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "regex"))
 			assert.Equal(t, int64(512), nestedInt64(
-				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "google_re2", "max_program_size", "value"))
+				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "google_re2", "max_program_size"))
 			assert.Equal(t, `\1`, nestedString(
 				t, requestIDRule, "on_header_present", "regex_value_rewrite", "substitution"))
 			preAuthRemovedHeaders := map[string]bool{}
@@ -277,6 +283,17 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 				nestedString(t, identityStrip, "match", "listener", "filterChain", "filter", "subFilter", "name"))
 			assert.Equal(t, "type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher",
 				nestedString(t, identityStrip, "patch", "value", "typed_config", "@type"))
+			typedConfig, found, err := unstructured.NestedMap(
+				identityStrip, "patch", "value", "typed_config")
+			require.NoError(t, err)
+			require.True(t, found)
+			delete(typedConfig, "@type")
+			typedConfigJSON, err := json.Marshal(typedConfig)
+			require.NoError(t, err)
+			var extensionWithMatcher matchingv3.ExtensionWithMatcher
+			require.NoError(t, protojson.Unmarshal(typedConfigJSON, &extensionWithMatcher),
+				"identity strip config: %s", typedConfigJSON)
+			require.NoError(t, extensionWithMatcher.ValidateAll())
 			rules, found, err := unstructured.NestedSlice(
 				identityStrip, "patch", "value", "typed_config", "extension_config", "typed_config", "request_rules")
 			require.NoError(t, err)
@@ -314,22 +331,31 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			require.Len(t, matches, 1)
 			matcher, ok := matches[0].(map[string]any)
 			require.True(t, ok, "identity-strip matcher is not an object")
-			predicates, found, err := unstructured.NestedSlice(matcher, "predicate", "or_matcher", "predicate")
+			assert.Equal(t, "skip-filter", nestedString(t, matcher, "on_match", "action", "name"))
+			assert.Equal(t,
+				"type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter",
+				nestedString(t, matcher, "on_match", "action", "typed_config", "@type"))
+			predicates, found, err := unstructured.NestedSlice(
+				matcher, "predicate", "not_matcher", "or_matcher", "predicate")
 			require.NoError(t, err)
 			require.True(t, found)
-			gotSuffixes := make([]string, 0, len(predicates))
+			gotRegexes := make([]string, 0, len(predicates))
 			for _, predicateValue := range predicates {
 				predicate, ok := predicateValue.(map[string]any)
 				require.True(t, ok, "identity-strip path predicate is not an object")
-				gotSuffixes = append(gotSuffixes, nestedString(
-					t, predicate, "single_predicate", "value_match", "suffix"))
+				gotRegexes = append(gotRegexes, nestedString(
+					t, predicate, "single_predicate", "value_match", "safe_regex", "regex"))
+				_, hasEngine, err := unstructured.NestedMap(
+					predicate, "single_predicate", "value_match", "safe_regex", "google_re2")
+				require.NoError(t, err)
+				require.True(t, hasEngine, "identity-strip path regex must select Google RE2")
 			}
 			assert.ElementsMatch(t, []string{
-				"/v1/chat/completions",
-				"/v1/completions",
-				"/v1/embeddings",
-				"/v1/rerank",
-			}, gotSuffixes)
+				`^[^?]*/v1/chat/completions(\?.*)?$`,
+				`^[^?]*/v1/completions(\?.*)?$`,
+				`^[^?]*/v1/embeddings(\?.*)?$`,
+				`^[^?]*/v1/rerank(\?.*)?$`,
+			}, gotRegexes)
 		})
 	}
 }

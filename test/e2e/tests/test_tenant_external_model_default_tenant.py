@@ -129,7 +129,9 @@ def _provision_model(tracked: list, prefix: str) -> dict:
         "provider": f"{name}-provider",
         "secret_name": f"{name}-cred",
         "credential": f"sk-extmod-{suffix}",
-        "path_tag": f"{name}-{uuid.uuid4().hex[:6]}",
+        # End the echoed provider path with a supported inference endpoint so the
+        # provider identity strip exercises the same matcher as real inference calls.
+        "path_tag": f"{name}-{uuid.uuid4().hex[:6]}/v1/chat/completions",
     }
     _apply_cr(
         {
@@ -377,12 +379,18 @@ def _wait_for_subscription_header(gateway_url: str, model: dict, api_key: str) -
 
 
 def _infer(
-    gateway_url: str, model: dict, api_key: str, extra_headers: dict | None = None, **retry
+    gateway_url: str,
+    model: dict,
+    api_key: str,
+    extra_headers: dict | None = None,
+    path_query: str = "",
+    **retry,
 ) -> requests.Response:
     """POST a chat completion to the model's echo path through a Gateway."""
     return _request_with_gateway_retry(
         requests.post,
-        f"{gateway_url}/{model['namespace']}/{model['name']}/anything/{model['path_tag']}",
+        f"{gateway_url}/{model['namespace']}/{model['name']}/anything/{model['path_tag']}"
+        + (f"?{path_query}" if path_query else ""),
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -558,6 +566,7 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             implicit_model["model"],
             implicit_model["api_key"],
             extra_headers=spoofed,
+            path_query="stream=true",
         )
         assert response.status_code == 200, (
             f"expected 200 through {DEFAULT_GATEWAY_NAME}, got {response.status_code}: "

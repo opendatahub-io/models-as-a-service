@@ -64,8 +64,7 @@ spec:
                 regex_value_rewrite:
                   pattern:
                     google_re2:
-                      max_program_size:
-                        value: 512
+                      max_program_size: 512
                     regex: '^([A-Za-z0-9._-]{1,128})(,.*)?$'
                   substitution: "\\1"
             - header: X-LLM-D-Inference-Priority-Class
@@ -301,38 +300,55 @@ spec:
             xds_matcher:
               matcher_list:
                 matchers:
-                  - predicate:
-                      or_matcher:
-                        predicate:
-                          - single_predicate:
-                              input:
-                                name: request-headers
-                                typed_config:
-                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                                  header_name: ":path"
-                              value_match:
-                                suffix: "/v1/chat/completions"
-                          - single_predicate:
-                              input:
-                                name: request-headers
-                                typed_config:
-                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                                  header_name: ":path"
-                              value_match:
-                                suffix: "/v1/completions"
-                          - single_predicate:
-                              input:
-                                name: request-headers
-                                typed_config:
-                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                                  header_name: ":path"
-                              value_match:
-                                suffix: "/v1/embeddings"
-                          - single_predicate:
-                              input:
-                                name: request-headers
-                                typed_config:
-                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                                  header_name: ":path"
-                              value_match:
-                                suffix: "/v1/rerank"
+                  # ExtensionWithMatcher runs the wrapped filter when no action resolves.
+                  # Skip every non-inference path, notably the maas-api routes, so their
+                  # trusted identity headers remain available; inference paths run the strip.
+                  - on_match:
+                      action:
+                        name: skip-filter
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter
+                    predicate:
+                      not_matcher:
+                        or_matcher:
+                          predicate:
+                            - single_predicate:
+                                input:
+                                  name: request-headers
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                    header_name: ":path"
+                                value_match:
+                                  safe_regex:
+                                    google_re2: {}
+                                    regex: '^[^?]*/v1/chat/completions(\?.*)?$'
+                            - single_predicate:
+                                input:
+                                  name: request-headers
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                    header_name: ":path"
+                                value_match:
+                                  safe_regex:
+                                    google_re2: {}
+                                    regex: '^[^?]*/v1/completions(\?.*)?$'
+                            - single_predicate:
+                                input:
+                                  name: request-headers
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                    header_name: ":path"
+                                value_match:
+                                  safe_regex:
+                                    google_re2: {}
+                                    regex: '^[^?]*/v1/embeddings(\?.*)?$'
+                            - single_predicate:
+                                input:
+                                  name: request-headers
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                    header_name: ":path"
+                                value_match:
+                                  safe_regex:
+                                    google_re2: {}
+                                    regex: '^[^?]*/v1/rerank(\?.*)?$'
