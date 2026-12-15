@@ -3454,9 +3454,15 @@ Red Hat OpenShift AI (RHOAI). MaaS is installed by enabling it in the DataScienc
 <td>v1.2+</td>
 </tr>
 <tr>
-<td>v0.1.0+</td>
+<td>v0.1.0 – v0.2.x</td>
 <td>4.19.9+</td>
 <td>v1.4.2+ / v1.3</td>
+<td>v1.2+</td>
+</tr>
+<tr>
+<td>Unreleased (RHOAI 3.6)</td>
+<td>4.19.9+</td>
+<td>v1.4.2+ (except v1.6.0) / v1.5.1+</td>
 <td>v1.2+</td>
 </tr>
 </tbody>
@@ -3470,14 +3476,26 @@ unauthenticated. Upgrade to <strong>RHCL v1.4.1+</strong>. See
 for diagnosis.</p>
 </div>
 <div class="admonition warning">
-<p class="admonition-title">RHOAI 3.6 — use RHCL v1.5</p>
-<p>For RHOAI 3.6, use <strong>RHCL v1.5.0+</strong> (OLM channel <code>stable-1.5</code>). On RHCL 1.4.x,
-including the 1.4.3 that the default <code>stable</code> channel installs, a provider error
-response without token usage can hang for a caller with two or more
-MaaSSubscriptions while a TokenRateLimitPolicy is active
-(<a href="https://github.com/Kuadrant/wasm-shim/issues/425">Kuadrant/wasm-shim#425</a>).
-The 1.4 backport is not merged, and <code>stable-1.4</code> (1.4.4) is not a confirmed fix.
-When upgrading, switch the RHCL Subscription channel to <code>stable-1.5</code>.</p>
+<p class="admonition-title">RHOAI 3.6 — use RHCL v1.5.1</p>
+<p>For RHOAI 3.6, use <strong>RHCL v1.5.1+</strong> (OLM channel <code>stable-1.5</code>).</p>
+<ul>
+<li><strong>RHCL 1.5.0:</strong> the gateway closes every request still open after about 45 s,
+  streamed or not, and the client gets a truncated response with no error. On a
+  fresh install the gateway can also be OOM-killed in a loop. RHOAI 3.6 creates the
+  <code>maas-telemetry</code> TelemetryPolicy for every tenant, and RHCL 1.5.0 renders its
+  labels in random order, so it rewrites the gateway's Wasm EnvoyFilter every few
+  seconds and each rewrite drains the listener
+  (<a href="https://github.com/Kuadrant/kuadrant-operator/pull/2398">Kuadrant/kuadrant-operator#2398</a>).</li>
+<li><strong>RHCL 1.4.x</strong>, including the 1.4.3 that the default <code>stable</code> channel installs:
+  a provider error response without token usage can hang for a caller with two or
+  more MaaSSubscriptions while a TokenRateLimitPolicy is active
+  (<a href="https://github.com/Kuadrant/wasm-shim/issues/425">Kuadrant/wasm-shim#425</a>).
+  The 1.4 backport is not merged, and <code>stable-1.4</code> is not a confirmed fix.</li>
+</ul>
+<p>On ODH, community Kuadrant v1.6.0 has the same bug as RHCL 1.5.0. Earlier versions are
+not affected; on v1.6.0, upgrade to v1.6.1 or later.</p>
+<p>When upgrading, switch the RHCL Subscription channel to <code>stable-1.5</code> and check that
+the installed CSV is <code>rhcl-operator.v1.5.1</code> or later.</p>
 </div>
 <div class="admonition note">
 <p class="admonition-title">Other Kubernetes flavors</p>
@@ -3501,7 +3519,7 @@ resources.</p>
 <p>MaaS requires Red Hat OpenShift AI (RHOAI) version 3.0 or later, with the Model Serving
 component enabled (KServe) and properly configured for deploying models with
 <code>LLMInferenceService</code> resources.</p>
-<p>A specific requirement for MaaS v0.1.0+ is to set up RHOAI Model Serving with Red Hat Connectivity Link (RHCL) v1.3 or later.</p>
+<p>A specific requirement for MaaS v0.1.0+ is to set up RHOAI Model Serving with Red Hat Connectivity Link (RHCL) v1.3 or later. RHOAI 3.6 requires RHCL v1.5.1 or later; see <a href="#version-compatibility">Version Compatibility</a>.</p>
 <h2 id="observability-prerequisites-recommended">Observability Prerequisites (Recommended)</h2>
 <p>If you plan to use MaaS dashboards, showback, or usage metrics, the ODH monitoring stack needs to be enabled in the <a href="../platform-setup/#install-platform-operator">Platform Operator</a>.</p>
 <p>To enable the ODH monitoring stack, you need to configure DSCI <code>monitoring.metrics</code>. For example:</p>
@@ -3600,7 +3618,7 @@ DSC and a Dashboard feature flag. See <a href="../maas-setup/#odhdashboardconfig
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="November 23, 2026 16:49:54 UTC">November 23, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 15, 2026 16:15:49 UTC">December 15, 2026</span>
   </span>
 
     
