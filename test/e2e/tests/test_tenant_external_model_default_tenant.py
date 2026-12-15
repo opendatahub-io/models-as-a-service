@@ -547,6 +547,11 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             "X-Gateway-Inference-Fairness-Id": "spoofed-fairness",
             "X-LLM-D-Inference-Priority-Class": "spoofed-class",
             "X-MaaS-Identity-Resolution-Outcome": "spoofed-outcome",
+            "X-MaaS-Group": "spoofed-group",
+            "X-MaaS-KeyName": "spoofed-key-name",
+            "X-MaaS-Cost-Center": "spoofed-cost-center",
+            "X-MaaS-Username": "spoofed-username",
+            "X-MaaS-Organization-Id": "spoofed-organization",
         }
         response = _infer(
             gateway_url,
@@ -582,6 +587,16 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             ("x-llm-d-inference-priority-class", "spoofed-class-b"),
             ("X-MaaS-Identity-Resolution-Outcome", "spoofed-outcome-a"),
             ("x-maas-identity-resolution-outcome", "spoofed-outcome-b"),
+            ("X-MaaS-Group", "spoofed-group-a"),
+            ("x-maas-group", "spoofed-group-b"),
+            ("X-MaaS-KeyName", "spoofed-key-name-a"),
+            ("x-maas-keyname", "spoofed-key-name-b"),
+            ("X-MaaS-Cost-Center", "spoofed-cost-center-a"),
+            ("x-maas-cost-center", "spoofed-cost-center-b"),
+            ("X-MaaS-Username", "spoofed-username-a"),
+            ("x-maas-username", "spoofed-username-b"),
+            ("X-MaaS-Organization-Id", "spoofed-organization-a"),
+            ("x-maas-organization-id", "spoofed-organization-b"),
         ]
         response = wait_until(
             lambda: _infer_with_repeated_headers(

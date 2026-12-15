@@ -63,36 +63,74 @@ spec:
                 type: STRING
                 regex_value_rewrite:
                   pattern:
-                    google_re2: {}
+                    google_re2:
+                      max_program_size:
+                        value: 512
                     regex: '^([A-Za-z0-9._-]{1,128})(,.*)?$'
                   substitution: "\\1"
             - header: X-LLM-D-Inference-Priority-Class
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: llm_d_inference_priority_class
+                value: removed
+                type: STRING
             - header: X-Gateway-Inference-Fairness-Id
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: gateway_inference_fairness_id
+                value: removed
+                type: STRING
             - header: X-LLM-D-Inference-Fairness-Id
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: llm_d_inference_fairness_id
+                value: removed
+                type: STRING
             - header: X-MaaS-Identity-Resolution-Outcome
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: maas_identity_resolution_outcome
+                value: removed
+                type: STRING
             - header: X-MaaS-Group
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: maas_group
+                value: removed
+                type: STRING
             - header: X-MaaS-KeyName
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: maas_key_name
+                value: removed
+                type: STRING
             - header: X-MaaS-Cost-Center
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: maas_cost_center
+                value: removed
+                type: STRING
             - header: X-MaaS-Username
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: maas_username
+                value: removed
+                type: STRING
             - header: X-MaaS-Organization-Id
               remove: true
-              on_header_missing: {}
+              on_header_present:
+                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
+                key: maas_organization_id
+                value: removed
+                type: STRING
     # No subFilter: INSERT_FIRST puts the compressor at the front of the HTTP filter list,
     # whatever Kuadrant or Istio name their filters.
     - applyTo: HTTP_FILTER
@@ -183,41 +221,118 @@ spec:
         value:
           name: envoy.filters.http.header_to_metadata.llm-d-identity
           typed_config:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
-            request_rules:
-            - header: X-LLM-D-Inference-Objective
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
-                key: llm_d_inference_objective
-                type: STRING
-            - header: X-Gateway-Inference-Objective
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
-                key: gateway_inference_objective
-                type: STRING
-            - header: X-LLM-D-Inference-Fairness-Id
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
-                key: llm_d_inference_fairness_id
-                type: STRING
-            - header: X-Gateway-Inference-Fairness-Id
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
-                key: gateway_inference_fairness_id
-                type: STRING
-            - header: X-LLM-D-Inference-Priority-Class
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
-                key: llm_d_inference_priority_class
-                type: STRING
-            - header: X-MaaS-Identity-Resolution-Outcome
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
-                key: maas_identity_resolution_outcome
-                type: STRING
+            "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
+            extension_config:
+              name: envoy.filters.http.header_to_metadata
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config
+                request_rules:
+                - header: X-LLM-D-Inference-Objective
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: llm_d_inference_objective
+                    type: STRING
+                - header: X-Gateway-Inference-Objective
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: gateway_inference_objective
+                    type: STRING
+                - header: X-LLM-D-Inference-Fairness-Id
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: llm_d_inference_fairness_id
+                    type: STRING
+                - header: X-Gateway-Inference-Fairness-Id
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: gateway_inference_fairness_id
+                    type: STRING
+                - header: X-LLM-D-Inference-Priority-Class
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: llm_d_inference_priority_class
+                    type: STRING
+                - header: X-MaaS-Identity-Resolution-Outcome
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: maas_identity_resolution_outcome
+                    type: STRING
+                - header: X-MaaS-Group
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: maas_group
+                    value: removed
+                    type: STRING
+                - header: X-MaaS-KeyName
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: maas_key_name
+                    value: removed
+                    type: STRING
+                - header: X-MaaS-Cost-Center
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: maas_cost_center
+                    value: removed
+                    type: STRING
+                - header: X-MaaS-Username
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: maas_username
+                    value: removed
+                    type: STRING
+                - header: X-MaaS-Organization-Id
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: maas_organization_id
+                    value: removed
+                    type: STRING
+            xds_matcher:
+              matcher_list:
+                matchers:
+                  - predicate:
+                      or_matcher:
+                        predicate:
+                          - single_predicate:
+                              input:
+                                name: request-headers
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                  header_name: ":path"
+                              value_match:
+                                suffix: "/v1/chat/completions"
+                          - single_predicate:
+                              input:
+                                name: request-headers
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                  header_name: ":path"
+                              value_match:
+                                suffix: "/v1/completions"
+                          - single_predicate:
+                              input:
+                                name: request-headers
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                  header_name: ":path"
+                              value_match:
+                                suffix: "/v1/embeddings"
+                          - single_predicate:
+                              input:
+                                name: request-headers
+                                typed_config:
+                                  "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                                  header_name: ":path"
+                              value_match:
+                                suffix: "/v1/rerank"

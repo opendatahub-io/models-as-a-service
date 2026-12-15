@@ -188,6 +188,8 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			assert.Equal(t, "X-Request-ID", nestedString(t, requestIDRule, "header"))
 			assert.Equal(t, `^([A-Za-z0-9._-]{1,128})(,.*)?$`, nestedString(
 				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "regex"))
+			assert.Equal(t, int64(512), nestedInt64(
+				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "google_re2", "max_program_size", "value"))
 			assert.Equal(t, `\1`, nestedString(
 				t, requestIDRule, "on_header_present", "regex_value_rewrite", "substitution"))
 			preAuthRemovedHeaders := map[string]bool{}
@@ -199,9 +201,16 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 				remove, found, err := unstructured.NestedBool(rule, "remove")
 				require.NoError(t, err)
 				require.True(t, found, "pre-auth rule %s has no remove setting", header)
-				_, hasAction, err := unstructured.NestedMap(rule, "on_header_missing")
+				action, hasAction, err := unstructured.NestedMap(rule, "on_header_present")
 				require.NoError(t, err)
 				require.True(t, hasAction, "pre-auth removal rule %s has no action", header)
+				assert.Equal(t, "envoy.filters.http.header_to_metadata.pre-auth-strip",
+					nestedString(t, action, "metadata_namespace"),
+					"pre-auth rule %s must use the isolated strip namespace", header)
+				assert.NotEmpty(t, nestedString(t, action, "key"),
+					"pre-auth rule %s has no metadata key", header)
+				assert.Equal(t, "removed", nestedString(t, action, "value"),
+					"pre-auth rule %s must not store the client-supplied value", header)
 				preAuthRemovedHeaders[header] = remove
 			}
 			for _, header := range []string{
@@ -266,8 +275,10 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			assert.Equal(t, "INSERT_BEFORE", nestedString(t, identityStrip, "patch", "operation"))
 			assert.Equal(t, envoyRouterFilter,
 				nestedString(t, identityStrip, "match", "listener", "filterChain", "filter", "subFilter", "name"))
+			assert.Equal(t, "type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher",
+				nestedString(t, identityStrip, "patch", "value", "typed_config", "@type"))
 			rules, found, err := unstructured.NestedSlice(
-				identityStrip, "patch", "value", "typed_config", "request_rules")
+				identityStrip, "patch", "value", "typed_config", "extension_config", "typed_config", "request_rules")
 			require.NoError(t, err)
 			require.True(t, found)
 			removedHeaders := map[string]bool{}
@@ -288,9 +299,37 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 				"X-Gateway-Inference-Fairness-Id",
 				"X-LLM-D-Inference-Priority-Class",
 				"X-MaaS-Identity-Resolution-Outcome",
+				"X-MaaS-Group",
+				"X-MaaS-KeyName",
+				"X-MaaS-Cost-Center",
+				"X-MaaS-Username",
+				"X-MaaS-Organization-Id",
 			} {
 				assert.True(t, removedHeaders[header], "identity strip does not remove %s", header)
 			}
+			matches, found, err := unstructured.NestedSlice(
+				identityStrip, "patch", "value", "typed_config", "xds_matcher", "matcher_list", "matchers")
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Len(t, matches, 1)
+			matcher, ok := matches[0].(map[string]any)
+			require.True(t, ok, "identity-strip matcher is not an object")
+			predicates, found, err := unstructured.NestedSlice(matcher, "predicate", "or_matcher", "predicate")
+			require.NoError(t, err)
+			require.True(t, found)
+			gotSuffixes := make([]string, 0, len(predicates))
+			for _, predicateValue := range predicates {
+				predicate, ok := predicateValue.(map[string]any)
+				require.True(t, ok, "identity-strip path predicate is not an object")
+				gotSuffixes = append(gotSuffixes, nestedString(
+					t, predicate, "single_predicate", "value_match", "suffix"))
+			}
+			assert.ElementsMatch(t, []string{
+				"/v1/chat/completions",
+				"/v1/completions",
+				"/v1/embeddings",
+				"/v1/rerank",
+			}, gotSuffixes)
 		})
 	}
 }
@@ -373,6 +412,15 @@ func nestedBool(t *testing.T, obj map[string]any, fields ...string) bool {
 	t.Helper()
 
 	value, found, err := unstructured.NestedBool(obj, fields...)
+	require.NoError(t, err)
+	require.True(t, found, "%s is not set", strings.Join(fields, "."))
+	return value
+}
+
+func nestedInt64(t *testing.T, obj map[string]any, fields ...string) int64 {
+	t.Helper()
+
+	value, found, err := unstructured.NestedInt64(obj, fields...)
 	require.NoError(t, err)
 	require.True(t, found, "%s is not set", strings.Join(fields, "."))
 	return value
