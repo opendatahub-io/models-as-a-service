@@ -199,6 +199,9 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 				remove, found, err := unstructured.NestedBool(rule, "remove")
 				require.NoError(t, err)
 				require.True(t, found, "pre-auth rule %s has no remove setting", header)
+				_, hasAction, err := unstructured.NestedMap(rule, "on_header_missing")
+				require.NoError(t, err)
+				require.True(t, hasAction, "pre-auth removal rule %s has no action", header)
 				preAuthRemovedHeaders[header] = remove
 			}
 			for _, header := range []string{

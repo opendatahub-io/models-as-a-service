@@ -68,22 +68,31 @@ spec:
                   substitution: "\\1"
             - header: X-LLM-D-Inference-Priority-Class
               remove: true
+              on_header_missing: {}
             - header: X-Gateway-Inference-Fairness-Id
               remove: true
+              on_header_missing: {}
             - header: X-LLM-D-Inference-Fairness-Id
               remove: true
+              on_header_missing: {}
             - header: X-MaaS-Identity-Resolution-Outcome
               remove: true
+              on_header_missing: {}
             - header: X-MaaS-Group
               remove: true
+              on_header_missing: {}
             - header: X-MaaS-KeyName
               remove: true
+              on_header_missing: {}
             - header: X-MaaS-Cost-Center
               remove: true
+              on_header_missing: {}
             - header: X-MaaS-Username
               remove: true
+              on_header_missing: {}
             - header: X-MaaS-Organization-Id
               remove: true
+              on_header_missing: {}
     # No subFilter: INSERT_FIRST puts the compressor at the front of the HTTP filter list,
     # whatever Kuadrant or Istio name their filters.
     - applyTo: HTTP_FILTER
