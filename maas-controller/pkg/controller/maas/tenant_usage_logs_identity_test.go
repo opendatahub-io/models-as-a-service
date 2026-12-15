@@ -314,8 +314,8 @@ func TestTenantEnsureUsageLogsEnvoyFilter_CapturesInferenceIdentity(t *testing.T
 		"request_id access-log attribute must prefer captured metadata: %s", requestID)
 	g.Expect(strings.Contains(requestID, "response.code == 429")).To(BeFalse(),
 		"request_id must remain available on auth-generated failures: %s", requestID)
-	g.Expect(strings.Contains(requestID, `matches("^[A-Za-z0-9._-]{1,128}$")`)).To(BeTrue(),
-		"request_id raw-header fallback must be bounded: %s", requestID)
+	g.Expect(strings.Contains(requestID, ".matches(")).To(BeFalse(),
+		"request_id must use normalized pre-auth metadata instead of listener CEL regexes: %s", requestID)
 	g.Expect(strings.Contains(requestID, ".split(")).To(BeFalse(),
 		"request_id must use Envoy core CEL; the strings extension is unavailable: %s", requestID)
 	g.Expect(strings.Contains(requestID, "header_to_metadata.request-id")).To(BeTrue(),
@@ -326,8 +326,8 @@ func TestTenantEnsureUsageLogsEnvoyFilter_CapturesInferenceIdentity(t *testing.T
 		map[string]any{"filter_metadata": map[string]any{}},
 		map[string]any{"x-request-id": "request-403"},
 		int64(403),
-	)).To(Equal("request-403"),
-		"request_id fallback must work for auth-generated 403 responses: %s", requestID)
+	)).To(BeEmpty(),
+		"request_id must not bypass normalized pre-auth metadata: %s", requestID)
 
 	preAuthMetadata := map[string]any{"filter_metadata": map[string]any{
 		"envoy.filters.http.header_to_metadata.request-id": map[string]any{"request_id": "request-403"},
@@ -356,14 +356,14 @@ func TestTenantEnsureUsageLogsEnvoyFilter_CapturesInferenceIdentity(t *testing.T
 	)).To(Equal("pre-auth-403"),
 		"request_id must prefer validated pre-auth metadata over post-auth metadata: %s", requestID)
 
-	invalidPreAuthMetadata := map[string]any{"filter_metadata": map[string]any{
-		"envoy.filters.http.header_to_metadata.request-id": map[string]any{"request_id": "bad id"},
+	emptyPreAuthMetadata := map[string]any{"filter_metadata": map[string]any{
+		"envoy.filters.http.header_to_metadata.request-id": map[string]any{"request_id": ""},
 	}}
 	g.Expect(evaluateExpression(
 		requestID,
-		invalidPreAuthMetadata,
-		map[string]any{"x-request-id": "bad id"},
+		emptyPreAuthMetadata,
+		map[string]any{"x-request-id": "request-403"},
 		int64(403),
-	)).To(Equal(""),
-		"request_id must reject unsafe pre-auth metadata: %s", requestID)
+	)).To(BeEmpty(),
+		"request_id must be omitted when pre-auth normalization did not produce a value: %s", requestID)
 }
