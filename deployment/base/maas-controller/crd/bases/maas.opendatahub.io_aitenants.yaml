@@ -384,7 +384,9 @@ spec:
                 - url
                 type: object
               gatewayRef:
-                description: GatewayRef is the resolved existing Gateway reference.
+                description: |-
+                  GatewayRef is the Gateway this tenant asks for. It may not exist, or
+                  another tenant may hold it. Check the GatewayClaimed condition.
                 properties:
                   name:
                     default: maas-default-gateway
