@@ -783,7 +783,7 @@ func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	// AccessEnforced judges the same read as Ready. Only AccessEnforced checks the target of the
 	// policy and who has claimed the Gateway.
-	access, accessErr := r.gatewayAccess(ctx, gateway, gatewayPolicy, claimedByOther, claimErr)
+	access, accessErr := r.gatewayAccessForClaim(ctx, gateway, gatewayPolicy, claimedByOther, claimErr)
 	if !gatewayPolicyReady {
 		message := fmt.Sprintf(
 			"Waiting for gateway AuthPolicy %s/%s to be accepted and enforced: %s",
@@ -2632,13 +2632,18 @@ func (r *MaaSAuthPolicyReconciler) checkAccessEnforced(ctx context.Context, tena
 		}, err
 	}
 	gateway := maasv1alpha1.TenantGatewayRef{Namespace: gatewayNamespace, Name: gatewayName}
-	claimedByOther, claimErr := r.gatewayClaimedByOther(ctx, tenantNamespace, gateway)
-	return r.gatewayAccess(ctx, gateway, nil, claimedByOther, claimErr)
+	return r.gatewayAccess(ctx, tenantNamespace, gateway, nil)
 }
 
-// gatewayAccess asks the source about gateway. The default source judges gatewayPolicy, and
-// reads it when the pass has not. A different holder's policy cannot confirm access.
-func (r *MaaSAuthPolicyReconciler) gatewayAccess(ctx context.Context, gateway maasv1alpha1.TenantGatewayRef, gatewayPolicy *unstructured.Unstructured, claimedByOther bool, claimErr error) (enforcement, error) {
+// gatewayAccess checks the tenant's claim before using the gateway policy.
+func (r *MaaSAuthPolicyReconciler) gatewayAccess(ctx context.Context, tenantNamespace string, gateway maasv1alpha1.TenantGatewayRef, gatewayPolicy *unstructured.Unstructured) (enforcement, error) {
+	claimedByOther, claimErr := r.gatewayClaimedByOther(ctx, tenantNamespace, gateway)
+	return r.gatewayAccessForClaim(ctx, gateway, gatewayPolicy, claimedByOther, claimErr)
+}
+
+// gatewayAccessForClaim reuses the claim checked before a write and the policy read for Ready.
+// A different holder's policy cannot confirm access.
+func (r *MaaSAuthPolicyReconciler) gatewayAccessForClaim(ctx context.Context, gateway maasv1alpha1.TenantGatewayRef, gatewayPolicy *unstructured.Unstructured, claimedByOther bool, claimErr error) (enforcement, error) {
 	switch {
 	case claimErr != nil:
 		return enforcement{Status: metav1.ConditionUnknown, Reason: string(maasv1alpha1.ReasonGetFailed), Message: claimErr.Error()}, claimErr

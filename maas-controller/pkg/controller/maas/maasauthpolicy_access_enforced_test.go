@@ -325,6 +325,9 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 					if ns == ownTenantNS {
 						// The controller writes the policy again, the engine has not seen it yet.
 						expect(g, ns, metav1.ConditionUnknown, "EnforcementUnconfirmed", maasv1alpha1.PhasePending)
+						replacement, err := getGatewayPolicy(ctx, c, key)
+						g.Expect(err).NotTo(HaveOccurred())
+						g.Expect(replacement.GetUID()).NotTo(Equal(policy.GetUID()))
 						continue
 					}
 					expect(g, ns, metav1.ConditionFalse, "NotFound", "")
@@ -739,14 +742,23 @@ func TestMaaSAuthPolicyReconciler_GatewayClaimEvidence(t *testing.T) {
 			g.Expect(policy.Create(t.Context(), claim)).To(Succeed())
 			policy.claimErr = tc.readErr
 
-			_, err := policy.Reconcile(t.Context(), policy.req)
+			// A caller that already read the policy must still verify the claim.
+			gatewayPolicy, err := getGatewayPolicy(t.Context(), policy.Client, ownGatewayPolicy)
+			g.Expect(err).NotTo(HaveOccurred())
+			access, accessErr := policy.gatewayAccess(t.Context(), ownTenantNS, ownGateway, gatewayPolicy)
+			_, err = policy.Reconcile(t.Context(), policy.req)
 
 			status := policy.status()
 			g.Expect(status.Phase).To(Equal(maasv1alpha1.PhaseActive))
 			if tc.readErr == nil && owner.UID == tenant.UID {
+				g.Expect(accessErr).NotTo(HaveOccurred())
+				g.Expect(access.Status).To(Equal(metav1.ConditionTrue))
 				g.Expect(err).NotTo(HaveOccurred())
 				assertCondition(t, status.Conditions, "AccessEnforced", metav1.ConditionTrue, "Enforced")
 			} else {
+				g.Expect(accessErr).To(HaveOccurred())
+				g.Expect(access.Status).To(Equal(metav1.ConditionUnknown))
+				g.Expect(access.Reason).To(Equal("GetFailed"))
 				g.Expect(err).To(HaveOccurred())
 				assertCondition(t, status.Conditions, "AccessEnforced", metav1.ConditionUnknown, "GetFailed")
 			}
