@@ -296,9 +296,9 @@ EOF
 An ExternalModel reaches a tenant Gateway in one of two ways:
 
 - **In the tenant namespace**, the tenant's Gateway serves it. No extra field is needed.
-- **In any other namespace**, set `spec.gatewayRefs` to the tenant's Gateway and label the namespace as above. Without `spec.gatewayRefs`, the default tenant serves the model instead.
+- **In any other namespace**, set `spec.gatewayRefs` to the tenant's Gateway and label the namespace as above. Without `spec.gatewayRefs`, a model in a namespace that belongs to no tenant is served by the default tenant instead.
 
-In both cases, create the ExternalProvider and its Secret as in [External Model Setup](external-model-setup.md). Then create the MaaSModelRef, MaaSAuthPolicy and MaaSSubscription as above, with `kind: ExternalModel` in `spec.modelRef`.
+In both cases, create the ExternalProvider and its Secret as in [External Model Setup](external-model-setup.md). Then create the MaaSModelRef, MaaSAuthPolicy and MaaSSubscription as above, with `kind: ExternalModel` and the ExternalModel's name in `spec.modelRef`.
 
 ```bash
 cat <<EOF | oc apply -f -

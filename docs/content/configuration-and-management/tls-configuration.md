@@ -124,11 +124,12 @@ Client → Gateway (TLS termination) → [DestinationRule] → maas-api:8443 (TL
 
 ## ExternalModel TLS Origination
 
-The gateway always connects to an external provider over TLS, because every request carries the provider credential. ai-gateway-controller creates the Service, ServiceEntry and DestinationRule for the provider endpoint. A provider with a publicly trusted certificate needs no configuration.
+For an `inference.opendatahub.io` ExternalModel, the gateway always connects to the provider over TLS, because every request carries the provider credential. ai-gateway-controller creates the Service, ServiceEntry and DestinationRule for the provider endpoint. A provider with a publicly trusted certificate needs no configuration.
 
-Plain HTTP endpoints are not supported: serve an internal endpoint, such as a self-hosted vLLM, over TLS. To trust a private CA or use a port other than `443`, see [Provider endpoint options](../install/external-model-setup.md#provider-endpoint-options).
+Plain HTTP endpoints are not supported for these models: serve an internal endpoint, such as a self-hosted vLLM, over TLS. To trust a private CA or use a port other than `443`, see [Provider endpoint options](../install/external-model-setup.md#provider-endpoint-options).
 
-The `maas.opendatahub.io/tls` and `maas.opendatahub.io/port` annotations belong to the deprecated `maas.opendatahub.io` ExternalModel. The [ExternalModel CRD Reference](../reference/crds/external-model.md#deprecated-maasopendatahubio-externalmodel) lists what replaces them.
+!!! warning "Existing deprecated ExternalModels can still use plain HTTP"
+    The `maas.opendatahub.io/tls` and `maas.opendatahub.io/port` annotations belong to the deprecated `maas.opendatahub.io` ExternalModel. An existing one that sets `maas.opendatahub.io/tls: "false"` and has not been migrated still sends the provider credential over plain HTTP. Replace it with an `inference.opendatahub.io` ExternalModel whose endpoint uses TLS: the [ExternalModel CRD Reference](../reference/crds/external-model.md#deprecated-maasopendatahubio-externalmodel) lists what replaces each field.
 
 ## Custom maas-api TLS Configuration
 
