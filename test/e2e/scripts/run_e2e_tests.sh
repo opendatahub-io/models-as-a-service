@@ -429,7 +429,7 @@ import xml.etree.ElementTree as ET
 # Offline checks can pass while every cluster test skips. Match the last
 # part of JUnit's classname so we can exclude a whole module or just the
 # helper class in test_trlp_rate_grouping, whose other tests use the cluster.
-SUITE_CHECKS = {"test_xdist_config", "TestExpectedShapeHelpers", "test_wait_mode"}
+SUITE_CHECKS = {"test_xdist_config", "TestExpectedShapeHelpers", "test_llmisvc_readiness"}
 
 # A caller can override --junitxml in @args.txt, leaving a previous run's
 # successful report at the default path. Resolve the path as pytest does.

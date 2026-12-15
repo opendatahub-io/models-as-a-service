@@ -2805,7 +2805,7 @@ def _create_llmis(
     name: str,
     namespace: str,
     gateway_name: str,
-    gateway_namespace: str = "openshift-ingress",
+    gateway_namespace: str = GATEWAY_NAMESPACE,
     model_name: str = "facebook/opt-125m",
     scheduler: bool = False,
     *,
@@ -2818,7 +2818,7 @@ def _create_llmis(
         name: LLMIS name
         namespace: Namespace to create LLMIS in
         gateway_name: Gateway name to route through
-        gateway_namespace: Gateway namespace (default: openshift-ingress)
+        gateway_namespace: Gateway namespace (default: GATEWAY_NAMESPACE)
         model_name: spec.model.name (the model identity used for BBR/ResolvedModelAlias).
             Defaults to "facebook/opt-125m"; override to test model-identity-collision
             scenarios where two LLMISs intentionally share a model name.
