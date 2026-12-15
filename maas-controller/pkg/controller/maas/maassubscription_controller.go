@@ -877,8 +877,21 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	// route match) grows with the number of distinct rate sets, not with the number of
 	// subscriptions behind them (RHOAIENG-95277) — except a mixed legacy/short group of the
 	// same rate splits into two limits because the counter expressions differ. See
-	// buildGroupedLimits.
-	limitsMap, subNames := buildGroupedLimits(subs)
+	// buildGroupedLimits. Request-only subscriptions are included in TRLP predicates to bypass
+	// gateway-default-deny, while their request counting is enforced by the RLP.
+	requestOnlySubs := requestOnlySubsForModelRef(allSubs, modelNamespace, modelName)
+	var requestOnlyNames []string
+	for _, sub := range requestOnlySubs {
+		for _, mRef := range sub.Spec.ModelRefs {
+			if mRef.Namespace == modelNamespace && mRef.Name == modelName {
+				requestOnlyNames = append(requestOnlyNames, fmt.Sprintf("%s/%s@%s/%s", sub.Namespace, sub.Name, mRef.Namespace, mRef.Name))
+				break
+			}
+		}
+	}
+	sort.Strings(requestOnlyNames)
+
+	limitsMap, subNames := buildGroupedLimits(subs, requestOnlyNames)
 
 	// Build the aggregated TokenRateLimitPolicy (one per model, covering all subscriptions)
 	// policyName already declared during early opt-out check
@@ -967,6 +980,28 @@ func sortedUniqueSubNames(infos []subInfo) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// requestOnlySubsForModelRef extracts subscriptions that have RequestRateLimits
+// but NO TokenRateLimits for the specified model. These subscriptions should
+// have predicates in the grouped TRLP (bypassing gateway-default-deny) and be
+// routed to the tokens-unlimited counter, while their request counting is
+// enforced by the RLP.
+func requestOnlySubsForModelRef(subs []maasv1alpha1.MaaSSubscription, modelNamespace, modelName string) []maasv1alpha1.MaaSSubscription {
+	var requestOnlySubs []maasv1alpha1.MaaSSubscription
+	for _, sub := range subs {
+		for _, mRef := range sub.Spec.ModelRefs {
+			if mRef.Namespace != modelNamespace || mRef.Name != modelName {
+				continue
+			}
+			// Request-only: has RequestRateLimits but NO TokenRateLimits
+			if len(mRef.RequestRateLimits) > 0 && len(mRef.TokenRateLimits) == 0 {
+				requestOnlySubs = append(requestOnlySubs, sub)
+			}
+			break
+		}
+	}
+	return requestOnlySubs
 }
 
 // subInfosForModelRef turns the subscriptions referencing one modelref into

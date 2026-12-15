@@ -241,10 +241,10 @@ func TestBuildGroupLimitForRequest_ValidateRates(t *testing.T) {
 	require.True(t, ok)
 
 	// Check limit value
-	require.Equal(t, 10, rateSpec["limit"])
+	require.Equal(t, int64(10), rateSpec["limit"])
 
 	// Check duration (1m = 60s)
-	require.Equal(t, "60s", rateSpec["duration"])
+	require.Equal(t, "60s", rateSpec["window"])
 }
 
 func TestBuildGroupLimitForRequest_ValidateRatesDifferentWindows(t *testing.T) {
@@ -275,7 +275,7 @@ func TestBuildGroupLimitForRequest_ValidateRatesDifferentWindows(t *testing.T) {
 			rates := limit["rates"].([]any)
 			rateSpec := rates[0].(map[string]any)
 
-			require.Equal(t, tc.expected, rateSpec["duration"])
+			require.Equal(t, tc.expected, rateSpec["window"])
 		})
 	}
 }

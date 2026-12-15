@@ -43,13 +43,14 @@ type subInfo struct {
 // limit because their counter expressions differ; mixed groups emit the legacy
 // members under the original tokens-* name and the short-ID members under
 // tokens-*-id. Unlimited subscriptions share unlimitedLimitName with mixed
-// predicates (they have no counters). Returns the sorted, deduplicated
-// subscription names for the TRLP's tracking annotation.
+// predicates (they have no counters). Request-only subscriptions are included
+// in all group predicates (routed to tokens-unlimited counter). Returns the sorted,
+// deduplicated subscription names for the TRLP's tracking annotation.
 //
 // Output is fully deterministic (sorted group keys, sorted member refs) so an
 // unchanged input reconciles to a byte-identical spec and never triggers a
 // spurious update.
-func buildGroupedLimits(subs []subInfo) (map[string]any, []string) {
+func buildGroupedLimits(subs []subInfo, requestOnlyNames []string) (map[string]any, []string) {
 	byGroup := map[string][]subInfo{}
 	var groupKeys []string
 	seenSub := map[string]struct{}{}
@@ -76,7 +77,7 @@ func buildGroupedLimits(subs []subInfo) (map[string]any, []string) {
 
 	limitsMap := make(map[string]any, len(groupKeys)+1)
 	for _, key := range groupKeys {
-		addRateGroupLimits(limitsMap, key, byGroup[key])
+		addRateGroupLimits(limitsMap, key, byGroup[key], requestOnlyNames)
 	}
 	if len(unlimited) > 0 {
 		limitsMap[unlimitedLimitName] = unlimitedTokenLimit(unlimited)
@@ -88,8 +89,9 @@ func buildGroupedLimits(subs []subInfo) (map[string]any, []string) {
 // groups keep the tokens-* name so pre-1546 Limitador counters stay put for
 // all-legacy models and current tests / new-only models keep the 1546 name.
 // Mixed groups must split: renaming the legacy limit would reset old quotas
-// the first time a short-ID subscription joins.
-func addRateGroupLimits(limitsMap map[string]any, key string, members []subInfo) {
+// the first time a short-ID subscription joins. Request-only subscriptions are
+// included in all group predicates (routed to tokens-unlimited counter).
+func addRateGroupLimits(limitsMap map[string]any, key string, members []subInfo, requestOnlyNames []string) {
 	var short, legacy []subInfo
 	for _, m := range members {
 		if m.legacy {
@@ -101,12 +103,12 @@ func addRateGroupLimits(limitsMap map[string]any, key string, members []subInfo)
 	name := rateGroupLimitName(key)
 	switch {
 	case len(short) > 0 && len(legacy) > 0:
-		limitsMap[name] = buildGroupLimit(legacy)
-		limitsMap[name+"-id"] = buildGroupLimit(short)
+		limitsMap[name] = buildGroupLimit(legacy, requestOnlyNames)
+		limitsMap[name+"-id"] = buildGroupLimit(short, requestOnlyNames)
 	case len(legacy) > 0:
-		limitsMap[name] = buildGroupLimit(legacy)
+		limitsMap[name] = buildGroupLimit(legacy, requestOnlyNames)
 	case len(short) > 0:
-		limitsMap[name] = buildGroupLimit(short)
+		limitsMap[name] = buildGroupLimit(short, requestOnlyNames)
 	}
 }
 
@@ -124,11 +126,19 @@ const modelDiscoveryExemption = `!(request.method == "GET" && request.url_path.e
 // spec could change between reconciles and trigger needless policy updates.
 // Callers must not mix legacy and short-ID members: those use different
 // counter expressions, so addRateGroupLimits splits them first.
-func buildGroupLimit(members []subInfo) map[string]any {
+func buildGroupLimit(members []subInfo, requestOnlyNames []string) map[string]any {
+	// Generate token-limited predicates
 	clauses := make([]string, len(members))
 	for i, si := range members {
 		clauses[i] = subscriptionSelectClause(si)
 	}
+
+	// Add request-only subscription predicates (request-only are always new, not legacy)
+	for _, name := range requestOnlyNames {
+		si := subInfo{modelScoped: name, legacy: false}
+		clauses = append(clauses, subscriptionSelectClause(si))
+	}
+
 	sort.Strings(clauses)
 
 	predicate := clauses[0]

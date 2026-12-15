@@ -479,7 +479,7 @@ func TestBuildGroupedLimits_UnlimitedNextToGroups(t *testing.T) {
 
 	limits, names := buildGroupedLimits([]subInfo{
 		sub("b-rated", false), sub("z-free", true), sub("a-rated", false), sub("y-free", true),
-	})
+	}, nil)
 
 	if got := getKeys(limits); len(got) != 2 {
 		t.Fatalf("expected one rate group and one unlimited limit, got %v", got)
@@ -540,7 +540,7 @@ func TestBuildGroupedLimits_LegacyKeepsKeyCounters(t *testing.T) {
 		modelScoped: "ns/old-b@models/llm", legacy: true,
 	}
 
-	limits, _ := buildGroupedLimits([]subInfo{legacyA, legacyB})
+	limits, _ := buildGroupedLimits([]subInfo{legacyA, legacyB}, nil)
 	if got := getKeys(limits); len(got) != 1 {
 		t.Fatalf("legacy-only group must stay one limit, got %v", got)
 	}
@@ -572,7 +572,7 @@ func TestBuildGroupedLimits_MixedRateGroupSplitsLimits(t *testing.T) {
 		modelScoped: "ns/new@models/llm",
 	}
 
-	limits, _ := buildGroupedLimits([]subInfo{legacy, fresh})
+	limits, _ := buildGroupedLimits([]subInfo{legacy, fresh}, nil)
 	if got := getKeys(limits); len(got) != 2 {
 		t.Fatalf("mixed group must split into two limits, got %v", got)
 	}
@@ -625,11 +625,11 @@ func TestBuildGroupLimit_RatesRenderedCanonically(t *testing.T) {
 		t.Fatalf("members must share a group: %q vs %q", rateGroupKey(a.rates), rateGroupKey(b.rates))
 	}
 
-	ab, err := json.Marshal(buildGroupLimit([]subInfo{a, b}))
+	ab, err := json.Marshal(buildGroupLimit([]subInfo{a, b}, nil))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	ba, err := json.Marshal(buildGroupLimit([]subInfo{b, a}))
+	ba, err := json.Marshal(buildGroupLimit([]subInfo{b, a}, nil))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -637,7 +637,7 @@ func TestBuildGroupLimit_RatesRenderedCanonically(t *testing.T) {
 		t.Errorf("limit depends on member order:\n%s\n%s", ab, ba)
 	}
 
-	rates, _, _ := unstructured.NestedSlice(buildGroupLimit([]subInfo{b, a}), "rates")
+	rates, _, _ := unstructured.NestedSlice(buildGroupLimit([]subInfo{b, a}, nil), "rates")
 	want := []map[string]any{hour, sec}
 	if len(rates) != len(want) {
 		t.Fatalf("rates = %v, want %v (deduped, sorted)", rates, want)
