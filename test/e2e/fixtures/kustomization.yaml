@@ -33,7 +33,6 @@ resources:
 patches:
   - target:
       group: serving.kserve.io
-      version: v1alpha1
       kind: LLMInferenceService
       name: facebook-opt-125m-simulated
       namespace: llm
@@ -58,3 +57,13 @@ patches:
           - --ssl-keyfile
           - /var/run/kserve/tls/tls.key
           - --log-http
+  # Use the controller's API for imported samples too. Reapplying a model
+  # through v1alpha1 drops status.router during conversion.
+  - target:
+      group: serving.kserve.io
+      version: v1alpha1
+      kind: LLMInferenceService
+    patch: |-
+      - op: replace
+        path: /apiVersion
+        value: serving.kserve.io/v1alpha2
