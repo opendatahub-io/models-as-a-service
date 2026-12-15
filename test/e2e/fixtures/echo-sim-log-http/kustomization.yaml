@@ -28,10 +28,6 @@ patches:
       kind: LLMInferenceService
       name: echo-simulator
     patch: |-
-      # This standalone overlay bypasses the API version patch in the E2E bundle.
-      - op: replace
-        path: /apiVersion
-        value: serving.kserve.io/v1alpha2
       - op: add
         path: /spec/template/containers/0/args/-
         value: --log-http

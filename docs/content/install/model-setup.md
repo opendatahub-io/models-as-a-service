@@ -2,7 +2,7 @@
 
 ## What We Deploy
 
-Our sample models are packaged as Kustomize overlays that deploy:
+The samples require a cluster that serves `LLMInferenceService` at `serving.kserve.io/v1alpha2`. The Kustomize overlays deploy the following resources.
 
 | Resource | Purpose |
 |----------|---------|
@@ -184,13 +184,13 @@ To expose an existing model through MaaS, you must:
 
 See [Quota and Access Configuration](../configuration-and-management/quota-and-access-configuration.md) for step-by-step instructions.
 
-**Gateway reference** — If the model does not yet use the MaaS gateway:
+If `spec.router.gateway.refs` already contains other gateways, append the MaaS gateway to the list.
 
 ```bash
-kubectl patch llminferenceservice my-production-model -n llm --type='json' -p='[
+kubectl patch llminferenceservices.v1alpha2.serving.kserve.io my-production-model -n llm --type='json' -p='[
   {
     "op": "add",
-    "path": "/spec/gateway/refs/-",
+    "path": "/spec/router/gateway/refs/-",
     "value": {
       "name": "maas-default-gateway",
       "namespace": "openshift-ingress"
@@ -199,16 +199,19 @@ kubectl patch llminferenceservice my-production-model -n llm --type='json' -p='[
 ]'
 ```
 
+If the model has no gateway references, add the following fields to its existing manifest and reapply it.
+
 ```yaml
-apiVersion: serving.kserve.io/v1alpha1
+apiVersion: serving.kserve.io/v1alpha2
 kind: LLMInferenceService
 metadata:
   name: my-production-model
 spec:
-  gateway:
-    refs:
-      - name: maas-default-gateway
-        namespace: openshift-ingress
+  router:
+    gateway:
+      refs:
+        - name: maas-default-gateway
+          namespace: openshift-ingress
 ```
 
 ## Next Steps
