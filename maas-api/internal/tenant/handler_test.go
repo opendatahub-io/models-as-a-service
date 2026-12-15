@@ -3,6 +3,7 @@ package tenant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -641,4 +643,70 @@ func TestSelectBestListener_TCPOnlyNotUsedAsFallback(t *testing.T) {
 
 	assert.Equal(t, int64(443), port)
 	assert.Equal(t, protocolHTTPS, protocol)
+}
+
+func aitenantWithPortal(portal map[string]any) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetAPIVersion("maas.opendatahub.io/v1alpha1")
+	u.SetKind("AITenant")
+	u.SetName("models-as-a-service")
+	u.SetNamespace("ai-tenants")
+	if portal != nil {
+		u.Object["status"] = map[string]any{"consumerPortal": portal}
+	}
+	return u
+}
+
+func TestConsumerPortal(t *testing.T) {
+	served := map[string]any{"url": "https://maas.apps.example.com/maas-portal/", "authMode": "OpenShift"}
+	cases := map[string]struct {
+		objects []runtime.Object
+		want    *ConsumerPortalInfo
+	}{
+		"portal served": {
+			objects: []runtime.Object{aitenantWithPortal(served)},
+			want:    &ConsumerPortalInfo{URL: "https://maas.apps.example.com/maas-portal/", AuthMode: "OpenShift"},
+		},
+		"portal not served":  {objects: []runtime.Object{aitenantWithPortal(nil)}},
+		"incomplete status":  {objects: []runtime.Object{aitenantWithPortal(map[string]any{"url": "https://maas.apps.example.com/maas-portal/"})}},
+		"AITenant not found": {},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), tc.objects...)
+			handler := NewHandler(logger.New(false), client, nil, "models-as-a-service", "maas-default-gateway", "openshift-ingress").
+				WithAITenant("models-as-a-service", "ai-tenants")
+			assert.Equal(t, tc.want, handler.consumerPortal(context.Background()))
+		})
+	}
+}
+
+// A failing AITenant read omits the portal instead of failing /v1/tenants.
+func TestConsumerPortal_ReadErrorIsNotFatal(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	client.PrependReactor("get", "aitenants", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "maas.opendatahub.io", Resource: "aitenants"}, "models-as-a-service", errors.New("denied"))
+	})
+	handler := NewHandler(logger.New(false), client, nil, "models-as-a-service", "maas-default-gateway", "openshift-ingress").
+		WithAITenant("models-as-a-service", "ai-tenants")
+	assert.Nil(t, handler.consumerPortal(context.Background()))
+}
+
+// Without an AITenant configured the portal is never reported and nothing is read.
+func TestConsumerPortal_NotConfigured(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), aitenantWithPortal(map[string]any{"url": "https://x/maas-portal/", "authMode": "OIDC"}))
+	handler := NewHandler(logger.New(false), client, nil, "models-as-a-service", "maas-default-gateway", "openshift-ingress")
+	assert.Nil(t, handler.consumerPortal(context.Background()))
+	assert.Empty(t, client.Actions(), "no AITenant read without WithAITenant")
+}
+
+// The response omits consumerPortal when it is not served.
+func TestTenantInfo_ConsumerPortalJSON(t *testing.T) {
+	without, err := json.Marshal(TenantInfo{Name: "t"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(without), "consumerPortal")
+
+	with, err := json.Marshal(TenantInfo{Name: "t", ConsumerPortal: &ConsumerPortalInfo{URL: "https://x/maas-portal/", AuthMode: "OIDC"}})
+	require.NoError(t, err)
+	assert.Contains(t, string(with), `"consumerPortal":{"url":"https://x/maas-portal/","authMode":"OIDC"}`)
 }

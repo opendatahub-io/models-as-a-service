@@ -83,6 +83,40 @@ type MaasTenantConfigSpec struct {
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=64
 	Guardrails []GuardrailAttachment `json:"guardrails,omitempty"`
+
+	// Batch contains settings for the Batch API paths, /v1/batches and /v1/files,
+	// that batch-gateway serves through the tenant Gateway.
+	// +optional
+	Batch *TenantBatchConfig `json:"batch,omitempty"`
+}
+
+// TenantBatchConfig defines settings for the Batch API paths on the tenant Gateway.
+type TenantBatchConfig struct {
+	// CreationRateLimit is how many batch jobs and files one user may create within
+	// a time window. POST /v1/batches and POST /v1/files count against the same
+	// limit; listing, polling, downloads and cancellation are not counted. A request
+	// over the limit gets 429. Defaults to 20 per minute when omitted.
+	// +optional
+	CreationRateLimit *BatchCreationRateLimit `json:"creationRateLimit,omitempty"`
+}
+
+// BatchCreationRateLimit defines a per-user request rate limit on batch job and
+// file creation.
+type BatchCreationRateLimit struct {
+	// Limit is the number of creation requests one user may send within the window.
+	// Must be between 1 and 1,000,000.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000000
+	Limit int32 `json:"limit"`
+
+	// Window is the time window of the limit (e.g., "1m", "1h", "24h").
+	// Allowed units: s (seconds), m (minutes), h (hours). Days (d) are not
+	// supported; use hours instead (e.g., "24h" for one day).
+	// The numeric part must be between 1 and 9999.
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=5
+	// +kubebuilder:validation:Pattern=`^[1-9]\d{0,3}(s|m|h)$`
+	Window string `json:"window"`
 }
 
 // TenantAPITranslationConfig controls whether supported API translation is

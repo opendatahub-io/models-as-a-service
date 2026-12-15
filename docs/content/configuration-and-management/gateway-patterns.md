@@ -175,6 +175,8 @@ kind: Route
 metadata:
   name: maas-gateway-route
   namespace: openshift-ingress
+  labels:
+    gateway.networking.k8s.io/gateway-name: maas-default-gateway
 spec:
   host: maas.<cluster-domain>   # Replace with your cluster domain
   to:
@@ -281,6 +283,8 @@ kind: Route
 metadata:
   name: maas-gateway-route
   namespace: openshift-ingress
+  labels:
+    gateway.networking.k8s.io/gateway-name: maas-default-gateway
 spec:
   host: maas.${CLUSTER_DOMAIN}
   to:

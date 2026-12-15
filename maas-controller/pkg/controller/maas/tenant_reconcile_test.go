@@ -3,6 +3,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
@@ -323,6 +326,7 @@ func TestTenantReconcile_AITenantManagedDefaultDeletionCleansPlatformResources(t
 		tenantTestUnstructured(tenantreconcile.GVKCronJob, appNS, tenantreconcile.MaaSAPIKeyCleanupCronJobName("")),
 		tenantTestUnstructured(tenantreconcile.GVKTokenRateLimitPolicy, gatewayNS, tenantreconcile.GatewayTokenRateLimitDefaultDenyPolicyName("")),
 		tenantTestUnstructured(tenantreconcile.GVKDestinationRule, gatewayNS, tenantreconcile.GatewayDestinationRuleName("")),
+		batchTestPolicy("batch-api", batchCreationLimitPolicyPrefix+"batch-gateway-apiserver", tenantNS),
 	}
 
 	cl := fake.NewClientBuilder().
@@ -635,6 +639,60 @@ func TestTenantReconcile_UnexpectedManagementStateSetsFailedPhase(t *testing.T) 
 	readyCond := apimeta.FindStatusCondition(updated.Status.Conditions, tenantreconcile.ReadyConditionType)
 	g.Expect(readyCond).NotTo(BeNil())
 	g.Expect(readyCond.Reason).To(Equal("UnexpectedManagementState"))
+}
+
+func TestTenantReconcile_StopsOnStatusWriteError(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		state      string
+		wantReason string
+	}{
+		{"invalid management state", "InvalidState", "UnexpectedManagementState"},
+		{"missing AuthConfig CRD", managementStateManaged, "DependenciesNotAvailable"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			s := tenantTestScheme(t)
+			utilruntime.Must(gatewayapiv1.Install(s))
+
+			tenant := &maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+				Name:        maasv1alpha1.MaasTenantConfigInstanceName,
+				Namespace:   "models-as-a-service",
+				Annotations: map[string]string{managementStateAnnotation: tt.state},
+			}}
+			config := &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: "ct-uid"}}
+			gateway := &gatewayapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: testTenantGatewayName, Namespace: testTenantGatewayNamespace}}
+
+			writeErr := errors.New("tenant status update failed")
+			var reasons []string
+			cl := fake.NewClientBuilder().WithScheme(s).
+				WithObjects(tenant, config, gateway).
+				WithStatusSubresource(tenant).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						attempt, ok := obj.(*maasv1alpha1.MaasTenantConfig)
+						g.Expect(ok).To(BeTrue())
+						ready := apimeta.FindStatusCondition(attempt.Status.Conditions, tenantreconcile.ReadyConditionType)
+						g.Expect(ready).NotTo(BeNil())
+						reasons = append(reasons, ready.Reason)
+						if len(reasons) == 1 {
+							g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+							return writeErr
+						}
+						return c.SubResource(sub).Update(ctx, obj, opts...)
+					},
+				}).Build()
+			r := &TenantReconciler{
+				Client: cl, Scheme: s, AppNamespace: tenant.Namespace, ManifestPath: t.TempDir(),
+				GatewayName: gateway.Name, GatewayNamespace: gateway.Namespace,
+			}
+
+			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)})
+			g.Expect(reasons).To(Equal([]string{tt.wantReason}))
+			g.Expect(err).To(MatchError(writeErr))
+			g.Expect(res).To(BeZero())
+		})
+	}
 }
 
 func TestTenantReconcile_ConfigMissingSkipsPlatform(t *testing.T) {
@@ -1142,14 +1200,15 @@ func TestTenantReconcile_InvalidTenantIdentifierFailsAfterDeletionCheck(t *testi
 
 func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 	tests := []struct {
-		name             string
-		prereqWarnings   []string
-		replicaWarnings  []string
-		kuadrantWarning  string
-		usageLogsWarning string
-		wantReason       string
-		wantStatus       metav1.ConditionStatus
-		wantMessage      string
+		name              string
+		prereqWarnings    []string
+		replicaWarnings   []string
+		kuadrantWarning   string
+		usageLogsWarning  string
+		batchLimitWarning string
+		wantReason        string
+		wantStatus        metav1.ConditionStatus
+		wantMessage       string
 	}{
 		{
 			name:            "no warnings",
@@ -1215,6 +1274,21 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 			wantMessage:      "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
 		},
 		{
+			name:              "batch creation limit warning only",
+			batchLimitWarning: "batch creation limit not applied: boom",
+			wantReason:        "BatchCreationLimitNotApplied",
+			wantStatus:        metav1.ConditionTrue,
+			wantMessage:       "batch creation limit not applied: boom",
+		},
+		{
+			name:              "batch creation limit warning with usage logging warning",
+			usageLogsWarning:  "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
+			batchLimitWarning: "batch creation limit not applied: boom",
+			wantReason:        "MultipleWarnings",
+			wantStatus:        metav1.ConditionTrue,
+			wantMessage:       "Usage-logs EnvoyFilter not deployed: manifest or CRD not available; batch creation limit not applied: boom",
+		},
+		{
 			name:             "usage logging warning with prerequisite warning",
 			prereqWarnings:   []string{"DSCI monitoring stack not available"},
 			usageLogsWarning: "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
@@ -1269,7 +1343,7 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 				Scheme: s,
 			}
 
-			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning)
+			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning, tt.batchLimitWarning)
 
 			degradedCond := apimeta.FindStatusCondition(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded)
 			g.Expect(degradedCond).NotTo(BeNil(), "Degraded condition should be set")
@@ -1311,4 +1385,21 @@ func TestTenantCleanup_RemovesGatewayContentEncodingEnvoyFilter(t *testing.T) {
 	got := &unstructured.Unstructured{}
 	got.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
 	g.Expect(apierrors.IsNotFound(cl.Get(ctx, key, got))).To(BeTrue(), "EnvoyFilter %s should be deleted with its tenant", key)
+}
+
+func TestRequeueNoLaterThan(t *testing.T) {
+	for name, tc := range map[string]struct {
+		requeueAfter, retryAfter, want time.Duration
+	}{
+		"the platform run asks for nothing":  {requeueAfter: 20 * time.Second, want: 20 * time.Second},
+		"sooner than the pending requeue":    {requeueAfter: 20 * time.Second, retryAfter: 5 * time.Second, want: 5 * time.Second},
+		"later than the pending requeue":     {requeueAfter: 20 * time.Second, retryAfter: 2 * time.Minute, want: 20 * time.Second},
+		"a ready tenant with a drain to end": {retryAfter: 2 * time.Minute, want: 2 * time.Minute},
+		"a ready tenant with nothing to do":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := requeueNoLaterThan(ctrl.Result{RequeueAfter: tc.requeueAfter}, tc.retryAfter)
+			NewWithT(t).Expect(got.RequeueAfter).To(Equal(tc.want))
+		})
+	}
 }

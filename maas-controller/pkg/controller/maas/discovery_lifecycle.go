@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/go-logr/logr"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -40,6 +41,15 @@ const (
 	discoveryContainerName  = "maas-discovery"
 	discoveryAITenantRBAC   = "maas-discovery-aitenants"
 	discoveryGatewayRBAC    = "maas-discovery-gateway"
+	// Metrics Service and ingress NetworkPolicy from the rendered
+	// manifest bundle; listed here so disabling discovery tears them down
+	// instead of leaving orphans (the metrics Service would otherwise keep
+	// requesting its service-ca Secret).
+	discoveryMetricsServiceName = "maas-discovery-metrics"
+	discoveryNetworkPolicyName  = "maas-discovery-allow-ingress"
+	// ServiceMonitor rendered into the monitoring namespace; shares the
+	// metrics Service's name.
+	discoveryServiceMonitorName = "maas-discovery-metrics"
 )
 
 func (r *LifecycleReconciler) ensureDiscoveryService(ctx context.Context, log logr.Logger) error {
@@ -62,7 +72,7 @@ func (r *LifecycleReconciler) ensureDiscoveryService(ctx context.Context, log lo
 	}
 
 	if !r.DiscoveryEnabled {
-		resources := buildDiscoveryStaticResources(discoveryNS)
+		resources := buildDiscoveryStaticResources(discoveryNS, r.MonitoringNamespace)
 		resources = append(resources, buildDiscoveryCrossNamespaceRBAC(discoveryNS, r.AITenantNamespace, r.GatewayNamespace)...)
 		return r.teardownDiscoveryResources(ctx, log, &cfg, resources)
 	}
@@ -85,6 +95,7 @@ func (r *LifecycleReconciler) ensureDiscoveryService(ctx context.Context, log lo
 			return fmt.Errorf("patch discovery args: %w", err)
 		}
 		patchDiscoveryReplicas(res, r.DiscoveryReplicas)
+		patchDiscoveryMonitoringNamespace(res, r.MonitoringNamespace)
 
 		if err := controllerutil.SetControllerReference(&cfg, res, r.Scheme); err != nil {
 			return fmt.Errorf("set controller reference on %s %s: %w", res.GetKind(), res.GetName(), err)
@@ -95,6 +106,47 @@ func (r *LifecycleReconciler) ensureDiscoveryService(ctx context.Context, log lo
 	}
 
 	log.V(1).Info("discovery service resources applied", "count", len(resources))
+
+	if err := r.ensureDiscoveryServiceMonitor(ctx, log, &cfg, discoveryNS); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureDiscoveryServiceMonitor renders the discovery monitoring bundle
+// (secure ServiceMonitor) into the platform monitoring namespace — the same
+// placement as the Limitador ServiceMonitor — so the monitoring stack's
+// Prometheus discovers it while the scraped Service stays in the discovery
+// namespace. Skipped when no monitoring namespace is configured or the
+// ServiceMonitor CRD is not installed (the monitoring stack is optional).
+func (r *LifecycleReconciler) ensureDiscoveryServiceMonitor(ctx context.Context, log logr.Logger, cfg *maasv1alpha1.Config, discoveryNS string) error {
+	if r.MonitoringNamespace == "" {
+		log.V(1).Info("monitoring namespace not configured; skipping discovery ServiceMonitor")
+		return nil
+	}
+
+	resources, err := tenantreconcile.RenderKustomize(filepath.Join(r.DiscoveryManifestPath, "monitoring"), r.MonitoringNamespace)
+	if err != nil {
+		return fmt.Errorf("render discovery monitoring: %w", err)
+	}
+
+	for i := range resources {
+		res := &resources[i]
+
+		patchDiscoveryServiceMonitorServerName(res, discoveryNS)
+
+		if err := controllerutil.SetControllerReference(cfg, res, r.Scheme); err != nil {
+			return fmt.Errorf("set controller reference on %s %s: %w", res.GetKind(), res.GetName(), err)
+		}
+		if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(res), client.ForceOwnership, client.FieldOwner("maas-controller")); err != nil {
+			if apimeta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
+				// ServiceMonitor CRD not installed: monitoring is optional.
+				log.V(1).Info("skipping discovery ServiceMonitor: monitoring CRD not available")
+				continue
+			}
+			return fmt.Errorf("apply %s %s/%s: %w", res.GetKind(), res.GetNamespace(), res.GetName(), err)
+		}
+	}
 	return nil
 }
 
@@ -224,14 +276,103 @@ func patchDiscoveryReplicas(res *unstructured.Unstructured, replicas *int32) {
 	_ = unstructured.SetNestedField(res.Object, int64(*replicas), "spec", "replicas")
 }
 
-func buildDiscoveryStaticResources(discoveryNS string) []unstructured.Unstructured {
-	return []unstructured.Unstructured{
+// patchDiscoveryMonitoringNamespace points the metrics-scrape ingress rule
+// (port 9090) of the discovery NetworkPolicy at the configured monitoring
+// namespace. The manifest ships with the --monitoring-namespace default;
+// clusters running a different namespace (e.g. redhat-ods-monitoring on
+// managed OCP) must not have scrapes silently denied.
+func patchDiscoveryMonitoringNamespace(res *unstructured.Unstructured, monitoringNS string) {
+	if monitoringNS == "" || res.GetKind() != "NetworkPolicy" || res.GetName() != discoveryNetworkPolicyName {
+		return
+	}
+	ingress, found, err := unstructured.NestedSlice(res.Object, "spec", "ingress")
+	if err != nil || !found {
+		return
+	}
+	for i, ruleAny := range ingress {
+		rule, ok := ruleAny.(map[string]any)
+		if !ok {
+			continue
+		}
+		ports, found, err := unstructured.NestedSlice(rule, "ports")
+		if err != nil || !found {
+			continue
+		}
+		metricsPort := false
+		for _, portAny := range ports {
+			port, ok := portAny.(map[string]any)
+			if !ok {
+				continue
+			}
+			if portNum, found, _ := unstructured.NestedInt64(port, "port"); found && portNum == 9090 {
+				metricsPort = true
+			}
+		}
+		if !metricsPort {
+			continue
+		}
+		from, found, err := unstructured.NestedSlice(rule, "from")
+		if err != nil || !found || len(from) == 0 {
+			continue
+		}
+		peer, ok := from[0].(map[string]any)
+		if !ok {
+			continue
+		}
+		if err := unstructured.SetNestedField(peer, monitoringNS,
+			"namespaceSelector", "matchLabels", "kubernetes.io/metadata.name"); err != nil {
+			continue
+		}
+		from[0] = peer
+		if err := unstructured.SetNestedSlice(rule, from, "from"); err != nil {
+			continue
+		}
+		ingress[i] = rule
+	}
+	_ = unstructured.SetNestedSlice(res.Object, ingress, "spec", "ingress")
+}
+
+// patchDiscoveryServiceMonitorServerName sets the scrape TLS serverName to
+// the discovery namespace of the scanned Service. kustomize cannot rewrite
+// it: the namespace is applied at render time by the controller.
+func patchDiscoveryServiceMonitorServerName(res *unstructured.Unstructured, discoveryNS string) {
+	if res.GetKind() != "ServiceMonitor" || res.GetName() != discoveryServiceMonitorName {
+		return
+	}
+	endpoints, found, err := unstructured.NestedSlice(res.Object, "spec", "endpoints")
+	if err != nil || !found || len(endpoints) == 0 {
+		return
+	}
+	endpoint, ok := endpoints[0].(map[string]any)
+	if !ok {
+		return
+	}
+	serverName := discoveryMetricsServiceName + "." + discoveryNS + ".svc"
+	if err := unstructured.SetNestedField(endpoint, serverName, "tlsConfig", "serverName"); err != nil {
+		return
+	}
+	endpoints[0] = endpoint
+	_ = unstructured.SetNestedSlice(res.Object, endpoints, "spec", "endpoints")
+}
+
+// buildDiscoveryStaticResources lists every resource the enabled discovery
+// bundle can create, for teardown when discovery is disabled. monitoringNS
+// may be empty (no monitoring stack configured).
+func buildDiscoveryStaticResources(discoveryNS, monitoringNS string) []unstructured.Unstructured {
+	resources := []unstructured.Unstructured{
 		newDiscoveryResource("apps/v1", "Deployment", discoveryNS, discoveryDeploymentName),
 		newDiscoveryResource("v1", "Service", discoveryNS, discoveryDeploymentName),
 		newDiscoveryResource("v1", "ServiceAccount", discoveryNS, discoveryDeploymentName),
 		newDiscoveryResource("rbac.authorization.k8s.io/v1", "ClusterRole", "", discoveryDeploymentName),
 		newDiscoveryResource("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", "", discoveryDeploymentName),
+		newDiscoveryResource("v1", "Service", discoveryNS, discoveryMetricsServiceName),
+		newDiscoveryResource("networking.k8s.io/v1", "NetworkPolicy", discoveryNS, discoveryNetworkPolicyName),
 	}
+	if monitoringNS != "" {
+		resources = append(resources,
+			newDiscoveryResource("monitoring.coreos.com/v1", "ServiceMonitor", monitoringNS, discoveryServiceMonitorName))
+	}
+	return resources
 }
 
 func newDiscoveryResource(apiVersion, kind, namespace, name string) unstructured.Unstructured {

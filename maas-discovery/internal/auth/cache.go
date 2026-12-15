@@ -129,6 +129,10 @@ func NewReviewCache(delegate Reviewer, opts ReviewCacheOptions) *ReviewCache {
 // on a miss. Delegate errors are returned uncached.
 func (c *ReviewCache) Review(ctx context.Context, token string) (AuthResult, error) {
 	if c.ttl <= 0 {
+		// Caching disabled: still count the review as a miss so the
+		// effectiveness metrics distinguish "disabled, every request
+		// reached the API server" from "no traffic".
+		c.misses.Add(1)
 		return c.delegate.Review(ctx, token)
 	}
 
@@ -150,8 +154,10 @@ func (c *ReviewCache) Review(ctx context.Context, token string) (AuthResult, err
 			c.hits.Add(1)
 			return result, nil
 		}
-		// Expired: drop the stale entry before re-reviewing.
+		// Expired: drop the stale entry before re-reviewing. TTL expiry
+		// counts as an eviction alongside LRU-bound removals.
 		c.removeLocked(node)
+		c.evictions.Add(1)
 	}
 	c.mu.Unlock()
 
@@ -238,7 +244,8 @@ func (c *ReviewCache) Review(ctx context.Context, token string) (AuthResult, err
 }
 
 // Stats returns the cache effectiveness counters. Hits + Misses counts every
-// Review call while caching is enabled; Evictions counts LRU evictions.
+// Review call — including pass-through reviews when caching is disabled —
+// and Evictions counts entries removed by TTL expiry or the LRU bound.
 func (c *ReviewCache) Stats() CacheStats {
 	return CacheStats{
 		Hits:      c.hits.Load(),

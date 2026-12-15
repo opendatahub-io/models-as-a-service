@@ -2,6 +2,7 @@ package tenantreconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,6 +43,13 @@ type PlatformContext struct {
 	SkipIPP      bool
 	Source       string
 }
+
+// ErrAITenantGatewayNotReady reports that a tenant's gateway reference cannot
+// be resolved from the tenant's own current state: the owning AITenant's
+// status.gatewayRef is not populated yet, or the AITenant-managed tenant
+// config is missing the labels/annotations that identify its owner. This is a
+// tenant lifecycle state (onboarding or teardown), not an API failure.
+var ErrAITenantGatewayNotReady = errors.New("tenant gateway reference is not ready")
 
 // ResolvePlatformContext resolves gateway and OIDC values for a tenant config object.
 //
@@ -85,16 +93,16 @@ func ResolvePlatformContext(ctx context.Context, c client.Reader, tenant client.
 func resolveAITenantPlatformContext(ctx context.Context, c client.Reader, tenant client.Object) (PlatformContext, error) {
 	tenantName := tenant.GetLabels()[LabelTenantName]
 	if tenantName == "" {
-		return PlatformContext{}, fmt.Errorf("AITenant-managed tenant config %s/%s is missing %s", tenant.GetNamespace(), tenant.GetName(), LabelTenantName)
+		return PlatformContext{}, fmt.Errorf("AITenant-managed tenant config %s/%s is missing %s: %w", tenant.GetNamespace(), tenant.GetName(), LabelTenantName, ErrAITenantGatewayNotReady)
 	}
 
 	aitenantName := annotationValue(tenant, AnnotationAITenantName)
 	if aitenantName == "" {
-		return PlatformContext{}, fmt.Errorf("AITenant-managed tenant config %s/%s is missing %s", tenant.GetNamespace(), tenant.GetName(), AnnotationAITenantName)
+		return PlatformContext{}, fmt.Errorf("AITenant-managed tenant config %s/%s is missing %s: %w", tenant.GetNamespace(), tenant.GetName(), AnnotationAITenantName, ErrAITenantGatewayNotReady)
 	}
 	aitenantNamespace := annotationValue(tenant, AnnotationAITenantNamespace)
 	if aitenantNamespace == "" {
-		return PlatformContext{}, fmt.Errorf("AITenant-managed tenant config %s/%s is missing %s", tenant.GetNamespace(), tenant.GetName(), AnnotationAITenantNamespace)
+		return PlatformContext{}, fmt.Errorf("AITenant-managed tenant config %s/%s is missing %s: %w", tenant.GetNamespace(), tenant.GetName(), AnnotationAITenantNamespace, ErrAITenantGatewayNotReady)
 	}
 
 	var aitenant maasv1alpha1.AITenant
@@ -105,7 +113,7 @@ func resolveAITenantPlatformContext(ctx context.Context, c client.Reader, tenant
 
 	ref := aitenant.Status.GatewayRef
 	if ref.Name == "" || ref.Namespace == "" {
-		return PlatformContext{}, fmt.Errorf("AITenant %s/%s status.gatewayRef is not ready", aitenant.Namespace, aitenant.Name)
+		return PlatformContext{}, fmt.Errorf("AITenant %s/%s status.gatewayRef is not ready: %w", aitenant.Namespace, aitenant.Name, ErrAITenantGatewayNotReady)
 	}
 
 	return PlatformContext{

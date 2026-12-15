@@ -19,6 +19,8 @@ The controller automatically creates `AITenant/models-as-a-service` for the defa
 | gateway | AITenantGatewayRef | No | Existing Gateway to reference. If omitted, the Gateway name defaults to the `AITenant` name. |
 | oidc | TenantExternalOIDCConfig | No | OIDC settings for this tenant's AI Gateway platform context. AITenant-managed tenants do not mirror this into `MaasTenantConfig`. |
 | rbac | AITenantRBACConfig | No | Deprecated compatibility field. Accepted but ignored; create standard Kubernetes RoleBindings instead. |
+| guardrails | []GuardrailAttachment | No | Reusable AIGuardrail policies attached as the platform-admin baseline for this tenant (at most 64). They resolve in `status.tenantNamespace` and apply to every authorized request; lower scopes add to this baseline and cannot remove it. |
+| consumerPortal | AITenantConsumerPortalConfig | No | Consumer portal toggle: `enabled` (unset means enabled). ai-gateway-controller deploys the portal auth proxy, routes and AuthPolicies; only the default AITenant serves the portal today. Users sign in with `spec.oidc` when set, otherwise with OpenShift OAuth (see `status.consumerPortal`). |
 
 `spec.rbac` remains in the served schema only for upgrade compatibility with existing manifests. New manifests should omit it. The controller does not create, update, or delete user-managed RoleBindings from this field.
 For `spec.oidc` field semantics, including audience and access-token-purpose checks, see [External OIDC Configuration](../../advanced-administration/external-oidc.md#configure-oidc).
@@ -63,6 +65,8 @@ The `MaasTenantConfig/default-tenant` object in each tenant namespace owns MaaS-
 
 The Gateway namespace is controller configuration, not an `AITenant` spec field. The Gateway must already exist, normally after network or cluster administrator approval. The controller only reads the Gateway and reports the resolved reference in `status.gatewayRef`; it does not create, label, annotate, reconcile, adopt, or delete Gateway resources.
 
+When you change `spec.gateway.name`, the tenant keeps its claim on the previous Gateway until it claims the new one. If the new Gateway is missing, the webhook rejects attempts to assign the previous Gateway to another tenant. Create the missing Gateway or correct the first tenant's reference, then retry the assignment after the controller releases the previous claim. The first tenant can also switch back to its previous Gateway.
+
 ### Experimental large-response buffer
 
 For large inference responses such as batched embeddings, MaaS applies a default `64 MB` Envoy listener buffer to the tenant Gateway. Platform administrators may override the experimental value with a Gateway annotation:
@@ -93,6 +97,14 @@ The controller creates tenant-admin Roles but does not create RoleBindings from 
 | tenantNamespace | string | Reconciled tenant namespace. |
 | gatewayRef | TenantGatewayRef | Resolved reference to the tenant Gateway. |
 | conditions | []Condition | Latest observations. |
+| consumerPortal | AITenantConsumerPortalStatus | Where the tenant's consumer portal is served and how users sign in. Written by ai-gateway-controller while the portal is served; absent otherwise. Data only: the portal's readiness and the reason it is not served are on the `ConsumerPortalProxyReady` condition. |
+
+### AITenantConsumerPortalStatus
+
+| Field | Type | Description |
+|-------|------|-------------|
+| url | string | Required. Public consumer portal URL (`https://`, at most 2048 characters), for example `https://maas.apps.example.com/maas-portal/`. |
+| authMode | string | Required. `OIDC` when users sign in with the tenant's `spec.oidc` provider; `OpenShift` when the tenant has no `spec.oidc` and users sign in with the cluster's OpenShift OAuth server. |
 
 ---
 

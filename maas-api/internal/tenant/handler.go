@@ -44,7 +44,14 @@ type Handler struct {
 	tenantName       string
 	gatewayName      string
 	gatewayNamespace string
+	// aitenantName and aitenantNamespace locate this instance's AITenant, whose
+	// status.consumerPortal is reported when set (see WithAITenant).
+	aitenantName      string
+	aitenantNamespace string
 }
+
+// aitenantGVR is the AITenant resource; maas-api already reads AITenants.
+var aitenantGVR = schema.GroupVersionResource{Group: "maas.opendatahub.io", Version: "v1alpha1", Resource: "aitenants"}
 
 // NewHandler creates a new tenant handler.
 func NewHandler(
@@ -73,6 +80,16 @@ type TenantsResponse struct {
 type TenantInfo struct {
 	Name    string          `json:"name"`
 	Gateway GatewayMetadata `json:"gateway"`
+	// ConsumerPortal is where the tenant's consumer portal is served and how
+	// users sign in. Omitted when the portal is not served.
+	ConsumerPortal *ConsumerPortalInfo `json:"consumerPortal,omitempty"`
+}
+
+// ConsumerPortalInfo mirrors AITenant status.consumerPortal, which
+// ai-gateway-controller writes while the portal is served.
+type ConsumerPortalInfo struct {
+	URL      string `json:"url"`
+	AuthMode string `json:"authMode"`
 }
 
 // GatewayMetadata contains gateway connection details.
@@ -82,6 +99,37 @@ type GatewayMetadata struct {
 	Protocol    string `json:"protocol"`
 	ExternalURL string `json:"externalUrl"`
 	Port        int64  `json:"port"`
+}
+
+// WithAITenant sets the AITenant whose status.consumerPortal is reported by
+// GetTenantInfo. Without it, the portal is never reported.
+func (h *Handler) WithAITenant(name, namespace string) *Handler {
+	h.aitenantName = name
+	h.aitenantNamespace = namespace
+	return h
+}
+
+// consumerPortal reads the AITenant's status.consumerPortal. It is best-effort:
+// a missing AITenant, a read error, or an absent or incomplete field omits the
+// portal and never fails the request, so gateway discovery keeps working.
+func (h *Handler) consumerPortal(ctx context.Context) *ConsumerPortalInfo {
+	if h.dynamicClient == nil || h.aitenantName == "" || h.aitenantNamespace == "" {
+		return nil
+	}
+	aitenant, err := h.dynamicClient.Resource(aitenantGVR).Namespace(h.aitenantNamespace).Get(ctx, h.aitenantName, metav1.GetOptions{})
+	if err != nil {
+		h.log.Debug("Consumer portal not reported: cannot read AITenant",
+			"aitenantName", h.aitenantName,
+			"aitenantNamespace", h.aitenantNamespace,
+			"error", err)
+		return nil
+	}
+	url, _, _ := unstructured.NestedString(aitenant.Object, "status", "consumerPortal", "url")
+	authMode, _, _ := unstructured.NestedString(aitenant.Object, "status", "consumerPortal", "authMode")
+	if url == "" || authMode == "" {
+		return nil
+	}
+	return &ConsumerPortalInfo{URL: url, AuthMode: authMode}
 }
 
 // GetTenantInfo returns tenant name and gateway connection metadata.
@@ -150,8 +198,9 @@ func (h *Handler) GetTenantInfo(c *gin.Context) {
 	response := TenantsResponse{
 		Tenants: []TenantInfo{
 			{
-				Name:    h.tenantName,
-				Gateway: *gatewayMetadata,
+				Name:           h.tenantName,
+				Gateway:        *gatewayMetadata,
+				ConsumerPortal: h.consumerPortal(ctx),
 			},
 		},
 	}

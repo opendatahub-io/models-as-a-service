@@ -204,7 +204,7 @@ If this returns hundreds or more, the `user` label is driving high cardinality.
 
 ### Symptom: Rate limiting is not applied consistently
 
-**Likely cause:** Multiple TokenRateLimitPolicies targeting the same HTTPRoute (see the [shared route warning](../configuration-and-management/quota-and-access-configuration.md#3-define-subscriptions-maassubscription) in the quota configuration guide).
+**Likely cause:** A TokenRateLimitPolicy on the route is missing the affected subscription's limit group — for example a policy left stale by an interrupted reconcile. Sharing one HTTPRoute between multiple model references is itself supported: every TRLP on a shared route carries the limit groups of all subscriptions on that route, so whichever policy the gateway enforces covers every tenant (see the note on [multiple model references on one HTTPRoute](../configuration-and-management/quota-and-access-configuration.md#3-define-subscriptions-maassubscription) in the quota configuration guide).
 
 **Diagnosis:**
 
@@ -215,7 +215,7 @@ kubectl get tokenratelimitpolicy -A -o json | \
   sort | uniq -d -f2
 ```
 
-**Fix:** Use dedicated HTTPRoutes per model to ensure independent rate limiting.
+**Fix:** Re-save the model's MaaSModelRef (any metadata change triggers a rebuild of the policies on its route), or delete the stale TokenRateLimitPolicy and let the controller recreate it; then confirm the enforced TRLP's limits include the subscription's identity. Dedicated HTTPRoutes per model are no longer required for correct rate limiting on shared routes.
 
 ## Reduce LLMInferenceService route matches
 
@@ -280,7 +280,7 @@ Prefer this when the tenant already standardizes on [body-based inference](../us
 2. **Keep telemetry labels minimal** — leave `captureUser` and `captureGroup` disabled unless you have a specific billing or compliance requirement.
 3. **Monitor counter growth** — periodically check the number of TokenRateLimitPolicies and Prometheus time series for MaaS metrics.
 4. **Use Redis for Limitador** in production — persistent storage prevents counter resets on pod restarts and provides better visibility into counter counts. See [Limitador Persistence](limitador-persistence.md).
-5. **Use dedicated routes per model** — avoids TRLP conflicts and simplifies cardinality accounting.
+5. **Prefer dedicated routes per model when practical** — per-tenant model references on a shared HTTPRoute are supported and per-subscription limits stay independent (see the quota configuration guide), but dedicated routes keep TokenRateLimitPolicy and cardinality accounting simpler.
 6. **Reuse a small set of rates** - every distinct rate set on a model adds a limit to the gateway wasm config, while another subscription at an existing rate adds only a predicate clause. See [Gateway Config Size](#gateway-config-size).
 7. **Prefer model-based-routing-only when using body-based routing** — drops unused LLMInferenceService path matches (~19 → ~9) so Kuadrant pays less per limit. See [Reduce LLMInferenceService route matches](#reduce-llminferenceservice-route-matches).
 

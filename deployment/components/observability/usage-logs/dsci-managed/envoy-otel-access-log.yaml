@@ -515,6 +515,10 @@ spec:
                 string_value: "%RESPONSE_CODE% %REQ(:PATH)%"
               attributes:
                 values:
+                # ── Request ──
+                - key: id
+                  value:
+                    string_value: "%REQ(X-REQUEST-ID)%"
                 # ── Response ──
                 - key: response_code
                   value:

@@ -22,6 +22,9 @@ spec:
         - containerPort: 8443
           name: https
           protocol: TCP
+        - containerPort: 9090
+          name: https-metrics
+          protocol: TCP
         env:
         - name: NAMESPACE
           valueFrom:
@@ -65,10 +68,21 @@ spec:
         - name: tls-certs
           mountPath: /tls
           readOnly: true
+        - name: metrics-certs
+          mountPath: /tmp/k8s-metrics-server/metrics-certs
+          readOnly: true
       volumes:
       - name: tls-certs
         secret:
           secretName: maas-discovery-tls
           defaultMode: 420
           optional: false
+      # Provisioned by OpenShift service-ca from the
+      # maas-discovery-metrics Service annotation. Optional so non-OpenShift
+      # dev clusters still start (metrics degrade gracefully).
+      - name: metrics-certs
+        secret:
+          secretName: maas-discovery-metrics-tls
+          defaultMode: 420
+          optional: true
       terminationGracePeriodSeconds: 30

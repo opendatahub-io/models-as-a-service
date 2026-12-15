@@ -1,0 +1,23 @@
+# Dedicated metrics Service for secure serving.
+# OpenShift service-ca provisions maas-discovery-metrics-tls from the
+# annotation; the pod mounts it at --metrics-cert-dir. Separate from the
+# main maas-discovery Service (which already has API serving certs).
+apiVersion: v1
+kind: Service
+metadata:
+  name: maas-discovery-metrics
+  labels:
+    app.kubernetes.io/name: maas-discovery
+    app.kubernetes.io/component: metrics
+    maas.opendatahub.io/metrics: "true"
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: maas-discovery-metrics-tls
+spec:
+  selector:
+    app.kubernetes.io/name: maas-discovery
+  ports:
+  - name: https
+    port: 9090
+    targetPort: https-metrics
+    protocol: TCP
+  type: ClusterIP

@@ -1,0 +1,44 @@
+# NetworkPolicy restricting ingress to maas-discovery.
+#
+# Security constraints:
+# - podSelector: Restricted to maas-discovery pods only (not all namespace pods)
+# - 9090: Metrics scrapes from the platform monitoring namespace only,
+#   mirroring maas-api-allow-monitoring (deployment/base/maas-api/monitoring).
+#   The default below matches the shipped --monitoring-namespace default
+#   (opendatahub); maas-controller patches it at render time to the
+#   configured monitoring namespace (redhat-ods-monitoring on managed OCP).
+# - 8443: nothing may reach the tenant API yet. Public exposure via the
+#   data-science-gateway lands with RHAI-136567, which must add the
+#   Istio-managed gateway pods in openshift-ingress to this policy.
+# - Kubelet liveness/readiness probes hit :8443 from the node (host network).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: maas-discovery-allow-ingress
+  labels:
+    app.opendatahub.io/modelsasservice: "true"
+    app.kubernetes.io/part-of: maas
+    app.kubernetes.io/component: networking
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: maas-discovery
+  policyTypes:
+    - Ingress
+  ingress:
+    # Metrics scrapes: platform monitoring namespace only.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: opendatahub
+      ports:
+        - protocol: TCP
+          port: 9090
+    # Kubelet liveness/readiness HTTP probes hit :8443 from the node (host network).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              network.openshift.io/policy-group: host-network
+      ports:
+        - protocol: TCP
+          port: 8443

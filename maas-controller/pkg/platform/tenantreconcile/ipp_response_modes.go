@@ -191,6 +191,17 @@ func renderedPayloadProcessingEnvoyFilter(rendered []unstructured.Unstructured) 
 	return nil
 }
 
+// renderedPayloadProcessingReaderBinding returns a copy of the rendered IPP reader
+// ClusterRoleBinding, or nil when the manifests have none.
+func renderedPayloadProcessingReaderBinding(rendered []unstructured.Unstructured) *unstructured.Unstructured {
+	for i := range rendered {
+		if rendered[i].GroupVersionKind() == GVKClusterRoleBinding && rendered[i].GetName() == PayloadProcessingReaderClusterRoleBindingName {
+			return rendered[i].DeepCopy()
+		}
+	}
+	return nil
+}
+
 // legacyIPPServes reports whether the legacy IPP still serves a tenant whose migration is
 // blocked: maas-controller's IPP Deployment exists and is not being deleted, and the live
 // payload-processing EnvoyFilter, if there is one, is maas-controller's too. After a partial

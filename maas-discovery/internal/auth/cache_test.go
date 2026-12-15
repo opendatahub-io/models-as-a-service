@@ -190,7 +190,7 @@ func TestReviewCache_KeyStability(t *testing.T) {
 func TestReviewCache_TTLExpiry(t *testing.T) {
 	client := newCountingClient([]string{"system:authenticated"}, true, true, true)
 	clk := newFakeClock()
-	r, _ := cachedRouter(client, clk, 30*time.Second, 8192)
+	r, cache := cachedRouter(client, clk, 30*time.Second, 8192)
 
 	require.Equal(t, http.StatusOK, doRequest(r, "token-a").Code)
 	clk.advance(29 * time.Second)
@@ -200,6 +200,7 @@ func TestReviewCache_TTLExpiry(t *testing.T) {
 
 	tokenReviews, _ := client.counts()
 	assert.Equal(t, 2, tokenReviews, "entry must expire after the TTL")
+	assert.Equal(t, uint64(1), cache.Stats().Evictions, "TTL expiry must count as an eviction")
 }
 
 // TestReviewCache_TokenExpiryCapsTTL: a cached allow is never used beyond the
@@ -303,6 +304,8 @@ func TestReviewCache_RecentEntriesSurviveEviction(t *testing.T) {
 }
 
 // TestReviewCache_Disabled: TTL 0 disables caching; every request reviews.
+// The reviews still count as misses so the effectiveness metrics
+// distinguish a disabled cache from no traffic.
 func TestReviewCache_Disabled(t *testing.T) {
 	client := newCountingClient([]string{"system:authenticated"}, true, true, true)
 	reviewer := auth.NewTokenReviewer(slog.Default(), client, "ai-tenants")
@@ -316,6 +319,9 @@ func TestReviewCache_Disabled(t *testing.T) {
 
 	tokenReviews, _ := client.counts()
 	assert.Equal(t, 3, tokenReviews)
+	stats := cache.Stats()
+	assert.Equal(t, uint64(3), stats.Misses, "pass-through reviews must count as misses")
+	assert.Equal(t, uint64(0), stats.Hits)
 }
 
 // TestReviewCache_UnparseableExpNotCached: a JWT whose exp claim is present

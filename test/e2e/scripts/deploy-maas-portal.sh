@@ -6,7 +6,9 @@
 # deploys the portal routes and AuthPolicies when:
 #   1. a `maas-portal` Service exists in the applications namespace
 #      (normally provided by the RHOAI dashboard, which e2e does not install),
-#   2. the default AITenant has an OIDC issuer (EXTERNAL_OIDC=true lanes), and
+#   2. the default AITenant has an OIDC issuer (EXTERNAL_OIDC=true lanes;
+#      without one the controller falls back to OpenShift sign-in, see
+#      tests/test_portal_openshift_signin.py), and
 #   3. the auth proxy credentials Secret exists (the administrator path from
 #      RHAI-10607: without spec.oidc.clientSecretRef the controller uses the
 #      Secret as-is).
@@ -185,8 +187,10 @@ kind: Secret
 metadata:
   name: ${CREDENTIALS_SECRET_NAME}
   labels:
+    # No managed-by: ai-gateway-controller label. The controller deletes the
+    # Secrets it labels as its own when it removes the auth proxy, and could
+    # not rebuild this one (there is no clientSecretRef).
     app.kubernetes.io/part-of: maas-consumer-portal-e2e
-    app.kubernetes.io/managed-by: ai-gateway-controller
 stringData:
   OAUTH2_PROXY_CLIENT_ID: ${MAAS_PORTAL_CLIENT_ID}
   OAUTH2_PROXY_CLIENT_SECRET: ${MAAS_PORTAL_CLIENT_SECRET}

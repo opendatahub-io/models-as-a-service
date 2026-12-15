@@ -802,5 +802,8 @@ func setPayloadProcessingMigrationAnnotation(ctx context.Context, c client.Clien
 			return
 		}
 		annotations[AnnotationPayloadProcessingMigration] = value
+		// A blocked migration withdraws a handover it interrupts; ai-gateway-controller then
+		// removes its standby.
+		clearHandoverAnnotations(annotations)
 	})
 }

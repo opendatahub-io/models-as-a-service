@@ -1,0 +1,10 @@
+# Rendered by maas-controller into the platform monitoring namespace:
+# postBuildTransform remaps this default to the actual monitoring namespace,
+# the same mechanism the discovery core bundle uses for its namespace.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: opendatahub
+
+resources:
+  - servicemonitor.yaml

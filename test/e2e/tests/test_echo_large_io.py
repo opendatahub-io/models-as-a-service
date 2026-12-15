@@ -146,7 +146,7 @@ def echo_access():
         )
 
         # The MaaSModelRef ships Pending: it holds at
-        # "GovernanceAttached=False NoPairingFound" until a subscription and auth
+        # "GovernanceAttached=False GovernanceParentMissing" until a subscription and auth
         # policy pair exists, and only then publishes its endpoint. Without this
         # wait the first request can race the route and fail as a 404 or 403 that
         # looks like a product bug rather than a fixture that is not up yet.

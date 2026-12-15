@@ -380,7 +380,7 @@ func registerHandlers(
 		cfg.TenantName,
 		cfg.GatewayName,
 		cfg.GatewayNamespace,
-	)
+	).WithAITenant(cfg.AITenantName, cfg.AITenantNamespace)
 	v1Routes.GET("/tenants",
 		tokenHandler.RejectTrustedIdentityHeaders(),
 		auth.TenantAuthMiddleware(log, cluster.ClientSet), //nolint:contextcheck // gin middleware uses c.Request.Context()

@@ -354,6 +354,35 @@ spec:
                   - type
                   type: object
                 type: array
+              consumerPortal:
+                description: |-
+                  ConsumerPortal reports where this tenant's consumer portal is served and
+                  how users sign in to it, so the dashboard and other components can link
+                  to it without guessing the Gateway host. ai-gateway-controller writes it
+                  once the portal routes are ready and clears it when the portal is torn
+                  down; maas-controller never sets it and preserves it on status updates.
+                properties:
+                  authMode:
+                    description: |-
+                      AuthMode is how portal users sign in: OIDC (the tenant's spec.oidc
+                      provider) or OpenShift (the cluster OAuth server, used when the tenant
+                      has no spec.oidc).
+                    enum:
+                    - OIDC
+                    - OpenShift
+                    type: string
+                  url:
+                    description: |-
+                      URL is the public consumer portal URL, for example
+                      https://maas.apps.example.com/maas-portal/.
+                    maxLength: 2048
+                    minLength: 9
+                    pattern: ^https://\S+$
+                    type: string
+                required:
+                - authMode
+                - url
+                type: object
               gatewayRef:
                 description: GatewayRef is the resolved existing Gateway reference.
                 properties:
