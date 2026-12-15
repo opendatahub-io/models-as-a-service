@@ -41,8 +41,10 @@ The script fetches the KServe revision pinned in `maas-controller/go.mod` for th
 LLMInferenceService controller, templates and CRDs. A fresh install builds the
 controller locally with Docker Buildx on both amd64 and arm64. If you reuse a kind cluster,
 both the LLMInferenceService and LLMInferenceServiceConfig CRDs must serve
-`serving.kserve.io/v1alpha2`. For an older or incomplete installation, choose a
-fresh `KIND_CLUSTER_NAME`. The script leaves existing CRDs in place.
+`serving.kserve.io/v1alpha2` and the installed controller image must match the
+pinned revision. If the revision changes, choose a fresh `KIND_CLUSTER_NAME`.
+After an interrupted controller rollout or template install, rerun the script.
+It waits for the rollout and reapplies the templates without rebuilding the controller.
 
 > **How IPP works**: The IPP (payload-processing) **deployment manifests** (Deployment, Service,
 > EnvoyFilter) live inside this repo at `deployment/base/payload-processing/`. This is the same

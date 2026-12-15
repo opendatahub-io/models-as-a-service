@@ -501,10 +501,31 @@ for crd in "${LLMISVC_CRDS[@]}"; do
   fi
   installed_crds=$((installed_crds + 1))
 done
-llmisvc_controller=$(kubectl get deployment llmisvc-controller-manager -n kserve --ignore-not-found -o name)
+llmisvc_controller=$(kubectl get deployment llmisvc-controller-manager -n kserve --ignore-not-found -o json)
 if [[ $installed_crds -eq 1 || ( $installed_crds -eq 0 && -n "$llmisvc_controller" ) ]]; then
   fail "Incomplete KServe installation. Use a fresh kind cluster for the E2E fixtures."
   exit 1
+fi
+
+pin=$(awk '$1 == "replace" && $2 == "github.com/kserve/kserve" && $4 == "github.com/opendatahub-io/kserve" {
+  sub(/^.*-/, "", $5); print $5
+}' "$PROJECT_ROOT/maas-controller/go.mod")
+if [[ ! "$pin" =~ ^[0-9a-f]{12}$ ]]; then
+  fail "Cannot find the ODH KServe revision in maas-controller/go.mod"
+  exit 1
+fi
+KSERVE_COMMIT=$(gh api "repos/opendatahub-io/kserve/commits/$pin" --jq .sha)
+if [[ ! "$KSERVE_COMMIT" =~ ^[0-9a-f]{40}$ || "$KSERVE_COMMIT" != "$pin"* ]]; then
+  fail "Could not resolve the pinned KServe revision $pin"
+  exit 1
+fi
+LLMISVC_IMAGE="localhost/llmisvc-controller-manager:${KSERVE_COMMIT}"
+if [[ -n "$llmisvc_controller" ]]; then
+  installed_image=$(jq -r '.spec.template.spec.containers[] | select(.name == "manager") | .image' <<<"$llmisvc_controller")
+  if [[ "$installed_image" != "$LLMISVC_IMAGE" ]]; then
+    fail "Installed LLMIS controller image is $installed_image, expected $LLMISVC_IMAGE. Use a fresh kind cluster."
+    exit 1
+  fi
 fi
 
 # ─── Step 2: Gateway API CRDs ──────────────────────────────────────────────
@@ -919,26 +940,12 @@ fi
 TEMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TEMP_DIR"' EXIT
 
-# Use one checkout for the CRDs, conversion webhooks, controller and templates.
-if [[ -z "$llmisvc_controller" ]]; then
-  pin=$(awk '$1 == "replace" && $2 == "github.com/kserve/kserve" && $4 == "github.com/opendatahub-io/kserve" {
-    sub(/^.*-/, "", $5); print $5
-  }' "$PROJECT_ROOT/maas-controller/go.mod")
-  if [[ ! "$pin" =~ ^[0-9a-f]{12}$ ]]; then
-    fail "Cannot find the ODH KServe revision in maas-controller/go.mod"
-    exit 1
-  fi
-  KSERVE_COMMIT=$(gh api "repos/opendatahub-io/kserve/commits/$pin" --jq .sha)
-  if [[ ! "$KSERVE_COMMIT" =~ ^[0-9a-f]{40}$ || "$KSERVE_COMMIT" != "$pin"* ]]; then
-    fail "Could not resolve the pinned KServe revision $pin"
-    exit 1
-  fi
-  KSERVE_CLONE="$TEMP_DIR/kserve"
-  echo "  Fetching opendatahub-io/kserve at $KSERVE_COMMIT..."
-  git init -q "$KSERVE_CLONE"
-  git -C "$KSERVE_CLONE" fetch -q --depth 1 https://github.com/opendatahub-io/kserve.git "$KSERVE_COMMIT"
-  git -C "$KSERVE_CLONE" checkout -q --detach FETCH_HEAD
-fi
+# Reuse the pinned checkout for the CRDs, controller and templates.
+KSERVE_CLONE="$TEMP_DIR/kserve"
+echo "  Fetching opendatahub-io/kserve at $KSERVE_COMMIT..."
+git init -q "$KSERVE_CLONE"
+git -C "$KSERVE_CLONE" fetch -q --depth 1 https://github.com/opendatahub-io/kserve.git "$KSERVE_COMMIT"
+git -C "$KSERVE_CLONE" checkout -q --detach FETCH_HEAD
 
 if [[ $installed_crds -eq 0 ]]; then
   # The bundle adds conversion webhooks that the individual CRD files omit.
@@ -969,12 +976,9 @@ else
 fi
 
 # LLMInferenceService controller — separate binary in the opendatahub kserve fork
-if [[ -n "$llmisvc_controller" ]]; then
-  ok "LLMIS controller already installed"
-else
+if [[ -z "$llmisvc_controller" ]]; then
   # The published ODH image enables OpenShift watches that the vanilla
   # controller role does not cover. Build the default controller on both architectures.
-  LLMISVC_IMAGE="localhost/llmisvc-controller-manager:${KSERVE_COMMIT}"
   echo "  Building llmisvc-controller for $ARCH..."
   (cd "$KSERVE_CLONE" && docker buildx build --platform "$DOCKER_PLATFORM" --load \
     -f llmisvc-controller.Dockerfile \
@@ -1001,24 +1005,23 @@ patches:
             imagePullPolicy: Never
 EOF
   kustomize build "$KSERVE_CLONE" | kubectl apply --server-side -f - 2>&1 | tail -5
-  kubectl rollout status deployment/llmisvc-controller-manager -n kserve --timeout=120s
-
-  # Apply LLMInferenceServiceConfig templates AFTER the CRD and webhook are ready.
-  # These templates tell the LLMIS controller how to create pods, routes, etc.
-  echo "  Waiting for LLMIS webhook to be ready..."
-  _retries=0
-  while [[ $_retries -lt 12 ]]; do
-    if kubectl apply -f "$KSERVE_CLONE/config/llmisvcconfig/config-llm-template.yaml" -n kserve 2>/dev/null; then
-      break
-    fi
-    sleep 5
-    _retries=$((_retries + 1))
-  done
-  for f in "$KSERVE_CLONE"/config/llmisvcconfig/config-*.yaml; do
-    kubectl apply -f "$f" -n kserve
-  done
-  ok "LLMIS controller installed"
 fi
+
+# A previous run may have stopped after creating the Deployment or partway
+# through installing templates. Finish both steps on every run.
+kubectl rollout status deployment/llmisvc-controller-manager -n kserve --timeout=120s
+echo "  Waiting for the LLMIS webhook and applying templates..."
+for attempt in {1..12}; do
+  if kubectl apply -k "$KSERVE_CLONE/config/llmisvcconfig" -n kserve; then
+    break
+  fi
+  if [[ $attempt -eq 12 ]]; then
+    fail "Could not apply the LLMIS templates"
+    exit 1
+  fi
+  sleep 5
+done
+ok "LLMIS controller and templates installed"
 
 # ─── Step 8: Gateway ───────────────────────────────────────────────────────
 
