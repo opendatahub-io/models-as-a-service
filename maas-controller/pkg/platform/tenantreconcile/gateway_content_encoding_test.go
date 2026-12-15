@@ -3,40 +3,30 @@ package tenantreconcile
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
-	"regexp/syntax"
 	"runtime"
 	"strings"
 	"testing"
 
-	matchingv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/common/matching/v3"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/encoding/protojson"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
-
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/matcher/action/v3"
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_to_metadata/v3"
 )
 
 const (
-	envoyPreAuthFilter       = "envoy.filters.http.header_to_metadata.request-id"
-	envoyCompressorFilter    = "envoy.filters.http.compressor"
-	envoyDecompressorFilter  = "envoy.filters.http.decompressor"
-	envoyIdentityStripFilter = "envoy.filters.http.header_to_metadata.llm-d-identity"
-	envoyRouterFilter        = "envoy.filters.http.router"
+	envoyCompressorFilter   = "envoy.filters.http.compressor"
+	envoyDecompressorFilter = "envoy.filters.http.decompressor"
+	envoyRouterFilter       = "envoy.filters.http.router"
 )
 
 func TestGatewayContentEncodingEnvoyFilterName(t *testing.T) {
@@ -162,87 +152,7 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			patches, found, err := unstructured.NestedSlice(filter.Object, "spec", "configPatches")
 			require.NoError(t, err)
 			require.True(t, found)
-			require.Len(t, patches, 4)
-
-			var filterNames []string
-			for _, patchValue := range patches {
-				patch, ok := patchValue.(map[string]any)
-				require.True(t, ok, "config patch is not an object")
-				name, _, err := unstructured.NestedString(patch, "patch", "value", "name")
-				require.NoError(t, err)
-				filterNames = append(filterNames, name)
-			}
-			assert.Equal(t, []string{
-				envoyPreAuthFilter,
-				envoyCompressorFilter,
-				envoyDecompressorFilter,
-				envoyIdentityStripFilter,
-			}, filterNames)
-
-			// Although this pre-auth patch is declared first, its INSERT_FIRST operation is
-			// followed by the compressor's INSERT_FIRST, leaving compressor -> pre-auth.
-			preAuth := requireHTTPFilterPatch(t, patches, envoyPreAuthFilter)
-			assert.Equal(t, "INSERT_FIRST", nestedString(t, preAuth, "patch", "operation"))
-			_, preAuthAnchor, err := unstructured.NestedMap(
-				preAuth, "match", "listener", "filterChain", "filter", "subFilter")
-			require.NoError(t, err)
-			assert.False(t, preAuthAnchor, "pre-auth normalization must not depend on another filter's name")
-			preAuthRules, found, err := unstructured.NestedSlice(
-				preAuth, "patch", "value", "typed_config", "request_rules")
-			require.NoError(t, err)
-			require.True(t, found)
-			requestIDRule, ok := preAuthRules[0].(map[string]any)
-			require.True(t, ok, "request-ID rule is not an object")
-			assert.Equal(t, "X-Request-ID", nestedString(t, requestIDRule, "header"))
-			assert.Equal(t, `^([A-Za-z0-9._-]{1,128})(,.*)?$`, nestedString(
-				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "regex"))
-			assert.Equal(t, int64(1024), nestedInt64(
-				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "google_re2", "max_program_size"))
-			assert.LessOrEqual(t, int64(regexpProgramSize(t, `^([A-Za-z0-9._-]{1,128})(,.*)?$`)), int64(1024),
-				"request-ID regex must fit within the configured RE2 program budget")
-			assert.Equal(t, `\1`, nestedString(
-				t, requestIDRule, "on_header_present", "regex_value_rewrite", "substitution"))
-			preAuthRemovedHeaders := map[string]bool{}
-			for _, ruleValue := range preAuthRules[1:] {
-				rule, ok := ruleValue.(map[string]any)
-				require.True(t, ok, "pre-auth request rule is not an object")
-				header, _, err := unstructured.NestedString(rule, "header")
-				require.NoError(t, err)
-				remove, found, err := unstructured.NestedBool(rule, "remove")
-				require.NoError(t, err)
-				require.True(t, found, "pre-auth rule %s has no remove setting", header)
-				action, hasAction, err := unstructured.NestedMap(rule, "on_header_present")
-				require.NoError(t, err)
-				require.True(t, hasAction, "pre-auth removal rule %s has no action", header)
-				assert.Equal(t, "envoy.filters.http.header_to_metadata.pre-auth-strip",
-					nestedString(t, action, "metadata_namespace"),
-					"pre-auth rule %s must use the isolated strip namespace", header)
-				assert.NotEmpty(t, nestedString(t, action, "key"),
-					"pre-auth rule %s has no metadata key", header)
-				assert.Equal(t, "removed", nestedString(t, action, "value"),
-					"pre-auth rule %s must not store the client-supplied value", header)
-				preAuthRemovedHeaders[header] = remove
-			}
-			for _, header := range []string{
-				"X-LLM-D-Inference-Priority-Class",
-				"X-Gateway-Inference-Fairness-Id",
-				"X-LLM-D-Inference-Fairness-Id",
-				"X-MaaS-Identity-Resolution-Outcome",
-			} {
-				assert.True(t, preAuthRemovedHeaders[header], "pre-auth filter does not remove %s", header)
-			}
-			for _, header := range []string{
-				"X-MaaS-Group",
-				"X-MaaS-KeyName",
-				"X-MaaS-Cost-Center",
-				"X-MaaS-Username",
-				"X-MaaS-Organization-Id",
-			} {
-				assert.NotContains(t, preAuthRemovedHeaders, header,
-					"pre-auth filter must let Authorino deny client-supplied %s", header)
-			}
-			assert.NotContains(t, preAuthRemovedHeaders, "X-MaaS-Subscription",
-				"token requests must retain their explicit subscription selector")
+			require.Len(t, patches, 2)
 
 			// The compressor goes first in the chain, so it is the last filter to see a
 			// response. It must not be anchored on a filter whose name another component owns.
@@ -283,102 +193,6 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			// Request bodies stay as the client sent them.
 			assert.False(t, nestedBool(t, decompressor,
 				"patch", "value", "typed_config", "request_direction_config", "common_config", "enabled", "default_value"))
-
-			// The identity strip runs after the EPP and immediately before the router,
-			// so tenant identity reaches llm-d but not the selected provider.
-			identityStrip := requireHTTPFilterPatch(t, patches, envoyIdentityStripFilter)
-			assert.Equal(t, "INSERT_BEFORE", nestedString(t, identityStrip, "patch", "operation"))
-			assert.Equal(t, envoyRouterFilter,
-				nestedString(t, identityStrip, "match", "listener", "filterChain", "filter", "subFilter", "name"))
-			assert.Equal(t, "type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher",
-				nestedString(t, identityStrip, "patch", "value", "typed_config", "@type"))
-			typedConfig, found, err := unstructured.NestedMap(
-				identityStrip, "patch", "value", "typed_config")
-			require.NoError(t, err)
-			require.True(t, found)
-			delete(typedConfig, "@type")
-			typedConfigJSON, err := json.Marshal(typedConfig)
-			require.NoError(t, err)
-			var extensionWithMatcher matchingv3.ExtensionWithMatcher
-			require.NoError(t, protojson.Unmarshal(typedConfigJSON, &extensionWithMatcher),
-				"identity strip config: %s", typedConfigJSON)
-			require.NoError(t, extensionWithMatcher.ValidateAll())
-			rules, found, err := unstructured.NestedSlice(
-				identityStrip, "patch", "value", "typed_config", "extension_config", "typed_config", "request_rules")
-			require.NoError(t, err)
-			require.True(t, found)
-			removedHeaders := map[string]bool{}
-			for _, ruleValue := range rules {
-				rule, ok := ruleValue.(map[string]any)
-				require.True(t, ok, "identity strip request rule is not an object")
-				header, _, err := unstructured.NestedString(rule, "header")
-				require.NoError(t, err)
-				remove, found, err := unstructured.NestedBool(rule, "remove")
-				require.NoError(t, err)
-				require.True(t, found, "identity strip rule %s has no remove setting", header)
-				removedHeaders[header] = remove
-			}
-			for _, header := range []string{
-				"X-LLM-D-Inference-Objective",
-				"X-Gateway-Inference-Objective",
-				"X-LLM-D-Inference-Fairness-Id",
-				"X-Gateway-Inference-Fairness-Id",
-				"X-LLM-D-Inference-Priority-Class",
-				"X-MaaS-Identity-Resolution-Outcome",
-				"X-MaaS-Group",
-				"X-MaaS-KeyName",
-				"X-MaaS-Cost-Center",
-				"X-MaaS-Username",
-				"X-MaaS-Organization-Id",
-				"X-MaaS-Subscription",
-			} {
-				assert.True(t, removedHeaders[header], "identity strip does not remove %s", header)
-			}
-			matches, found, err := unstructured.NestedSlice(
-				identityStrip, "patch", "value", "typed_config", "xds_matcher", "matcher_list", "matchers")
-			require.NoError(t, err)
-			require.True(t, found)
-			require.Len(t, matches, 1)
-			matcher, ok := matches[0].(map[string]any)
-			require.True(t, ok, "identity-strip matcher is not an object")
-			assert.Equal(t, "skip-filter", nestedString(t, matcher, "on_match", "action", "name"))
-			assert.Equal(t,
-				"type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter",
-				nestedString(t, matcher, "on_match", "action", "typed_config", "@type"))
-			pathRegex := nestedString(
-				t, matcher, "predicate", "single_predicate", "value_match", "safe_regex", "regex")
-			assert.Equal(t,
-				`^/(?:maas-api(?:/v1(?:/.*)?|/health)?|v1/(?:models|subscriptions|api-keys|me)(?:/.*)?)(?:\?.*)?$`,
-				pathRegex)
-			_, hasEngine, err := unstructured.NestedMap(
-				matcher, "predicate", "single_predicate", "value_match", "safe_regex", "google_re2")
-			require.NoError(t, err)
-			require.True(t, hasEngine, "identity-strip path regex must select Google RE2")
-			compiledPathRegex, err := regexp.Compile(pathRegex)
-			require.NoError(t, err)
-			for _, path := range []string{
-				"/maas-api",
-				"/maas-api/v1",
-				"/maas-api/v1/models?stream=true",
-				"/maas-api/health",
-				"/v1/models",
-				"/v1/subscriptions?organization_id=123",
-				"/v1/api-keys/key-123",
-				"/v1/me",
-			} {
-				assert.True(t, compiledPathRegex.MatchString(path),
-					"maas-api skip predicate must match %s", path)
-			}
-			for _, path := range []string{
-				"/model-namespace/model-name/anything",
-				"/model-namespace/model-name/v1/chat/completions?stream=true",
-				"/model-namespace/model-name/v1/completions",
-				"/model-namespace/model-name/v1/embeddings",
-				"/model-namespace/model-name/v1/rerank",
-			} {
-				assert.False(t, compiledPathRegex.MatchString(path),
-					"provider path must not match the maas-api skip predicate: %s", path)
-			}
 		})
 	}
 }
@@ -464,23 +278,4 @@ func nestedBool(t *testing.T, obj map[string]any, fields ...string) bool {
 	require.NoError(t, err)
 	require.True(t, found, "%s is not set", strings.Join(fields, "."))
 	return value
-}
-
-func nestedInt64(t *testing.T, obj map[string]any, fields ...string) int64 {
-	t.Helper()
-
-	value, found, err := unstructured.NestedInt64(obj, fields...)
-	require.NoError(t, err)
-	require.True(t, found, "%s is not set", strings.Join(fields, "."))
-	return value
-}
-
-func regexpProgramSize(t *testing.T, pattern string) int {
-	t.Helper()
-
-	parsed, err := syntax.Parse(pattern, syntax.Perl)
-	require.NoError(t, err)
-	program, err := syntax.Compile(parsed.Simplify())
-	require.NoError(t, err)
-	return len(program.Inst)
 }

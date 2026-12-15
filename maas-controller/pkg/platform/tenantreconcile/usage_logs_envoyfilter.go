@@ -211,8 +211,8 @@ func PatchUsageLogsUserID(ef *unstructured.Unstructured) error {
 	return patchUsageLogsIdentityCapture(ef, usageLogsIdentityCapture{
 		header:      "X-MaaS-Username",
 		metadataKey: "user_id",
-		// Kuadrant's local 429 can skip the post-auth capture filter. The always
-		// installed pre-auth filter removes any client-supplied copy first.
+		// Kuadrant's local 429 can skip the post-auth capture filter; Authorino
+		// has already injected the trusted identity by then.
 		fallbackHeader: "x-maas-username",
 	})
 }

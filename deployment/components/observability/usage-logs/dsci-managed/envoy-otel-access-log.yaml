@@ -8,9 +8,9 @@
 #            captured before payload-processing ext_proc strips the headers.
 #            Contract identity fields fail closed to unattributed/critical
 #            when trusted metadata is unavailable and never fall back to raw
-#            client headers. The always-installed maas-gateway-encoding filter
-#            normalizes request_id before auth, so it is available even when
-#            this optional filter is absent.
+#            client headers. request_id is captured from X-Request-ID after
+#            auth and falls back to the request header for local replies that
+#            skip the capture filter.
 #            user_id (X-MaaS-Username) is NOT captured by default; it is
 #            injected at runtime by the tenant reconciler when
 #            MaasTenantConfig.spec.telemetry.logs.captureUser is true.
@@ -575,8 +575,7 @@ spec:
                 # ── Identity ──
                 # Prefer metadata captured by header_to_metadata after auth. Kuadrant's
                 # local Limitador 429 short-circuits that capture filter, so on that one
-                # outcome read the headers Authorino already injected. The always-installed
-                # pre-auth filter removed client-supplied copies first; every other
+                # outcome read the headers Authorino already injected. Every other
                 # response fails closed to metadata or the contract defaults.
                 # user_id is injected here by the tenant reconciler when logs.captureUser=true.
                 - key: subscription
@@ -603,7 +602,7 @@ spec:
                     string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "identity_resolution_outcome" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["identity_resolution_outcome"] == "subscription" ? "subscription" : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "identity_resolution_outcome" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["identity_resolution_outcome"] == "unattributed" ? "unattributed" : (response.code == 429 && "x-maas-identity-resolution-outcome" in request.headers && (request.headers["x-maas-identity-resolution-outcome"] == "subscription" || request.headers["x-maas-identity-resolution-outcome"] == "unattributed") ? request.headers["x-maas-identity-resolution-outcome"] : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "subscription" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] != "" ? "subscription" : "unattributed"))))%'
                 - key: request_id
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata.request-id" in metadata.filter_metadata && "request_id" in metadata.filter_metadata["envoy.filters.http.header_to_metadata.request-id"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata.request-id"]["request_id"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata.request-id"]["request_id"] : "")%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "request_id" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["request_id"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["request_id"] : ("x-request-id" in request.headers && request.headers["x-request-id"] != "" ? request.headers["x-request-id"] : ""))%'
                 # ── Tokens (json_to_metadata → dynamic metadata) ──
                 - key: tokens_total
                   value:

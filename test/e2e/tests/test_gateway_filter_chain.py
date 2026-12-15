@@ -78,9 +78,7 @@ WASMPLUGIN_PREFIX = "extensions.istio.io/wasmplugin/"
 ROUTER = "envoy.filters.http.router"
 COMPRESSOR = "envoy.filters.http.compressor"
 DECOMPRESSOR = "envoy.filters.http.decompressor"
-REQUEST_ID_CAPTURE = "envoy.filters.http.header_to_metadata.request-id"
 IDENTITY_CAPTURE = "envoy.filters.http.header_to_metadata.identity"
-IDENTITY_STRIP = "envoy.filters.http.header_to_metadata.llm-d-identity"
 MODEL_HEADER = "x-gateway-model-name"
 # Set by the endpoint picker on responses it processed (Gateway API Inference Extension,
 # response header handling; upstream calls it a debugging aid, llm-d's own tests rely on
@@ -178,23 +176,13 @@ def _auth_index(names: list[str]) -> int:
 
 
 def _assert_content_encoding(pod: str, listener: str, names: list[str]):
-    """Pin the encoding, correlation, and identity filters in the live chain.
-
-    The compressor has to be first so no other filter sees compressed request or
-    response bodies. Request-ID capture is next, before authentication, so local
-    401/403 responses still get a correlation key. The final identity strip runs
-    after the EPP and decompressor, immediately before the router, so contract
-    headers reach llm-d but do not leak to an external provider.
-    """
-    for name in (COMPRESSOR, DECOMPRESSOR, REQUEST_ID_CAPTURE, IDENTITY_STRIP):
+    """The compressor is the first HTTP filter and the decompressor the last one before
+    the router, on both dataplanes."""
+    for name in (COMPRESSOR, DECOMPRESSOR):
         assert names.count(name) == 1, f"{pod} {listener}: {name} x{names.count(name)} in {names}"
-    assert names[0:2] == [COMPRESSOR, REQUEST_ID_CAPTURE], (
-        f"{pod} {listener}: expected {COMPRESSOR} first and {REQUEST_ID_CAPTURE} "
-        f"before every other request filter, got {names}"
-    )
-    assert names[-3:] == [DECOMPRESSOR, IDENTITY_STRIP, ROUTER], (
-        f"{pod} {listener}: expected {DECOMPRESSOR} -> {IDENTITY_STRIP} -> {ROUTER} "
-        f"at the end of the chain, got {names}"
+    assert names[0] == COMPRESSOR and names[-2:] == [DECOMPRESSOR, ROUTER], (
+        f"{pod} {listener}: expected {COMPRESSOR} first and {DECOMPRESSOR} directly in front "
+        f"of the router, got {names}"
     )
 
 
@@ -206,21 +194,13 @@ def _assert_chain(pod: str, listener: str, filters: list[dict]):
         f"{pod} {listener}: {IDENTITY_CAPTURE} x{names.count(IDENTITY_CAPTURE)} in {names}"
     )
     _assert_content_encoding(pod, listener, names)
-    order = [
-        names.index(IPP_PRE),
-        names.index(IDENTITY_CAPTURE),
-        names.index(IPP),
-        names.index(EPP),
-        names.index(DECOMPRESSOR),
-        names.index(IDENTITY_STRIP),
-        names.index(ROUTER),
-    ]
+    order = [names.index(IPP_PRE), names.index(IDENTITY_CAPTURE), names.index(IPP), names.index(EPP), names.index(ROUTER)]
     auth = _auth_index(names)
     if auth >= 0:
         order.insert(1, auth)
     assert order == sorted(order), (
         f"{pod} {listener}: expected ipp-pre -> auth -> {IDENTITY_CAPTURE} -> ipp -> "
-        f"{EPP} -> {DECOMPRESSOR} -> {IDENTITY_STRIP} -> router, got {names}"
+        f"{EPP} -> router, got {names}"
     )
     epp = next(f for f in filters if f.get("name") == EPP)
     assert epp.get("typed_config") == ISTIO_EPP_TYPED_CONFIG, (
@@ -239,21 +219,13 @@ def _assert_praxis_chain(pod: str, listener: str, filters: list[dict]):
         f"{pod} {listener}: {IDENTITY_CAPTURE} x{names.count(IDENTITY_CAPTURE)} in {names}"
     )
     _assert_content_encoding(pod, listener, names)
-    order = [
-        names.index(IPP_PRE),
-        names.index(IDENTITY_CAPTURE),
-        names.index(IPP),
-        names.index(EPP),
-        names.index(DECOMPRESSOR),
-        names.index(IDENTITY_STRIP),
-        names.index(ROUTER),
-    ]
+    order = [names.index(IPP_PRE), names.index(IDENTITY_CAPTURE), names.index(IPP), names.index(EPP), names.index(ROUTER)]
     auth = _auth_index(names)
     if auth >= 0:
         order.insert(1, auth)
     assert order == sorted(order), (
         f"{pod} {listener}: expected ipp-pre -> auth -> {IDENTITY_CAPTURE} -> ipp -> "
-        f"{EPP} -> {DECOMPRESSOR} -> {IDENTITY_STRIP} -> router, got {names}"
+        f"{EPP} -> router, got {names}"
     )
 
 

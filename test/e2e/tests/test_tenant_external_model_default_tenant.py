@@ -35,14 +35,11 @@ Environment variables:
 from __future__ import annotations
 
 import base64
-import http.client
 import json
 import logging
 import os
 import re
-import ssl
 import uuid
-from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -60,8 +57,6 @@ from multitenancy_helpers import (
 from tenant_external_model_helpers import echo_headers
 from test_helper import (
     MODEL_NAMESPACE,
-    TIMEOUT,
-    TLS_VERIFY,
     _apply_cr,
     _create_api_key,
     _create_test_auth_policy,
@@ -129,9 +124,7 @@ def _provision_model(tracked: list, prefix: str) -> dict:
         "provider": f"{name}-provider",
         "secret_name": f"{name}-cred",
         "credential": f"sk-extmod-{suffix}",
-        # An arbitrary provider path ensures the identity strip applies to every
-        # provider-bound request, not only recognized inference endpoints.
-        "path_tag": f"{name}-{uuid.uuid4().hex[:6]}/anything",
+        "path_tag": f"{name}-{uuid.uuid4().hex[:6]}",
     }
     _apply_cr(
         {
@@ -379,18 +372,12 @@ def _wait_for_subscription_header(gateway_url: str, model: dict, api_key: str) -
 
 
 def _infer(
-    gateway_url: str,
-    model: dict,
-    api_key: str,
-    extra_headers: dict | None = None,
-    path_query: str = "",
-    **retry,
+    gateway_url: str, model: dict, api_key: str, extra_headers: dict | None = None, **retry
 ) -> requests.Response:
     """POST a chat completion to the model's echo path through a Gateway."""
     return _request_with_gateway_retry(
         requests.post,
-        f"{gateway_url}/{model['namespace']}/{model['name']}/anything/{model['path_tag']}"
-        + (f"?{path_query}" if path_query else ""),
+        f"{gateway_url}/{model['namespace']}/{model['name']}/anything/{model['path_tag']}",
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -399,55 +386,6 @@ def _infer(
         json={"model": model["name"], "messages": [{"role": "user", "content": "default tenant e2e"}], "max_tokens": 8},
         **retry,
     )
-
-
-class _RawEchoResponse:
-    """Minimal response adapter for an httpbin echo payload."""
-
-    def __init__(self, status_code: int, text: str):
-        self.status_code = status_code
-        self.text = text
-
-    def json(self):
-        return json.loads(self.text)
-
-
-def _infer_with_repeated_headers(gateway_url: str, model: dict, api_key: str, raw_headers: list[tuple[str, str]]):
-    """Send repeated and case-variant headers that requests' dict API cannot express."""
-    body = json.dumps({
-        "model": model["name"],
-        "messages": [{"role": "user", "content": "default tenant e2e"}],
-        "max_tokens": 8,
-    })
-    body_bytes = body.encode("utf-8")
-    parsed = urlparse(gateway_url)
-    headers = [
-        ("Authorization", f"Bearer {api_key}"),
-        ("User-Agent", "maas-e2e"),
-        ("Content-Type", "application/json"),
-        ("Content-Length", str(len(body_bytes))),
-        *raw_headers,
-    ]
-    if parsed.scheme == "https":
-        context = ssl.create_default_context() if TLS_VERIFY else ssl._create_unverified_context()
-        connection = http.client.HTTPSConnection(
-            parsed.hostname, parsed.port or 443, context=context, timeout=TIMEOUT
-        )
-    else:
-        connection = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=TIMEOUT)
-    path = (
-        f"{parsed.path.rstrip('/')}/{model['namespace']}/{model['name']}/"
-        f"anything/{model['path_tag']}"
-    )
-    try:
-        connection.putrequest("POST", path)
-        for name, value in headers:
-            connection.putheader(name, value)
-        connection.endheaders(body_bytes)
-        response = connection.getresponse()
-        return _RawEchoResponse(response.status, response.read().decode("utf-8"))
-    finally:
-        connection.close()
 
 
 # ─── Serving through the default Gateway ────────────────────────────────────
@@ -545,96 +483,6 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
         assert _provider_header_values(response, SUBSCRIPTION_HEADER_NAME) == [
             SUBSCRIPTION_HEADER_VALUE
         ], f"provider headers: {redact_sensitive(echo_headers(response))}"
-
-    def test_inference_identity_headers_do_not_reach_external_provider(
-        self, gateway_url, implicit_model
-    ):
-        gateway_identity_headers = [
-            "X-MaaS-Group",
-            "X-MaaS-KeyName",
-            "X-MaaS-Cost-Center",
-            "X-MaaS-Username",
-            "X-MaaS-Organization-Id",
-            "X-MaaS-Subscription",
-        ]
-        spoofed = {
-            "X-LLM-D-Inference-Objective": "spoofed-objective",
-            "X-Gateway-Inference-Objective": "spoofed-objective",
-            "X-LLM-D-Inference-Fairness-Id": "spoofed-fairness",
-            "X-Gateway-Inference-Fairness-Id": "spoofed-fairness",
-            "X-LLM-D-Inference-Priority-Class": "spoofed-class",
-            "X-MaaS-Identity-Resolution-Outcome": "spoofed-outcome",
-            "X-MaaS-Subscription": "spoofed-subscription",
-        }
-        response = _infer(
-            gateway_url,
-            implicit_model["model"],
-            implicit_model["api_key"],
-            extra_headers=spoofed,
-            path_query="stream=true",
-        )
-        assert response.status_code == 200, (
-            f"expected 200 through {DEFAULT_GATEWAY_NAME}, got {response.status_code}: "
-            f"{redact_sensitive(response.text)}"
-        )
-        provider_headers = echo_headers(response)
-        assert provider_headers, f"the provider echoed no request headers: {redact_sensitive(response.text)}"
-        for header in spoofed:
-            assert header.lower() not in provider_headers, (
-                f"tenant identity header {header} reached the external provider: "
-                f"{redact_sensitive(provider_headers)}"
-            )
-        for header in gateway_identity_headers:
-            assert header.lower() not in provider_headers, (
-                f"gateway-injected identity header {header} reached the external provider: "
-                f"{redact_sensitive(provider_headers)}"
-            )
-
-    def test_duplicate_identity_headers_do_not_reach_external_provider(
-        self, gateway_url, implicit_model
-    ):
-        spoofed = [
-            ("X-LLM-D-Inference-Objective", "spoofed-objective-a"),
-            ("x-llm-d-inference-objective", "spoofed-objective-b"),
-            ("X-Gateway-Inference-Objective", "spoofed-objective-a"),
-            ("x-gateway-inference-objective", "spoofed-objective-b"),
-            ("X-LLM-D-Inference-Fairness-Id", "spoofed-fairness-a"),
-            ("x-llm-d-inference-fairness-id", "spoofed-fairness-b"),
-            ("X-Gateway-Inference-Fairness-Id", "spoofed-fairness-a"),
-            ("x-gateway-inference-fairness-id", "spoofed-fairness-b"),
-            ("X-LLM-D-Inference-Priority-Class", "spoofed-class-a"),
-            ("x-llm-d-inference-priority-class", "spoofed-class-b"),
-            ("X-MaaS-Identity-Resolution-Outcome", "spoofed-outcome-a"),
-            ("x-maas-identity-resolution-outcome", "spoofed-outcome-b"),
-            ("X-MaaS-Subscription", "spoofed-subscription-a"),
-            ("x-maas-subscription", "spoofed-subscription-b"),
-        ]
-        response = wait_until(
-            lambda: _infer_with_repeated_headers(
-                gateway_url, implicit_model["model"], implicit_model["api_key"], spoofed
-            ),
-            READY_TIMEOUT,
-            "gateway never served the repeated-header external-model request",
-        )
-        assert response.status_code == 200, redact_sensitive(response.text)
-        provider_headers = echo_headers(response)
-        assert provider_headers, f"the provider echoed no request headers: {redact_sensitive(response.text)}"
-        for header in spoofed:
-            assert header[0].lower() not in provider_headers, (
-                f"repeated tenant identity header {header[0]} reached the external provider: "
-                f"{redact_sensitive(provider_headers)}"
-            )
-        for header in (
-            "X-MaaS-Group",
-            "X-MaaS-KeyName",
-            "X-MaaS-Cost-Center",
-            "X-MaaS-Username",
-            "X-MaaS-Organization-Id",
-        ):
-            assert header.lower() not in provider_headers, (
-                f"gateway-injected identity header {header} reached the external provider: "
-                f"{redact_sensitive(provider_headers)}"
-            )
 
     @pytest.mark.parametrize(
         ("accept_encoding", "client_encoding"),
