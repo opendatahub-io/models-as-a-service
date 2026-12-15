@@ -184,7 +184,7 @@ To expose an existing model through MaaS, you must:
 
 See [Quota and Access Configuration](../configuration-and-management/quota-and-access-configuration.md) for step-by-step instructions.
 
-If `spec.router.gateway.refs` already contains other gateways, append the MaaS gateway to the list.
+If `spec.router.gateway.refs` exists and does not already include `maas-default-gateway` in `openshift-ingress`, append the following reference.
 
 ```bash
 kubectl patch llminferenceservice my-production-model -n llm --type='json' -p='[
