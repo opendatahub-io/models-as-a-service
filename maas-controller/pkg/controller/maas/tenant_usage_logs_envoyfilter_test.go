@@ -1060,7 +1060,12 @@ func TestTenantEnsureUsageLogsEnvoyFilter(t *testing.T) {
 		cfg := usageLogsConfig(true)
 		tenant := usageLogsTenantConfig("ai-tenant-redteam", "redteam", usageLogsTestAITenantNS)
 
-		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(cfg, tenant).Build()
+		staleEF := &unstructured.Unstructured{}
+		staleEF.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
+		staleEF.SetName(tenantreconcile.UsageLogsEnvoyFilterName("redteam"))
+		staleEF.SetNamespace(usageLogsTestGatewayNS)
+
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(cfg, tenant, staleEF).Build()
 		r := newUsageLogsReconciler(t, s, cl, func(r *TenantReconciler) {
 			r.UsageLogsManifestPath = testUsageLogsManifestPath(t)
 			r.GatewayNamespace = usageLogsTestGatewayNS
@@ -1088,7 +1093,7 @@ func TestTenantEnsureUsageLogsEnvoyFilter(t *testing.T) {
 			Namespace: usageLogsTestGatewayNS,
 		}, ef)
 		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
-			"the usage-log filter must not be created in the configured default gateway namespace")
+			"the stale usage-log filter must be removed from the configured default gateway namespace")
 	})
 
 	t.Run("enabled creates per-tenant filter for named tenant", func(t *testing.T) {

@@ -162,6 +162,25 @@ func (r *TenantReconciler) deleteUsageLogsEnvoyFilterIfExists(ctx context.Contex
 	return nil
 }
 
+func (r *TenantReconciler) deleteUsageLogsEnvoyFilterInNamespace(
+	ctx context.Context,
+	log logr.Logger,
+	efName, namespace string,
+) error {
+	stale := &unstructured.Unstructured{}
+	stale.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
+	stale.SetName(efName)
+	stale.SetNamespace(namespace)
+	if err := r.Delete(ctx, stale); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to delete usage-logs EnvoyFilter %s/%s: %w", namespace, efName, err)
+	}
+	log.Info("deleted stale usage-logs EnvoyFilter", "name", efName, "namespace", namespace)
+	return nil
+}
+
 func (r *TenantReconciler) applyUsageLogsEnvoyFilter(
 	ctx context.Context,
 	log logr.Logger,
@@ -264,6 +283,11 @@ func (r *TenantReconciler) applyUsageLogsEnvoyFilter(
 			return false, nil
 		}
 		return false, fmt.Errorf("apply usage-logs EnvoyFilter %s: %w", efName, err)
+	}
+	if r.GatewayNamespace != "" && r.GatewayNamespace != gatewayNamespace {
+		if err := r.deleteUsageLogsEnvoyFilterInNamespace(ctx, log, efName, r.GatewayNamespace); err != nil {
+			return false, fmt.Errorf("remove stale usage-logs EnvoyFilter: %w", err)
+		}
 	}
 
 	log.V(1).Info("applied usage-logs EnvoyFilter",
