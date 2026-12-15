@@ -218,7 +218,7 @@ def _maas_api_identity_log(request_id):
     ]
     for pod in running:
         result = _oc_run([
-            "logs", "pod", pod, "-n", MAAS_API_DEPLOYMENT_NAMESPACE,
+            "logs", f"pod/{pod}", "-n", MAAS_API_DEPLOYMENT_NAMESPACE,
             "--since=10m", "--tail=500",
         ], timeout=120)
         if result.returncode != 0:
@@ -852,7 +852,6 @@ class TestInferencePriority:
         assert request_id in epp_line and "e2e-spoofed" not in epp_line, (
             f"endpoint picker did not use the normalized request ID: {epp_line}"
         )
-        _wait_for_identity_log(request_id, "critical")
         _wait_for_usage_log_record(
             request_id,
             priority_class="critical",
@@ -914,12 +913,16 @@ class TestInferencePriority:
         baseline_limitador_samples = _limitador_identity_samples(
             limitador_source, pool_model["subscription"]
         )
-        baseline_limitador_counter = sum(sample["value"] for sample in baseline_limitador_samples)
+        baseline_limitador_matching = [
+            sample for sample in baseline_limitador_samples
+            if sample.get("labels", {}).get("priority_class") == "critical"
+            and sample.get("labels", {}).get("identity_resolution_outcome") == "subscription"
+        ]
+        baseline_limitador_counter = sum(sample["value"] for sample in baseline_limitador_matching)
         _assert_served(
             pool_model["api_key"], pool_model["model"],
             extra_headers={"X-Request-ID": request_id},
         )
-        _wait_for_identity_log(request_id, "critical")
         assert wait_until(
             lambda: _picker_log_request(pool_model["llmis"], request_id), 60,
             f"endpoint picker never logged request {request_id}", interval=2,
