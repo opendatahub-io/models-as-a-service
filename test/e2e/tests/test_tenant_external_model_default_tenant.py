@@ -411,11 +411,12 @@ def _infer_with_repeated_headers(gateway_url: str, model: dict, api_key: str, ra
         "messages": [{"role": "user", "content": "default tenant e2e"}],
         "max_tokens": 8,
     })
+    body_bytes = body.encode("utf-8")
     parsed = urlparse(gateway_url)
     headers = [
         ("Authorization", f"Bearer {api_key}"),
         ("Content-Type", "application/json"),
-        ("Content-Length", str(len(body))),
+        ("Content-Length", str(len(body_bytes))),
         *raw_headers,
     ]
     if parsed.scheme == "https":
@@ -430,7 +431,10 @@ def _infer_with_repeated_headers(gateway_url: str, model: dict, api_key: str, ra
         f"anything/{model['path_tag']}"
     )
     try:
-        connection.request("POST", path, body=body, headers=headers)
+        connection.putrequest("POST", path)
+        for name, value in headers:
+            connection.putheader(name, value)
+        connection.endheaders(body_bytes)
         response = connection.getresponse()
         return _RawEchoResponse(response.status, response.read().decode("utf-8"))
     finally:

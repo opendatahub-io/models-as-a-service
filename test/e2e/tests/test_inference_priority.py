@@ -426,9 +426,10 @@ def _chat_raw_duplicate_headers(api_key, model_name, raw_headers):
         "messages": [{"role": "user", "content": "Hello"}],
         "max_tokens": 5,
     })
+    body_bytes = body.encode("utf-8")
     headers = [
         ("Content-Type", "application/json"),
-        ("Content-Length", str(len(body))),
+        ("Content-Length", str(len(body_bytes))),
         ("Authorization", f"Bearer {api_key}"),
         *raw_headers,
     ]
@@ -440,9 +441,10 @@ def _chat_raw_duplicate_headers(api_key, model_name, raw_headers):
     else:
         connection = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=TIMEOUT)
     try:
-        connection.request(
-            "POST", f"{parsed.path.rstrip('/')}/v1/chat/completions", body=body, headers=headers
-        )
+        connection.putrequest("POST", f"{parsed.path.rstrip('/')}/v1/chat/completions")
+        for name, value in headers:
+            connection.putheader(name, value)
+        connection.endheaders(body_bytes)
         response = connection.getresponse()
         payload = response.read()
         return response.status, response.getheaders(), payload
