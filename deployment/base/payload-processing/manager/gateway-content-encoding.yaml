@@ -12,9 +12,10 @@ spec:
   # parse, nothing reaches Limitador and the client still gets the 200. Most SDKs ask for
   # gzip by default, so a provider that honours Accept-Encoding went uncounted (RHAI-48855).
   #
-  # Two filters fix that without taking compression away from clients:
+  # The filter chain keeps compression working while separating client input,
+  # Authorino-injected identity, and provider-bound traffic:
   #   pre-auth normalization (first) captures a safe request-ID prefix and removes
-  #                                  client-supplied MaaS/llm-d identity headers
+  #                                  client-supplied contract headers
   #   compressor (second)            takes the client's Accept-Encoding off the request, so
   #                                  the provider is not asked to compress, and compresses
   #                                  the response for clients that asked for gzip
@@ -93,41 +94,6 @@ spec:
               on_header_present:
                 metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
                 key: maas_identity_resolution_outcome
-                value: removed
-                type: STRING
-            - header: X-MaaS-Group
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
-                key: maas_group
-                value: removed
-                type: STRING
-            - header: X-MaaS-KeyName
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
-                key: maas_key_name
-                value: removed
-                type: STRING
-            - header: X-MaaS-Cost-Center
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
-                key: maas_cost_center
-                value: removed
-                type: STRING
-            - header: X-MaaS-Username
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
-                key: maas_username
-                value: removed
-                type: STRING
-            - header: X-MaaS-Organization-Id
-              remove: true
-              on_header_present:
-                metadata_namespace: envoy.filters.http.header_to_metadata.pre-auth-strip
-                key: maas_organization_id
                 value: removed
                 type: STRING
     # No subFilter: INSERT_FIRST puts the compressor at the front of the HTTP filter list,

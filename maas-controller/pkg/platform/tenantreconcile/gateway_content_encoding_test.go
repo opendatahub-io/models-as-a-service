@@ -228,13 +228,18 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 				"X-Gateway-Inference-Fairness-Id",
 				"X-LLM-D-Inference-Fairness-Id",
 				"X-MaaS-Identity-Resolution-Outcome",
+			} {
+				assert.True(t, preAuthRemovedHeaders[header], "pre-auth filter does not remove %s", header)
+			}
+			for _, header := range []string{
 				"X-MaaS-Group",
 				"X-MaaS-KeyName",
 				"X-MaaS-Cost-Center",
 				"X-MaaS-Username",
 				"X-MaaS-Organization-Id",
 			} {
-				assert.True(t, preAuthRemovedHeaders[header], "pre-auth filter does not remove %s", header)
+				assert.NotContains(t, preAuthRemovedHeaders, header,
+					"pre-auth filter must let Authorino deny client-supplied %s", header)
 			}
 			assert.NotContains(t, preAuthRemovedHeaders, "X-MaaS-Subscription",
 				"token requests must retain their explicit subscription selector")

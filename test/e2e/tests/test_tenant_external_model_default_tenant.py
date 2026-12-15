@@ -423,6 +423,7 @@ def _infer_with_repeated_headers(gateway_url: str, model: dict, api_key: str, ra
     parsed = urlparse(gateway_url)
     headers = [
         ("Authorization", f"Bearer {api_key}"),
+        ("User-Agent", "maas-e2e"),
         ("Content-Type", "application/json"),
         ("Content-Length", str(len(body_bytes))),
         *raw_headers,
@@ -548,6 +549,14 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
     def test_inference_identity_headers_do_not_reach_external_provider(
         self, gateway_url, implicit_model
     ):
+        gateway_identity_headers = [
+            "X-MaaS-Group",
+            "X-MaaS-KeyName",
+            "X-MaaS-Cost-Center",
+            "X-MaaS-Username",
+            "X-MaaS-Organization-Id",
+            "X-MaaS-Subscription",
+        ]
         spoofed = {
             "X-LLM-D-Inference-Objective": "spoofed-objective",
             "X-Gateway-Inference-Objective": "spoofed-objective",
@@ -555,11 +564,6 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             "X-Gateway-Inference-Fairness-Id": "spoofed-fairness",
             "X-LLM-D-Inference-Priority-Class": "spoofed-class",
             "X-MaaS-Identity-Resolution-Outcome": "spoofed-outcome",
-            "X-MaaS-Group": "spoofed-group",
-            "X-MaaS-KeyName": "spoofed-key-name",
-            "X-MaaS-Cost-Center": "spoofed-cost-center",
-            "X-MaaS-Username": "spoofed-username",
-            "X-MaaS-Organization-Id": "spoofed-organization",
             "X-MaaS-Subscription": "spoofed-subscription",
         }
         response = _infer(
@@ -580,6 +584,11 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
                 f"tenant identity header {header} reached the external provider: "
                 f"{redact_sensitive(provider_headers)}"
             )
+        for header in gateway_identity_headers:
+            assert header.lower() not in provider_headers, (
+                f"gateway-injected identity header {header} reached the external provider: "
+                f"{redact_sensitive(provider_headers)}"
+            )
 
     def test_duplicate_identity_headers_do_not_reach_external_provider(
         self, gateway_url, implicit_model
@@ -597,16 +606,6 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             ("x-llm-d-inference-priority-class", "spoofed-class-b"),
             ("X-MaaS-Identity-Resolution-Outcome", "spoofed-outcome-a"),
             ("x-maas-identity-resolution-outcome", "spoofed-outcome-b"),
-            ("X-MaaS-Group", "spoofed-group-a"),
-            ("x-maas-group", "spoofed-group-b"),
-            ("X-MaaS-KeyName", "spoofed-key-name-a"),
-            ("x-maas-keyname", "spoofed-key-name-b"),
-            ("X-MaaS-Cost-Center", "spoofed-cost-center-a"),
-            ("x-maas-cost-center", "spoofed-cost-center-b"),
-            ("X-MaaS-Username", "spoofed-username-a"),
-            ("x-maas-username", "spoofed-username-b"),
-            ("X-MaaS-Organization-Id", "spoofed-organization-a"),
-            ("x-maas-organization-id", "spoofed-organization-b"),
             ("X-MaaS-Subscription", "spoofed-subscription-a"),
             ("x-maas-subscription", "spoofed-subscription-b"),
         ]
@@ -623,6 +622,17 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
         for header in spoofed:
             assert header[0].lower() not in provider_headers, (
                 f"repeated tenant identity header {header[0]} reached the external provider: "
+                f"{redact_sensitive(provider_headers)}"
+            )
+        for header in (
+            "X-MaaS-Group",
+            "X-MaaS-KeyName",
+            "X-MaaS-Cost-Center",
+            "X-MaaS-Username",
+            "X-MaaS-Organization-Id",
+        ):
+            assert header.lower() not in provider_headers, (
+                f"gateway-injected identity header {header} reached the external provider: "
                 f"{redact_sensitive(provider_headers)}"
             )
 
