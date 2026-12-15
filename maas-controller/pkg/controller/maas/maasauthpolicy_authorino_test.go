@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	envoytype "github.com/envoyproxy/go-control-plane/envoy/type/v3"
-	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
@@ -960,68 +959,6 @@ func TestGatewayAuthPolicyOnAuthorino(t *testing.T) {
 			})
 		}
 	}
-}
-
-func TestGatewayAuthPolicyInvalidRequestIDIncrementsEvaluatorMetric(t *testing.T) {
-	spec := celPolicyVariants()["default"].spec(t)
-	labels := map[string]string{
-		"namespace":      "gateway-ns",
-		"authconfig":     "gateway-invalid-request-id-metrics",
-		"evaluator_name": "reject-invalid-request-id",
-	}
-	before := authorinoEvaluatorTotal(t, labels)
-
-	gateway := newAuthorinoGateway(t, spec, maasAPIReplies{
-		validateEndpoint: celTestAPIKeyValidation("system:authenticated"),
-		selectEndpoint:   celTestSubscriptionInfo(),
-	}, labels["authconfig"])
-	request := apiKeyRequest(celTestModelPath)
-	request.headers["x-request-id"] = "bad request id"
-
-	outcome := gateway.evaluate(t, request)
-
-	if outcome.allowed {
-		t.Fatalf("invalid request ID was allowed (status %v, body %q)", outcome.status, outcome.body)
-	}
-	if outcome.deniedBy != "reject-invalid-request-id" {
-		t.Fatalf("denied by %q, want reject-invalid-request-id", outcome.deniedBy)
-	}
-	after := authorinoEvaluatorTotal(t, labels)
-	if after != before+1 {
-		t.Fatalf("auth_server_evaluator_total = %v, want %v", after, before+1)
-	}
-}
-
-func authorinoEvaluatorTotal(t *testing.T, wantLabels map[string]string) float64 {
-	t.Helper()
-	families, err := prometheus.DefaultGatherer.Gather()
-	if err != nil {
-		t.Fatalf("gather Authorino metrics: %v", err)
-	}
-
-	var total float64
-	for _, family := range families {
-		if family.GetName() != "auth_server_evaluator_total" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			gotLabels := map[string]string{}
-			for _, label := range metric.GetLabel() {
-				gotLabels[label.GetName()] = label.GetValue()
-			}
-			matched := true
-			for name, value := range wantLabels {
-				if gotLabels[name] != value {
-					matched = false
-					break
-				}
-			}
-			if matched {
-				total += metric.GetCounter().GetValue()
-			}
-		}
-	}
-	return total
 }
 
 func assertIdentityClaims(t *testing.T, header string, want map[string]any) {

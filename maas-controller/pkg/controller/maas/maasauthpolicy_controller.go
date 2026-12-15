@@ -458,11 +458,11 @@ const (
 		`? auth.metadata.apiKeyValidation.subscription : ` +
 		`("x-maas-subscription" in request.headers ? request.headers["x-maas-subscription"] : "")`
 	// Envoy can merge repeated request-ID headers into one comma-joined string.
-	// Use the first value and enforce the same bounded, safe form maas-api accepts.
+	// Forward the first bounded, safe value to maas-api; Envoy generates and
+	// normalizes the request ID before Authorino evaluates the expression.
 	celRequestIDValid = `("x-request-id" in request.headers && request.headers["x-request-id"].split(",")[0].matches('` +
 		safeRequestIDPattern + `'))`
-	celRequestIDInvalid = `("x-request-id" in request.headers && !(` + celRequestIDValid + `))`
-	celRequestID        = `(` + celRequestIDValid + ` ? request.headers["x-request-id"].split(",")[0] : "")`
+	celRequestID = `(` + celRequestIDValid + ` ? request.headers["x-request-id"].split(",")[0] : "")`
 
 	// celSubscriptionInfoPresent is true when the subscription-info metadata call ran and
 	// returned JSON. The call is skipped off model routes and for rejected API keys, and
@@ -1046,23 +1046,6 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, 
 			"patternMatching": map[string]any{
 				"patterns": []any{
 					map[string]any{"predicate": clientIdentityHeadersDenyPredicate(nil)},
-				},
-			},
-		},
-		// An invalid or oversized client request ID would be replaced by maas-api,
-		// causing EPP and MaaS logs to disagree. Reject it before it reaches the
-		// data plane instead of attempting to synthesize two different IDs.
-		"reject-invalid-request-id": map[string]any{
-			"when": []any{
-				map[string]any{
-					"predicate": celRequestIDInvalid,
-				},
-			},
-			"metrics":  true,
-			"priority": int64(0),
-			"patternMatching": map[string]any{
-				"patterns": []any{
-					map[string]any{"predicate": "false"},
 				},
 			},
 		},

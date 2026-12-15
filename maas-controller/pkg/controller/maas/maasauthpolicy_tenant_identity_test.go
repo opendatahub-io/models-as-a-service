@@ -96,19 +96,6 @@ func TestGatewayAuthPolicyAPIKeyCallbackPreservesRequestID(t *testing.T) {
 	}
 }
 
-func TestGatewayAuthPolicyInvalidRequestIDHasBoundedMetrics(t *testing.T) {
-	spec := tenantIdentityGatewaySpec(t)
-	rule, ok, err := unstructured.NestedMap(
-		spec, "defaults", "rules", "authorization", "reject-invalid-request-id")
-	if !ok {
-		t.Fatalf("reject-invalid-request-id rule missing (err=%v): %#v", err, spec)
-	}
-	metrics, found, err := unstructured.NestedBool(rule, "metrics")
-	if err != nil || !found || !metrics {
-		t.Fatalf("reject-invalid-request-id metrics = (%v, %v, %v), want true", metrics, found, err)
-	}
-}
-
 func TestGatewayAuthPolicyInferenceIdentityHeaders(t *testing.T) {
 	spec := tenantIdentityGatewaySpec(t)
 	headers, ok, err := unstructured.NestedMap(spec, "defaults", "rules", "response", "success", "headers")
@@ -186,51 +173,6 @@ func TestSubscriptionCallbackRequestIDExpression(t *testing.T) {
 			}
 			if got, ok := out.Value().(string); !ok || got != tt.want {
 				t.Errorf("value = %#v, want %q", out.Value(), tt.want)
-			}
-		})
-	}
-}
-
-func TestSubscriptionCallbackRequestIDValidation(t *testing.T) {
-	env, err := cel.NewEnv(cel.Variable("request", cel.DynType), ext.Strings())
-	if err != nil {
-		t.Fatalf("NewEnv: %v", err)
-	}
-	ast, issues := env.Compile(celRequestIDInvalid)
-	if issues.Err() != nil {
-		t.Fatalf("Compile: %v", issues.Err())
-	}
-	program, err := env.Program(ast)
-	if err != nil {
-		t.Fatalf("Program: %v", err)
-	}
-
-	tests := []struct {
-		name   string
-		header any
-		want   bool
-	}{
-		{name: "missing is allowed", want: false},
-		{name: "valid is allowed", header: "request-a", want: false},
-		{name: "invalid is rejected", header: "request\a", want: true},
-		{name: "oversized is rejected", header: "request-" + strings.Repeat("a", 128), want: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			request := map[string]any{"headers": map[string]any{}}
-			if tt.header != nil {
-				headers, ok := request["headers"].(map[string]any)
-				if !ok {
-					t.Fatal("request headers fixture has invalid type")
-				}
-				headers["x-request-id"] = tt.header
-			}
-			out, _, err := program.Eval(map[string]any{"request": request})
-			if err != nil {
-				t.Fatalf("Eval: %v", err)
-			}
-			if got, ok := out.Value().(bool); !ok || got != tt.want {
-				t.Errorf("value = %#v, want %v", out.Value(), tt.want)
 			}
 		})
 	}

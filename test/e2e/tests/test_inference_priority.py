@@ -266,8 +266,8 @@ def _wait_for_identity_log(request_id, priority_class):
 def _wait_for_identity_after_cache_ttl(api_key, model, priority_class):
     """Issue fresh requests until Authorino's cached selection expires."""
     def fresh_request_matches():
-        request_id = f"maas-prio-{uuid.uuid4().hex}"
-        _assert_served(api_key, model, extra_headers={"X-Request-ID": request_id})
+        response = _assert_served(api_key, model)
+        request_id = _response_request_id(response)
         line = _maas_api_identity_log(request_id)
         _assert_identity_log(line, request_id, priority_class)
         return request_id
@@ -361,6 +361,30 @@ def _wait_for_usage_log_record(
         f"maas-usage-log never exported a valid record for request {request_id}",
         interval=5,
     )
+
+
+def _response_request_id(response):
+    request_id = response.headers.get("x-request-id")
+    assert request_id, f"gateway response has no x-request-id: {dict(response.headers)}"
+    return request_id
+
+
+def _require_usage_logs():
+    service_name = _loki_service_name()
+    namespace = _usage_logs_monitoring_namespace()
+    service = get_json_or_none("service", service_name, namespace)
+    if service is None:
+        pytest.skip(
+            f"Usage-log LokiStack Service {namespace}/{service_name} is not installed"
+        )
+
+
+def _token_rate_limit_policy_enforced(llmis):
+    trlp_name = f"maas-trlp-{llmis}"
+    trlp = get_json_or_none("tokenratelimitpolicy", trlp_name, MODEL_NAMESPACE) or {}
+    conditions = (trlp.get("status") or {}).get("conditions") or []
+    enforced = next((c for c in conditions if c.get("type") == "Enforced"), None)
+    return bool(enforced and enforced.get("status") == "True")
 
 
 def _limitador_source():
@@ -463,16 +487,16 @@ def _assert_served(api_key, model, extra_headers=None, timeout=None):
     return response
 
 
-def _assert_raw_headers_replaced(api_key, model, raw_headers, request_id):
+def _assert_raw_headers_replaced(api_key, model, raw_headers):
     status, response_headers, payload = _chat_raw_duplicate_headers(api_key, model, raw_headers)
     assert status == 200, f"completion with repeated headers failed: {payload[:200]!r}"
     headers = {key.lower(): value for key, value in response_headers}
     assert headers.get(EPP_RESPONSE_HEADER) == "true", (
         f"completion with repeated headers skipped the endpoint picker: {headers}"
     )
-    assert headers.get("x-request-id") == request_id, (
-        f"gateway did not normalize repeated request IDs: {headers}"
-    )
+    request_id = headers.get("x-request-id")
+    assert request_id, f"gateway response has no x-request-id: {headers}"
+    return request_id
 
 
 @contextlib.contextmanager
@@ -662,12 +686,23 @@ def pool_model():
         api_key = _create_api_key(sa_token, name=f"e2e-prio-{suffix}", subscription=subscription)
         _assert_served(api_key, model, timeout=POOL_READY_TIMEOUT)
 
+        # PR-new CI can select only the new tests in this class. Resolve the shared
+        # objective and owner here so those tests do not depend on ordering.
+        entry = _wait_for_flow_control_reason(subscription, llmis, "ObjectiveReconciled")
+        objective_name = entry.get("objectiveName")
+        assert objective_name, f"no objectiveName for {subscription}: {entry}"
+        _wait_for_objective_priority(objective_name, 10)
+        sub = _get_cr("maassubscription", subscription)
+        uid = sub["metadata"]["uid"]
+
         yield {
             "llmis": llmis,
             "pool": pool,
             "subscription": subscription,
             "api_key": api_key,
             "model": model,
+            "objective": objective_name,
+            "uid": uid,
         }
     except Exception:
         _log_diagnostics(llmis, subscription)
@@ -751,7 +786,8 @@ class TestInferencePriority:
         sub = _get_cr("maassubscription", subscription)
         assert (sub.get("spec") or {}).get("inferencePriorityClass") == "sheddable"
 
-        objective = _wait_for_objective_priority(pool_model["objective"], -5)
+        objective_priority = (sub.get("spec") or {}).get("inferencePriority", 10)
+        objective = _wait_for_objective_priority(pool_model["objective"], objective_priority)
         assert objective["metadata"]["name"] == pool_model["objective"], (
             "inferencePriorityClass changed the InferenceObjective; it must remain independent"
         )
@@ -830,7 +866,7 @@ class TestInferencePriority:
         _assert_served(pool_model["api_key"], pool_model["model"])
 
     def test_inference_with_duplicate_and_case_variant_headers_reaches_epp(self, pool_model):
-        request_id = f"maas-dup-{uuid.uuid4().hex}"
+        client_request_id = f"maas-dup-{uuid.uuid4().hex}"
         raw_headers = [
             ("X-LLM-D-Inference-Fairness-Id", "e2e-spoofed-a"),
             ("x-llm-d-inference-fairness-id", "e2e-spoofed-b"),
@@ -841,10 +877,12 @@ class TestInferencePriority:
             ("x-llm-d-inference-priority-class", "spoofed"),
             ("X-MaaS-Identity-Resolution-Outcome", "spoofed"),
             ("x-maas-identity-resolution-outcome", "spoofed"),
-            ("X-Request-ID", request_id),
-            ("x-request-id", f"e2e-spoofed-{request_id}"),
+            ("X-Request-ID", client_request_id),
+            ("x-request-id", f"e2e-spoofed-{client_request_id}"),
         ]
-        _assert_raw_headers_replaced(pool_model["api_key"], pool_model["model"], raw_headers, request_id)
+        request_id = _assert_raw_headers_replaced(
+            pool_model["api_key"], pool_model["model"], raw_headers
+        )
         epp_line = wait_until(
             lambda: _picker_log_request(pool_model["llmis"], request_id), 60,
             f"endpoint picker never logged request {request_id}", interval=2,
@@ -852,6 +890,7 @@ class TestInferencePriority:
         assert request_id in epp_line and "e2e-spoofed" not in epp_line, (
             f"endpoint picker did not use the normalized request ID: {epp_line}"
         )
+        _require_usage_logs()
         _wait_for_usage_log_record(
             request_id,
             priority_class="critical",
@@ -861,25 +900,10 @@ class TestInferencePriority:
             subscription=pool_model["subscription"],
         )
 
-    def test_invalid_request_id_is_rejected_before_epp(self, pool_model):
-        invalid_request_id = "x" * 129
-        response = _chat(
-            pool_model["api_key"],
-            extra_headers={"X-Request-ID": invalid_request_id},
-            model_name=pool_model["model"],
-        )
-        assert response.status_code == 403, (
-            f"oversized request ID should fail authorization: {response.status_code} {response.text[:200]!r}"
-        )
-        assert response.headers.get(EPP_RESPONSE_HEADER) != "true", (
-            "oversized request ID reached the endpoint picker"
-        )
-
     def test_denied_request_is_exported_with_unattributed_usage_identity(self, pool_model):
-        denial_id = f"maas-denied-{uuid.uuid4().hex}"
         response = requests.post(
             f"{_gateway_url()}/v1/chat/completions",
-            headers={"Content-Type": "application/json", "X-Request-ID": denial_id},
+            headers={"Content-Type": "application/json"},
             json={
                 "model": pool_model["model"],
                 "messages": [{"role": "user", "content": "Hello"}],
@@ -895,6 +919,8 @@ class TestInferencePriority:
         assert response.headers.get(EPP_RESPONSE_HEADER) != "true", (
             "denied request reached the endpoint picker"
         )
+        denial_id = _response_request_id(response)
+        _require_usage_logs()
         _wait_for_usage_log_record(
             denial_id,
             priority_class="critical",
@@ -904,25 +930,30 @@ class TestInferencePriority:
         )
 
     def test_access_log_epp_and_limitador_metrics_agree(self, pool_model, epp_metrics_token):
-        request_id = f"maas-metric-{uuid.uuid4().hex}"
-        limitador_source = _limitador_source()
+        _wait_for_token_rate_limit_policy(
+            pool_model["llmis"],
+            subscription_name=pool_model["subscription"],
+        )
+        limitador_enforced = _token_rate_limit_policy_enforced(pool_model["llmis"])
+        limitador_source = _limitador_source() if limitador_enforced else None
         baseline_samples = _epp_fairness_samples(
             pool_model["llmis"], epp_metrics_token, pool_model["pool"]
         )
         baseline_counter = _epp_fairness_counter(baseline_samples, DEFAULT_AITENANT_NAME)
-        baseline_limitador_samples = _limitador_identity_samples(
-            limitador_source, pool_model["subscription"]
-        )
-        baseline_limitador_matching = [
-            sample for sample in baseline_limitador_samples
-            if sample.get("labels", {}).get("priority_class") == "critical"
-            and sample.get("labels", {}).get("identity_resolution_outcome") == "subscription"
-        ]
-        baseline_limitador_counter = sum(sample["value"] for sample in baseline_limitador_matching)
-        _assert_served(
-            pool_model["api_key"], pool_model["model"],
-            extra_headers={"X-Request-ID": request_id},
-        )
+        if limitador_enforced:
+            baseline_limitador_samples = _limitador_identity_samples(
+                limitador_source, pool_model["subscription"]
+            )
+            baseline_limitador_matching = [
+                sample for sample in baseline_limitador_samples
+                if sample.get("labels", {}).get("priority_class") == "critical"
+                and sample.get("labels", {}).get("identity_resolution_outcome") == "subscription"
+            ]
+            baseline_limitador_counter = sum(
+                sample["value"] for sample in baseline_limitador_matching
+            )
+        response = _assert_served(pool_model["api_key"], pool_model["model"])
+        request_id = _response_request_id(response)
         assert wait_until(
             lambda: _picker_log_request(pool_model["llmis"], request_id), 60,
             f"endpoint picker never logged request {request_id}", interval=2,
@@ -952,6 +983,11 @@ class TestInferencePriority:
             return matching
 
         wait_until(metric_agrees, 60, "EPP fairness metric never agreed with maas-api", interval=5)
+
+        if not limitador_enforced:
+            pytest.skip(
+                f"Limitador is not enforcing TokenRateLimitPolicy maas-trlp-{pool_model['llmis']}"
+            )
 
         def limitador_metric_agrees():
             samples = _limitador_identity_samples(limitador_source, pool_model["subscription"])
@@ -992,15 +1028,20 @@ class TestInferencePriority:
             rate_limited = None
             request_id = None
             for _ in range(3):
-                request_id = f"maas-rate-limited-{uuid.uuid4().hex}"
                 rate_limited = _chat(
                     pool_model["api_key"],
-                    extra_headers={"X-Request-ID": request_id},
                     model_name=pool_model["model"],
                 )
                 if rate_limited.status_code == 429:
+                    request_id = _response_request_id(rate_limited)
                     break
             assert rate_limited is not None, "no inference response was returned"
+            if rate_limited.status_code != 429 and not _token_rate_limit_policy_enforced(
+                pool_model["llmis"]
+            ):
+                pytest.skip(
+                    f"Limitador is not enforcing TokenRateLimitPolicy maas-trlp-{pool_model['llmis']}"
+                )
             assert rate_limited.status_code == 429, (
                 f"subscription never returned a local rate-limit 429: "
                 f"{rate_limited.status_code} {rate_limited.text[:200]!r}"
@@ -1009,6 +1050,7 @@ class TestInferencePriority:
                 "rate-limited request reached the endpoint picker"
             )
 
+            _require_usage_logs()
             _wait_for_usage_log_record(
                 request_id,
                 priority_class="critical",
