@@ -19,6 +19,7 @@ package maas
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -1186,7 +1187,10 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDefersLegacyCutover(t *
 			Subjects:  maasv1alpha1.SubjectSpec{Groups: []maasv1alpha1.GroupReference{{Name: "system:authenticated"}}},
 		},
 	}
-	legacyModelPolicy := newPreexistingAuthPolicy("maas-auth-"+modelName, modelNamespace, modelName, nil)
+	legacyModelPolicy := &unstructured.Unstructured{}
+	legacyModelPolicy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
+	legacyModelPolicy.SetName(fmt.Sprintf("maas-auth-%s", modelName))
+	legacyModelPolicy.SetNamespace(modelNamespace)
 
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).

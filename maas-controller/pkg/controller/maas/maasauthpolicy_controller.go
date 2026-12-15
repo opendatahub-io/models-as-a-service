@@ -64,6 +64,10 @@ import (
 type MaaSAuthPolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// apiReader checks legacy policy metadata without starting another informer.
+	apiReader client.Reader
+
 	// InfraNamespace is the infrastructure namespace where maas-api service is deployed.
 	// Used to construct the subscription selector endpoint URL.
 	InfraNamespace string
@@ -335,28 +339,35 @@ func (r *MaaSAuthPolicyReconciler) targetMaaSAPIReady(ctx context.Context, tenan
 // namespace so one newly added policy cannot switch the shared gateway callbacks
 // while another policy still depends on the working legacy path.
 func (r *MaaSAuthPolicyReconciler) hasLegacyModelAuthPolicy(ctx context.Context, policyNamespace string) (bool, error) {
-	generated, err := r.listModelAuthPolicies(ctx)
-	if err != nil {
-		return false, err
-	}
-	legacy := make(map[client.ObjectKey]bool, len(generated))
-	for i := range generated {
-		legacy[client.ObjectKeyFromObject(&generated[i])] = true
-	}
-
 	policies := &maasv1alpha1.MaaSAuthPolicyList{}
 	if err := r.List(ctx, policies, client.InNamespace(policyNamespace)); err != nil {
 		return false, fmt.Errorf("list MaaSAuthPolicies for upgrade cutover: %w", err)
 	}
+	referenced := make(map[client.ObjectKey]bool)
 	for i := range policies.Items {
 		policy := &policies.Items[i]
 		if !policy.GetDeletionTimestamp().IsZero() {
 			continue
 		}
 		for _, ref := range policy.Spec.ModelRefs {
-			if legacy[modelAuthPolicyKey(ref.Namespace, ref.Name)] {
-				return true, nil
-			}
+			referenced[modelAuthPolicyKey(ref.Namespace, ref.Name)] = true
+		}
+	}
+	if len(referenced) == 0 {
+		return false, nil
+	}
+
+	// A legacy policy still gates cutover if its labels were removed. Match by
+	// namespace and name with one metadata list per pass.
+	existing := &metav1.PartialObjectMetadataList{}
+	existing.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
+	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
+	if err := reader.List(ctx, existing); err != nil {
+		return false, fmt.Errorf("list AuthPolicies for upgrade cutover: %w", err)
+	}
+	for i := range existing.Items {
+		if referenced[client.ObjectKeyFromObject(&existing.Items[i])] {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -2068,22 +2079,6 @@ func modelAuthPolicyKey(modelNamespace, modelName string) client.ObjectKey {
 	return client.ObjectKey{Namespace: modelNamespace, Name: "maas-auth-" + modelName}
 }
 
-// listModelAuthPolicies returns the AuthPolicies that were generated for models, of all tenants.
-func (r *MaaSAuthPolicyReconciler) listModelAuthPolicies(ctx context.Context) ([]unstructured.Unstructured, error) {
-	policies := &unstructured.UnstructuredList{}
-	policies.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
-	if err := r.List(ctx, policies, client.MatchingLabels{
-		"app.kubernetes.io/managed-by": "maas-controller",
-		"app.kubernetes.io/part-of":    "maas-auth-policy",
-	}); err != nil {
-		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("list generated model AuthPolicies: %w", err)
-	}
-	return policies.Items, nil
-}
-
 func (r *MaaSAuthPolicyReconciler) modelAuthPolicyExists(ctx context.Context, modelNamespace, modelName string) (bool, error) {
 	authPolicy := &unstructured.Unstructured{}
 	authPolicy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
@@ -2108,13 +2103,20 @@ func (r *MaaSAuthPolicyReconciler) cleanupStaleAuthPolicies(ctx context.Context,
 		currentModels[ref.Namespace+"/"+ref.Name] = true
 	}
 
-	generated, err := r.listModelAuthPolicies(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to clean up stale AuthPolicies: %w", err)
+	allManaged := &unstructured.UnstructuredList{}
+	allManaged.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
+	if err := r.List(ctx, allManaged, client.MatchingLabels{
+		"app.kubernetes.io/managed-by": "maas-controller",
+		"app.kubernetes.io/part-of":    "maas-auth-policy",
+	}); err != nil {
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to list managed AuthPolicies for stale cleanup: %w", err)
 	}
 
-	for i := range generated {
-		ap := &generated[i]
+	for i := range allManaged.Items {
+		ap := &allManaged.Items[i]
 		modelName := ap.GetLabels()["maas.opendatahub.io/model"]
 		if modelName == "" {
 			continue
@@ -2676,6 +2678,8 @@ func (r *MaaSAuthPolicyReconciler) ValidateCacheTTLs() error {
 }
 
 func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
+
 	// Validate cache TTL configuration
 	log := ctrl.Log.WithName("maas-authpolicy-controller")
 
