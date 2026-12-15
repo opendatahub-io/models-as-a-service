@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"runtime"
 	"strings"
 	"testing"
@@ -195,8 +196,10 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			assert.Equal(t, "X-Request-ID", nestedString(t, requestIDRule, "header"))
 			assert.Equal(t, `^([A-Za-z0-9._-]{1,128})(,.*)?$`, nestedString(
 				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "regex"))
-			assert.Equal(t, int64(512), nestedInt64(
+			assert.Equal(t, int64(1024), nestedInt64(
 				t, requestIDRule, "on_header_present", "regex_value_rewrite", "pattern", "google_re2", "max_program_size"))
+			assert.LessOrEqual(t, int64(regexpProgramSize(t, `^([A-Za-z0-9._-]{1,128})(,.*)?$`)), int64(1024),
+				"request-ID regex must fit within the configured RE2 program budget")
 			assert.Equal(t, `\1`, nestedString(
 				t, requestIDRule, "on_header_present", "regex_value_rewrite", "substitution"))
 			preAuthRemovedHeaders := map[string]bool{}
@@ -465,4 +468,14 @@ func nestedInt64(t *testing.T, obj map[string]any, fields ...string) int64 {
 	require.NoError(t, err)
 	require.True(t, found, "%s is not set", strings.Join(fields, "."))
 	return value
+}
+
+func regexpProgramSize(t *testing.T, pattern string) int {
+	t.Helper()
+
+	parsed, err := syntax.Parse(pattern, syntax.Perl)
+	require.NoError(t, err)
+	program, err := syntax.Compile(parsed.Simplify())
+	require.NoError(t, err)
+	return len(program.Inst)
 }

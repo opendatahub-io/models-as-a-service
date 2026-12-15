@@ -64,7 +64,7 @@ spec:
                 regex_value_rewrite:
                   pattern:
                     google_re2:
-                      max_program_size: 512
+                      max_program_size: 1024
                     regex: '^([A-Za-z0-9._-]{1,128})(,.*)?$'
                   substitution: "\\1"
             - header: X-LLM-D-Inference-Priority-Class
