@@ -79,7 +79,7 @@ ensure_ipp_repo() {
   fi
   if [[ ! -d "$IPP_REPO/.git" ]]; then
     echo "  Cloning ai-gateway-payload-processing..."
-    gh repo clone opendatahub-io/ai-gateway-payload-processing "$IPP_REPO"
+    git clone https://github.com/opendatahub-io/ai-gateway-payload-processing.git "$IPP_REPO"
   fi
   local current
   current="$(git -C "$IPP_REPO" rev-parse HEAD 2>/dev/null || echo "")"
@@ -438,7 +438,7 @@ fi
 
 # Required tools
 MISSING=()
-for tool in kind kubectl kustomize helm jq python3 gh git; do
+for tool in kind kubectl kustomize helm jq python3 curl git; do
   if ! command -v "$tool" &>/dev/null; then
     MISSING+=("$tool")
   fi
@@ -514,8 +514,8 @@ if [[ ! "$pin" =~ ^[0-9a-f]{12}$ ]]; then
   fail "Cannot find the ODH KServe revision in maas-controller/go.mod"
   exit 1
 fi
-KSERVE_COMMIT=$(gh api "repos/opendatahub-io/kserve/commits/$pin" --jq .sha)
-if [[ ! "$KSERVE_COMMIT" =~ ^[0-9a-f]{40}$ || "$KSERVE_COMMIT" != "$pin"* ]]; then
+if ! KSERVE_COMMIT=$(curl -fsSL "https://api.github.com/repos/opendatahub-io/kserve/commits/$pin" | jq -er '.sha') ||
+   [[ ! "$KSERVE_COMMIT" =~ ^[0-9a-f]{40}$ || "$KSERVE_COMMIT" != "$pin"* ]]; then
   fail "Could not resolve the pinned KServe revision $pin"
   exit 1
 fi

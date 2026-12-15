@@ -34,7 +34,7 @@ One-click local deployment of the full MaaS + IPP platform on Kind (macOS + Linu
 
 - **macOS** (Apple Silicon or Intel)
 - **Docker Desktop** (6+ CPUs, 8+ GB RAM recommended)
-- **Tools**: `kind`, `kubectl`, `kustomize`, `helm`, `jq`, `python3`, `gh`, `git` (install via `brew install`)
+- **Tools**: `kind`, `kubectl`, `kustomize`, `helm`, `jq`, `python3`, `curl`, `git` (install via `brew install`)
 - `istioctl` is installed automatically if missing
 
 The script fetches the KServe revision pinned in `maas-controller/go.mod` for the
