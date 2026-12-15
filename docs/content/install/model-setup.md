@@ -187,7 +187,7 @@ See [Quota and Access Configuration](../configuration-and-management/quota-and-a
 If `spec.router.gateway.refs` already contains other gateways, append the MaaS gateway to the list.
 
 ```bash
-kubectl patch llminferenceservices.v1alpha2.serving.kserve.io my-production-model -n llm --type='json' -p='[
+kubectl patch llminferenceservice my-production-model -n llm --type='json' -p='[
   {
     "op": "add",
     "path": "/spec/router/gateway/refs/-",
