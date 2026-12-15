@@ -129,9 +129,9 @@ def _provision_model(tracked: list, prefix: str) -> dict:
         "provider": f"{name}-provider",
         "secret_name": f"{name}-cred",
         "credential": f"sk-extmod-{suffix}",
-        # End the echoed provider path with a supported inference endpoint so the
-        # provider identity strip exercises the same matcher as real inference calls.
-        "path_tag": f"{name}-{uuid.uuid4().hex[:6]}/v1/chat/completions",
+        # An arbitrary provider path ensures the identity strip applies to every
+        # provider-bound request, not only recognized inference endpoints.
+        "path_tag": f"{name}-{uuid.uuid4().hex[:6]}/anything",
     }
     _apply_cr(
         {
@@ -560,6 +560,7 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             "X-MaaS-Cost-Center": "spoofed-cost-center",
             "X-MaaS-Username": "spoofed-username",
             "X-MaaS-Organization-Id": "spoofed-organization",
+            "X-MaaS-Subscription": "spoofed-subscription",
         }
         response = _infer(
             gateway_url,
@@ -606,6 +607,8 @@ class TestDefaultTenantServesModelWithoutGatewayRefs:
             ("x-maas-username", "spoofed-username-b"),
             ("X-MaaS-Organization-Id", "spoofed-organization-a"),
             ("x-maas-organization-id", "spoofed-organization-b"),
+            ("X-MaaS-Subscription", "spoofed-subscription-a"),
+            ("x-maas-subscription", "spoofed-subscription-b"),
         ]
         response = wait_until(
             lambda: _infer_with_repeated_headers(

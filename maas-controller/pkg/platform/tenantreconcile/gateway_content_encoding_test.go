@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -321,6 +322,7 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 				"X-MaaS-Cost-Center",
 				"X-MaaS-Username",
 				"X-MaaS-Organization-Id",
+				"X-MaaS-Subscription",
 			} {
 				assert.True(t, removedHeaders[header], "identity strip does not remove %s", header)
 			}
@@ -335,27 +337,40 @@ func TestGatewayContentEncodingEnvoyFilterRendered(t *testing.T) {
 			assert.Equal(t,
 				"type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter",
 				nestedString(t, matcher, "on_match", "action", "typed_config", "@type"))
-			predicates, found, err := unstructured.NestedSlice(
-				matcher, "predicate", "not_matcher", "or_matcher", "predicate")
+			pathRegex := nestedString(
+				t, matcher, "predicate", "single_predicate", "value_match", "safe_regex", "regex")
+			assert.Equal(t,
+				`^/(?:maas-api(?:/v1(?:/.*)?|/health)?|v1/(?:models|subscriptions|api-keys|me)(?:/.*)?)(?:\?.*)?$`,
+				pathRegex)
+			_, hasEngine, err := unstructured.NestedMap(
+				matcher, "predicate", "single_predicate", "value_match", "safe_regex", "google_re2")
 			require.NoError(t, err)
-			require.True(t, found)
-			gotRegexes := make([]string, 0, len(predicates))
-			for _, predicateValue := range predicates {
-				predicate, ok := predicateValue.(map[string]any)
-				require.True(t, ok, "identity-strip path predicate is not an object")
-				gotRegexes = append(gotRegexes, nestedString(
-					t, predicate, "single_predicate", "value_match", "safe_regex", "regex"))
-				_, hasEngine, err := unstructured.NestedMap(
-					predicate, "single_predicate", "value_match", "safe_regex", "google_re2")
-				require.NoError(t, err)
-				require.True(t, hasEngine, "identity-strip path regex must select Google RE2")
+			require.True(t, hasEngine, "identity-strip path regex must select Google RE2")
+			compiledPathRegex, err := regexp.Compile(pathRegex)
+			require.NoError(t, err)
+			for _, path := range []string{
+				"/maas-api",
+				"/maas-api/v1",
+				"/maas-api/v1/models?stream=true",
+				"/maas-api/health",
+				"/v1/models",
+				"/v1/subscriptions?organization_id=123",
+				"/v1/api-keys/key-123",
+				"/v1/me",
+			} {
+				assert.True(t, compiledPathRegex.MatchString(path),
+					"maas-api skip predicate must match %s", path)
 			}
-			assert.ElementsMatch(t, []string{
-				`^[^?]*/v1/chat/completions(\?.*)?$`,
-				`^[^?]*/v1/completions(\?.*)?$`,
-				`^[^?]*/v1/embeddings(\?.*)?$`,
-				`^[^?]*/v1/rerank(\?.*)?$`,
-			}, gotRegexes)
+			for _, path := range []string{
+				"/model-namespace/model-name/anything",
+				"/model-namespace/model-name/v1/chat/completions?stream=true",
+				"/model-namespace/model-name/v1/completions",
+				"/model-namespace/model-name/v1/embeddings",
+				"/model-namespace/model-name/v1/rerank",
+			} {
+				assert.False(t, compiledPathRegex.MatchString(path),
+					"provider path must not match the maas-api skip predicate: %s", path)
+			}
 		})
 	}
 }

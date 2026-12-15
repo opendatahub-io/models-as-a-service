@@ -297,58 +297,32 @@ spec:
                     key: maas_organization_id
                     value: removed
                     type: STRING
+                - header: X-MaaS-Subscription
+                  remove: true
+                  on_header_present:
+                    metadata_namespace: envoy.filters.http.header_to_metadata.llm-d-identity
+                    key: maas_subscription
+                    value: removed
+                    type: STRING
             xds_matcher:
               matcher_list:
                 matchers:
                   # ExtensionWithMatcher runs the wrapped filter when no action resolves.
-                  # Skip every non-inference path, notably the maas-api routes, so their
-                  # trusted identity headers remain available; inference paths run the strip.
+                  # Skip only the maas-api routes so their trusted identity headers remain
+                  # available; every provider-bound path runs the strip.
                   - on_match:
                       action:
                         name: skip-filter
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter
                     predicate:
-                      not_matcher:
-                        or_matcher:
-                          predicate:
-                            - single_predicate:
-                                input:
-                                  name: request-headers
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                                    header_name: ":path"
-                                value_match:
-                                  safe_regex:
-                                    google_re2: {}
-                                    regex: '^[^?]*/v1/chat/completions(\?.*)?$'
-                            - single_predicate:
-                                input:
-                                  name: request-headers
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                                    header_name: ":path"
-                                value_match:
-                                  safe_regex:
-                                    google_re2: {}
-                                    regex: '^[^?]*/v1/completions(\?.*)?$'
-                            - single_predicate:
-                                input:
-                                  name: request-headers
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                                    header_name: ":path"
-                                value_match:
-                                  safe_regex:
-                                    google_re2: {}
-                                    regex: '^[^?]*/v1/embeddings(\?.*)?$'
-                            - single_predicate:
-                                input:
-                                  name: request-headers
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                                    header_name: ":path"
-                                value_match:
-                                  safe_regex:
-                                    google_re2: {}
-                                    regex: '^[^?]*/v1/rerank(\?.*)?$'
+                      single_predicate:
+                        input:
+                          name: request-headers
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                            header_name: ":path"
+                        value_match:
+                          safe_regex:
+                            google_re2: {}
+                            regex: '^/(?:maas-api(?:/v1(?:/.*)?|/health)?|v1/(?:models|subscriptions|api-keys|me)(?:/.*)?)(?:\?.*)?$'
