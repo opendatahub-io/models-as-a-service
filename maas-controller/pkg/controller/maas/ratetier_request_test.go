@@ -236,7 +236,8 @@ func TestBuildGroupLimitForRequest_ValidateRates(t *testing.T) {
 
 	limit := buildGroupLimitForRequest(members)
 
-	rates := limit["rates"].([]any)
+	rates, ok := limit["rates"].([]any)
+	require.True(t, ok)
 	rateSpec, ok := rates[0].(map[string]any)
 	require.True(t, ok)
 
@@ -272,8 +273,10 @@ func TestBuildGroupLimitForRequest_ValidateRatesDifferentWindows(t *testing.T) {
 			}
 
 			limit := buildGroupLimitForRequest(members)
-			rates := limit["rates"].([]any)
-			rateSpec := rates[0].(map[string]any)
+			rates, ok := limit["rates"].([]any)
+	require.True(t, ok)
+			rateSpec, ok := rates[0].(map[string]any)
+	require.True(t, ok)
 
 			require.Equal(t, tc.expected, rateSpec["window"])
 		})
@@ -292,9 +295,12 @@ func TestBuildGroupLimitForRequest_ValidatePredicate_SingleMember(t *testing.T) 
 
 	limit := buildGroupLimitForRequest(members)
 
-	when := limit["when"].([]any)
-	whenSpec := when[0].(map[string]any)
-	predicate := whenSpec["predicate"].(string)
+	when, ok := limit["when"].([]any)
+	require.True(t, ok)
+	whenSpec, ok := when[0].(map[string]any)
+	require.True(t, ok)
+	predicate, ok := whenSpec["predicate"].(string)
+	require.True(t, ok)
 
 	// Should contain subscription check and model discovery exemption
 	require.Contains(t, predicate, "selected_subscription_id")
@@ -320,9 +326,12 @@ func TestBuildGroupLimitForRequest_ValidatePredicate_MultipleMembersORed(t *test
 
 	limit := buildGroupLimitForRequest(members)
 
-	when := limit["when"].([]any)
-	whenSpec := when[0].(map[string]any)
-	predicate := whenSpec["predicate"].(string)
+	when, ok := limit["when"].([]any)
+	require.True(t, ok)
+	whenSpec, ok := when[0].(map[string]any)
+	require.True(t, ok)
+	predicate, ok := whenSpec["predicate"].(string)
+	require.True(t, ok)
 
 	// Should OR the predicates together
 	require.Contains(t, predicate, "||")
@@ -341,7 +350,8 @@ func TestBuildGroupLimitForRequest_ValidateCounters(t *testing.T) {
 
 	limit := buildGroupLimitForRequest(members)
 
-	counters := limit["counters"].([]any)
+	counters, ok := limit["counters"].([]any)
+	require.True(t, ok)
 	require.Len(t, counters, 2)
 
 	// First counter should be subscription ID
