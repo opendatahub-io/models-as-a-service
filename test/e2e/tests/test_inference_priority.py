@@ -225,7 +225,11 @@ def _maas_api_identity_log(request_id):
             log.warning("Could not read maas-api logs from %s: %s", pod, result.stderr.strip())
             continue
         for line in result.stdout.splitlines():
-            if request_id in line and "request completed" in line:
+            if (
+                request_id in line
+                and "request completed" in line
+                and "priority_class" in line
+            ):
                 return line
     return ""
 
