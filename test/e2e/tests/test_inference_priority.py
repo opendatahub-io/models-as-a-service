@@ -299,7 +299,7 @@ def _loki_service_name() -> str:
     return "usage-gateway-http" if usage_logging else "data-science-usage-logs-lokistack-gateway-http"
 
 
-def _usage_log_records(request_id=None, *, model=None, response_code=None):
+def _usage_log_records(request_id=None, *, model=None, response_code=None, not_before=None):
     """Query the exported OTel access-log record by request ID or stable request fields."""
     service_name = _loki_service_name()
     namespace = _usage_logs_monitoring_namespace()
@@ -324,13 +324,14 @@ def _usage_log_records(request_id=None, *, model=None, response_code=None):
         '| label_format identity_resolution_outcome="{{.identity_resolution_outcome}}"'
     )
     now = int(time.time())
+    start = not_before if not_before is not None else now - 300
     path = (
         f"/api/v1/namespaces/{namespace}/services/https:{service_name}:8080/proxy"
         "/api/logs/v1/application/loki/api/v1/query_range"
     )
     params = urlencode({
         "query": query,
-        "start": now - 300,
+        "start": start,
         "end": now + 60,
         "limit": 100,
         "direction": "forward",
@@ -341,10 +342,12 @@ def _usage_log_records(request_id=None, *, model=None, response_code=None):
     return (payload.get("data") or {}).get("result") or []
 
 
-def _wait_for_denied_usage_record(model, response_code):
+def _wait_for_denied_usage_record(model, response_code, not_before):
     """Find the auth-rejected record without trusting a client-supplied request ID."""
     def found():
-        records = _usage_log_records(model=model, response_code=response_code)
+        records = _usage_log_records(
+            model=model, response_code=response_code, not_before=not_before
+        )
         assert records, (
             f"maas-usage-log has no record for model {model} "
             f"with response {response_code}"
@@ -945,6 +948,7 @@ class TestInferencePriority:
         # Envoy replaces client-supplied request IDs at the edge, and a 401 does
         # not expose the generated ID in its response headers. Recover it from
         # the access log using the request's unique model and rejection code.
+        request_started_at = time.time()
         response = requests.post(
             f"{_gateway_url()}/v1/chat/completions",
             headers={"Content-Type": "application/json"},
@@ -964,7 +968,9 @@ class TestInferencePriority:
             "denied request reached the endpoint picker"
         )
         _require_usage_logs()
-        _wait_for_denied_usage_record(pool_model["model"], response.status_code)
+        _wait_for_denied_usage_record(
+            pool_model["model"], response.status_code, request_started_at
+        )
 
     def test_access_log_epp_and_limitador_metrics_agree(self, pool_model, epp_metrics_token):
         # The pool fixture already sends one request, so a router that supports
