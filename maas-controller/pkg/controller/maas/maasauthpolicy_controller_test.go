@@ -1948,7 +1948,7 @@ func TestMaaSAuthPolicyReconciler_CacheKeyModelIsolation(t *testing.T) {
 
 // TestMaaSAuthPolicyReconciler_IdentityHeadersUpstream verifies that identity headers
 // (X-MaaS-Username, X-MaaS-Group, X-MaaS-Subscription, X-MaaS-KeyName,
-// X-MaaS-Organization-Id, X-MaaS-Cost-Center, X-MaaS-Identity) are injected into
+// X-MaaS-Key-Id, X-MaaS-Organization-Id, X-MaaS-Cost-Center, X-MaaS-Identity) are injected into
 // requests forwarded to upstream workloads for the consolidated gateway-level auth policy.
 // All identity information is also available to TRLP and telemetry via filters.identity.
 //
@@ -2006,6 +2006,7 @@ func TestMaaSAuthPolicyReconciler_IdentityHeadersUpstream(t *testing.T) {
 			"X-MaaS-Group", "X-MaaS-Group-Token",
 			"X-MaaS-Subscription",
 			"X-MaaS-KeyName",
+			"X-MaaS-Key-Id",
 			"x-maas-organization-id",
 			"X-MaaS-Cost-Center",
 			"X-MaaS-Identity",
