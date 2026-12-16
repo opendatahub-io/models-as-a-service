@@ -355,12 +355,24 @@ func TestBuildGroupLimitForRequest_ValidateCounters(t *testing.T) {
 	require.Len(t, counters, 2)
 
 	// First counter should be subscription ID
-	counter1 := counters[0].(map[string]any)
-	require.Contains(t, counter1["expression"].(string), "selected_subscription_id")
+	counter1, ok := counters[0].(map[string]any)
+
+	require.True(t, ok)
+	expr1, ok := counter1["expression"].(string)
+
+	require.True(t, ok)
+
+	require.Contains(t, expr1, "selected_subscription_id")
 
 	// Second counter should be user ID
-	counter2 := counters[1].(map[string]any)
-	require.Equal(t, "auth.identity.userid", counter2["expression"].(string))
+	counter2, ok := counters[1].(map[string]any)
+
+	require.True(t, ok)
+	expr2, ok := counter2["expression"].(string)
+
+	require.True(t, ok)
+
+	require.Equal(t, "auth.identity.userid", expr2)
 }
 
 // Test Suite: requestGroupLimitName

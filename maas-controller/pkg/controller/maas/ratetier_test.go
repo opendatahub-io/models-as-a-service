@@ -672,8 +672,22 @@ func TestBuildGroupLimit_E2E_RequestOnlyInclusion(t *testing.T) {
 		t.Fatal("limit should not be nil")
 	}
 
-	whenClauses := limit["when"].([]any)
-	predicate := whenClauses[0].(map[string]any)["predicate"].(string)
+	whenClauses, ok := limit["when"].([]any)
+
+
+	require.True(t, ok)
+
+
+	whenSpec, ok := whenClauses[0].(map[string]any)
+
+
+	require.True(t, ok)
+
+
+	predicate, ok := whenSpec["predicate"].(string)
+
+
+	require.True(t, ok)
 
 	if !strings.Contains(predicate, "||") {
 		t.Error("predicate should use OR operator to combine subscriptions")
@@ -717,8 +731,33 @@ func TestBuildGroupLimit_E2E_DeterministicOrdering(t *testing.T) {
 	limit1 := buildGroupLimit([]subInfo{tokenA, tokenB}, requestOnly)
 	limit2 := buildGroupLimit([]subInfo{tokenB, tokenA}, requestOnly)
 
-	predicate1 := limit1["when"].([]any)[0].(map[string]any)["predicate"].(string)
-	predicate2 := limit2["when"].([]any)[0].(map[string]any)["predicate"].(string)
+	w1, ok := limit1["when"].([]any)
+
+
+	require.True(t, ok)
+
+
+	s1, ok := w1[0].(map[string]any)
+
+
+	require.True(t, ok)
+
+
+	predicate1, ok := s1["predicate"].(string)
+
+
+	require.True(t, ok)
+	w2, ok := limit2["when"].([]any)
+
+	require.True(t, ok)
+
+	s2, ok := w2[0].(map[string]any)
+
+	require.True(t, ok)
+
+	predicate2, ok := s2["predicate"].(string)
+
+	require.True(t, ok)
 
 	if predicate1 != predicate2 {
 		t.Errorf("predicates should be deterministic:\nOrder1: %s\nOrder2: %s", predicate1, predicate2)
