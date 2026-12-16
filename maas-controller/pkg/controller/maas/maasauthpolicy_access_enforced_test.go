@@ -794,6 +794,28 @@ func TestMaaSAuthPolicyReconciler_GatewayClaimEvidence(t *testing.T) {
 	}
 }
 
+func TestMaaSAuthPolicyReconciler_FailureDuringEnforcementWindow(t *testing.T) {
+	g := NewWithT(t)
+	policy := newActiveAccessPolicy(t, ownTenantNS)
+	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: 115 * time.Second}, nil)
+	policy.listErr = errors.New("cannot list legacy policies")
+
+	result, err := policy.Reconcile(t.Context(), policy.req)
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+	g.Expect(result.RequeueAfter).To(BeNumerically("<=", 5*time.Second))
+	status := policy.status()
+	g.Expect(status.Phase).To(Equal(maasv1alpha1.PhaseFailed))
+	assertCondition(t, status.Conditions, "AccessEnforced", metav1.ConditionUnknown, "EnforcementUnconfirmed")
+
+	// Once the deadline passes the original error can drive the retry again.
+	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: 121 * time.Second}, nil)
+	_, err = policy.Reconcile(t.Context(), policy.req)
+	g.Expect(err).To(MatchError(policy.listErr))
+	assertCondition(t, policy.status().Conditions, "AccessEnforced", metav1.ConditionFalse, "NotEnforced")
+}
+
 // TestMaaSAuthPolicyReconciler_WaitingPassReads keeps the AuthPolicy reads of a waiting pass
 // independent of the number of models.
 func TestMaaSAuthPolicyReconciler_WaitingPassReads(t *testing.T) {
@@ -989,6 +1011,7 @@ type accessPolicy struct {
 	req      ctrl.Request
 	reads    []client.ObjectKey // of AuthPolicies
 	lists    []string           // namespaces of AuthPolicy lists
+	listErr  error
 	claimErr error
 	readErr  error // returned for every read of an AuthPolicy when set
 	writeErr error // returned for every create and update of one when set
@@ -1014,6 +1037,9 @@ func newActiveAccessPolicy(t *testing.T, namespace string) *accessPolicy {
 			List: func(ctx context.Context, c client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
 				if objs.GetObjectKind().GroupVersionKind().Kind == "AuthPolicyList" {
 					policy.lists = append(policy.lists, (&client.ListOptions{}).ApplyOptions(opts).Namespace)
+					if policy.listErr != nil {
+						return policy.listErr
+					}
 				}
 				return c.List(ctx, objs, opts...)
 			},

@@ -2523,8 +2523,8 @@ func getAuthPolicyReadyState(ap *unstructured.Unstructured) (ready bool, reason 
 	return false, maasv1alpha1.ReasonNotEnforced, enforcedMsg
 }
 
-// reconcileFailed records PhaseFailed and returns cause. A status write error is only logged:
-// cause already requeues the policy and is the more useful error to surface.
+// reconcileFailed normally returns cause for an error-driven retry. Backoff can
+// exceed the enforcement deadline, and controller-runtime ignores a delay on error.
 func (r *MaaSAuthPolicyReconciler) reconcileFailed(
 	ctx context.Context,
 	log logr.Logger,
@@ -2533,8 +2533,11 @@ func (r *MaaSAuthPolicyReconciler) reconcileFailed(
 	statusSnapshot *maasv1alpha1.MaaSAuthPolicyStatus,
 	cause error,
 ) (ctrl.Result, error) {
-	if _, statusErr := r.updateStatus(ctx, policy, maasv1alpha1.PhaseFailed, message, statusSnapshot); statusErr != nil {
+	result, statusErr := r.updateStatus(ctx, policy, maasv1alpha1.PhaseFailed, message, statusSnapshot)
+	if statusErr != nil {
 		log.Error(statusErr, "failed to update status after reconcile failure")
+	} else if result.RequeueAfter > 0 {
+		return pollBy(result, pendingPollInterval), nil
 	}
 	return ctrl.Result{}, cause
 }
