@@ -17,6 +17,7 @@ limitations under the License.
 package maas
 
 import (
+	"context"
 	"testing"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
