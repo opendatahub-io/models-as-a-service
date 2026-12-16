@@ -22,17 +22,13 @@ import (
 )
 
 const (
-	// enforcementConfirmTimeout is how long a policy may report "not enforced yet" before
-	// that counts as not enforced. Kuadrant needs up to 10 s after a change and reports a
-	// broken component in the same way, so only the time tells them apart.
+	// The policy engine can report Enforced=False with reason Unknown during
+	// reconciliation or an outage. MaaS waits this long before reporting NotEnforced.
 	enforcementConfirmTimeout = 2 * time.Minute
-
-	// kuadrantReasonNotYet is Kuadrant's reason on Enforced while it waits for its own
-	// components, and for a policy that applies to no route.
-	kuadrantReasonNotYet = "Unknown"
+	enforcementReasonUnknown  = "Unknown"
 )
 
-// enforcement says whether a Kuadrant policy is in force, as condition fields.
+// enforcement holds the condition fields MaaS reports for a policy.
 type enforcement struct {
 	Status  metav1.ConditionStatus
 	Reason  string
@@ -41,9 +37,8 @@ type enforcement struct {
 	RetryAfter time.Duration
 }
 
-// fetchPolicyEnforcement reads the Kuadrant policy that should protect target and returns its
-// enforcement at now. The result is usable next to an error too: it says that the state is
-// not known.
+// fetchPolicyEnforcement reads the policy for target. On a read error it
+// returns an Unknown condition alongside the error.
 func fetchPolicyEnforcement(
 	ctx context.Context,
 	c client.Reader,
@@ -72,11 +67,12 @@ func fetchPolicyEnforcement(
 	return policyEnforcement(policy, target, now), nil
 }
 
-// policyEnforcement says whether policy protects target at now. Messages carry Kuadrant's
-// reason but not its text, which lists components in random order and would change on every
-// write.
+// policyEnforcement checks whether the policy engine confirms enforcement
+// for the whole target at the policy's current generation.
+// Use the condition reason to keep messages stable when the policy engine
+// changes the order of details in its report.
 func policyEnforcement(policy *unstructured.Unstructured, target gatewayapiv1.LocalPolicyTargetReference, now time.Time) enforcement {
-	status := kuadrantStatusOf(policy)
+	status := policyStatusOf(policy)
 	accepted := apimeta.FindStatusCondition(status.Conditions, "Accepted")
 	enforced := apimeta.FindStatusCondition(status.Conditions, "Enforced")
 	name := fmt.Sprintf("%s %s", policy.GetKind(), client.ObjectKeyFromObject(policy))
@@ -109,10 +105,10 @@ func policyEnforcement(policy *unstructured.Unstructured, target gatewayapiv1.Lo
 		}
 	}
 
-	// Kuadrant keeps lastTransitionTime while Enforced stays False, so an edit or another
-	// reason does not start the time again.
+	// Measure from the Enforced transition so edits and reason changes
+	// leave the original deadline in place.
 	remaining := enforcementConfirmTimeout - now.Sub(enforced.LastTransitionTime.Time)
-	if enforced.Reason == kuadrantReasonNotYet && remaining > 0 {
+	if enforced.Reason == enforcementReasonUnknown && remaining > 0 {
 		return unconfirmed(name+" is not enforced yet", remaining)
 	}
 	return enforcement{
@@ -130,15 +126,14 @@ func targetsAllOf(policy *unstructured.Unstructured, target gatewayapiv1.LocalPo
 	})
 }
 
-// policyEnforcementChangedPredicate passes the updates that can change policyEnforcement. An
-// update of only the observed generation is one of them: Kuadrant confirms a change that way
-// when the conditions stay the same.
+// policyEnforcementChangedPredicate includes updates where the policy engine
+// acknowledges a new generation without changing the conditions.
 type policyEnforcementChangedPredicate struct {
 	predicate.Funcs
 }
 
 func (policyEnforcementChangedPredicate) Update(e event.UpdateEvent) bool {
-	before, after := kuadrantStatusOf(e.ObjectOld), kuadrantStatusOf(e.ObjectNew)
+	before, after := policyStatusOf(e.ObjectOld), policyStatusOf(e.ObjectNew)
 	// A relist can deliver a replacement at the same generation as one update.
 	return uidChanged(e) || e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
 		before.ObservedGeneration != after.ObservedGeneration ||
@@ -152,28 +147,28 @@ func sameConditions(a, b []metav1.Condition) bool {
 		if a.Type != b.Type || a.Status != b.Status || a.Reason != b.Reason {
 			return false
 		}
-		if a.Type == "Enforced" && a.Status != metav1.ConditionTrue && a.Reason == kuadrantReasonNotYet {
+		if a.Type == "Enforced" && a.Status != metav1.ConditionTrue && a.Reason == enforcementReasonUnknown {
 			return a.LastTransitionTime.Equal(&b.LastTransitionTime)
 		}
 		return true
 	})
 }
 
-type kuadrantStatus struct {
+type policyStatus struct {
 	ObservedGeneration int64              `json:"observedGeneration"`
 	Conditions         []metav1.Condition `json:"conditions"`
 }
 
-// kuadrantStatusOf returns the zero status when obj has none or it cannot be read.
-func kuadrantStatusOf(obj client.Object) kuadrantStatus {
+// policyStatusOf returns the zero value for missing or unreadable status.
+func policyStatusOf(obj client.Object) policyStatus {
 	policy, ok := obj.(*unstructured.Unstructured)
 	if !ok {
-		return kuadrantStatus{}
+		return policyStatus{}
 	}
 	fields, _, _ := unstructured.NestedMap(policy.Object, "status")
-	var status kuadrantStatus
+	var status policyStatus
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(fields, &status); err != nil {
-		return kuadrantStatus{}
+		return policyStatus{}
 	}
 	return status
 }
