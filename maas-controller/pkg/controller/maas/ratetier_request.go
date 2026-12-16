@@ -95,7 +95,7 @@ func buildGroupLimitForRequest(members []requestSubInfo) map[string]any {
 	return map[string]any{
 		"rates": []any{
 			map[string]any{
-				"limit":    members[0].limit,
+				"limit":  members[0].limit,
 				"window": fmt.Sprintf("%ds", durationSeconds),
 			},
 		},
