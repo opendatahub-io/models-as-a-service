@@ -358,19 +358,25 @@ func (r *MaaSAuthPolicyReconciler) hasLegacyModelAuthPolicy(ctx context.Context,
 	}
 
 	// A legacy policy still gates cutover if its labels were removed. Match by
-	// namespace and name with one metadata list per pass.
-	existing := &metav1.PartialObjectMetadataList{}
-	existing.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
+	// namespace and name. Bound each response on clusters with many policies.
 	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
-	if err := reader.List(ctx, existing); err != nil {
-		return false, fmt.Errorf("list AuthPolicies for upgrade cutover: %w", err)
-	}
-	for i := range existing.Items {
-		if referenced[client.ObjectKeyFromObject(&existing.Items[i])] {
-			return true, nil
+	opts := &client.ListOptions{Limit: 500}
+	for {
+		existing := &metav1.PartialObjectMetadataList{}
+		existing.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
+		if err := reader.List(ctx, existing, opts); err != nil {
+			return false, fmt.Errorf("list AuthPolicies for upgrade cutover: %w", err)
+		}
+		for i := range existing.Items {
+			if referenced[client.ObjectKeyFromObject(&existing.Items[i])] {
+				return true, nil
+			}
+		}
+		opts.Continue = existing.GetContinue()
+		if opts.Continue == "" {
+			return false, nil
 		}
 	}
-	return false, nil
 }
 
 // CEL sub-expressions reused across Authorino cache-key expressions.

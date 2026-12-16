@@ -718,6 +718,34 @@ func TestMaaSAuthPolicyReconciler_GatewayRefused(t *testing.T) {
 	}
 }
 
+func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksEveryPage(t *testing.T) {
+	g := NewWithT(t)
+	policy := newActiveAccessPolicy(t, ownTenantNS)
+	pages := 0
+	policy.apiReader = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(_ context.Context, _ client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
+			pages++
+			options := (&client.ListOptions{}).ApplyOptions(opts)
+			g.Expect(options.Limit).To(BeNumerically(">", 0))
+			page, ok := objs.(*metav1.PartialObjectMetadataList)
+			g.Expect(ok).To(BeTrue())
+			if pages == 1 {
+				page.SetContinue("next")
+				return nil
+			}
+			g.Expect(options.Continue).To(Equal("next"))
+			page.Items = []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Namespace: "models", Name: "maas-auth-llm"}}}
+			return nil
+		},
+	}).Build()
+
+	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS)
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(found).To(BeTrue())
+	g.Expect(pages).To(Equal(2))
+}
+
 func TestMaaSAuthPolicyReconciler_GatewayClaimEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -773,8 +801,15 @@ func TestMaaSAuthPolicyReconciler_WaitingPassReads(t *testing.T) {
 
 	// given
 	policy := newActiveAccessPolicy(t, ownTenantNS)
+	g.Expect(policy.Create(t.Context(), newMaaSModelRef("second", "models", "ExternalModel", "second"))).To(Succeed())
+	g.Expect(policy.Create(t.Context(), newHTTPRoute("maas-second", "models"))).To(Succeed())
+	parent := &maasv1alpha1.MaaSAuthPolicy{}
+	g.Expect(policy.Get(t.Context(), policy.req.NamespacedName, parent)).To(Succeed())
+	parent.Spec.ModelRefs = append(parent.Spec.ModelRefs, maasv1alpha1.ModelRef{Name: "second", Namespace: "models"})
+	g.Expect(policy.Update(t.Context(), parent)).To(Succeed())
 	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown"}, nil)
 	policy.reads = nil
+	policy.lists = nil
 
 	// when
 	_, err := policy.Reconcile(t.Context(), policy.req)
@@ -784,6 +819,7 @@ func TestMaaSAuthPolicyReconciler_WaitingPassReads(t *testing.T) {
 	g.Expect(policy.status().Phase).To(Equal(maasv1alpha1.PhasePending))
 	g.Expect(policy.reads).To(HaveEach(ownGatewayPolicy))
 	g.Expect(len(policy.reads)).To(BeNumerically("<=", 2))
+	g.Expect(policy.lists).To(ConsistOf("", "models"))
 }
 
 // TestMaaSAuthPolicyReconciler_AccessEnforcedRemoved covers a namespace that is no tenant any
@@ -952,6 +988,7 @@ type accessPolicy struct {
 	t        *testing.T
 	req      ctrl.Request
 	reads    []client.ObjectKey // of AuthPolicies
+	lists    []string           // namespaces of AuthPolicy lists
 	claimErr error
 	readErr  error // returned for every read of an AuthPolicy when set
 	writeErr error // returned for every create and update of one when set
@@ -974,6 +1011,12 @@ func newActiveAccessPolicy(t *testing.T, namespace string) *accessPolicy {
 		WithObjects(sharedGatewayAuthPolicy()).
 		WithStatusSubresource(&maasv1alpha1.MaaSAuthPolicy{}).
 		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
+				if objs.GetObjectKind().GroupVersionKind().Kind == "AuthPolicyList" {
+					policy.lists = append(policy.lists, (&client.ListOptions{}).ApplyOptions(opts).Namespace)
+				}
+				return c.List(ctx, objs, opts...)
+			},
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if key.Name == gatewayClaimName(ownGateway) && policy.claimErr != nil {
 					return policy.claimErr
