@@ -40,6 +40,7 @@ See [AITenant CRD](ai-tenant.md) for creating additional tenants.
 | payloadProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-processing Deployment |
 | payloadPreProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-pre-processing Deployment |
 | batch | TenantBatchConfig | No | Settings for the Batch API paths served through the tenant Gateway; see [TenantBatchConfig](#tenantbatchconfig) |
+| responses | TenantResponsesConfig | No | Responses tools for this tenant. Has no effect unless [`AITenant`](ai-tenant.md) `spec.responses.enabled` is true. `webSearch` enables the hosted `web_search` tool: `provider` (`Brave`, `Tavily` or `You`) and `credentialSecretRef` (`name` and `key` of a Secret in this namespace holding the provider API key). When `webSearch` is omitted, requests that select the tool are rejected. The tenant-admin Role does not grant access to Secrets. No controller acts on this field yet. |
 
 ---
 

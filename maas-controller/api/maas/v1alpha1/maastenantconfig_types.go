@@ -88,6 +88,45 @@ type MaasTenantConfigSpec struct {
 	// that batch-gateway serves through the tenant Gateway.
 	// +optional
 	Batch *TenantBatchConfig `json:"batch,omitempty"`
+
+	// Responses selects the Responses tools available to this tenant. It has
+	// no effect unless AITenant.spec.responses.enabled is true.
+	// +optional
+	Responses *TenantResponsesConfig `json:"responses,omitempty"`
+}
+
+// TenantResponsesConfig selects the Responses tools available to this tenant.
+type TenantResponsesConfig struct {
+	// WebSearch enables the hosted web_search tool. Omission rejects requests
+	// that select it.
+	// +optional
+	WebSearch *TenantWebSearchConfig `json:"webSearch,omitempty"`
+}
+
+// TenantWebSearchConfig configures the web search provider for this tenant.
+type TenantWebSearchConfig struct {
+	// Provider is the search backend.
+	// +kubebuilder:validation:Enum=Brave;Tavily;You
+	Provider string `json:"provider"`
+
+	// CredentialSecretRef names the Secret in this namespace that holds the
+	// provider API key.
+	CredentialSecretRef SecretKeyReference `json:"credentialSecretRef"`
+}
+
+// SecretKeyReference selects a key of a Secret in the referencing object's namespace.
+type SecretKeyReference struct {
+	// Name of the Secret.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Key in the Secret's data.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	Key string `json:"key"`
 }
 
 // TenantBatchConfig defines settings for the Batch API paths on the tenant Gateway.
