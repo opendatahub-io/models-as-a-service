@@ -170,6 +170,7 @@
   "users": [
     {
       "username": "charlie_sec_lead",
+      "email": "charlie_sec_lead@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -178,6 +179,7 @@
     },
     {
       "username": "grace_dev",
+      "email": "grace_dev@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
