@@ -303,7 +303,48 @@ spec:
                     description: Enabled enables Responses and Conversations together.
                       Requires Praxis.
                     type: boolean
+                  retention:
+                    description: |-
+                      Retention limits the lifetime of persisted responses, conversation items
+                      and continuation state.
+                    properties:
+                      maxAge:
+                        description: MaxAge is a positive duration, for example "168h".
+                        maxLength: 32
+                        pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$
+                        type: string
+                        x-kubernetes-validations:
+                        - message: maxAge must be a positive duration
+                          rule: duration(self) > duration('0s')
+                    required:
+                    - maxAge
+                    type: object
+                  storage:
+                    description: |-
+                      Storage selects the Responses database binding. It never reuses the
+                      MaaS API-key database or provisions a database.
+                    properties:
+                      deletionPolicy:
+                        default: Retain
+                        description: |-
+                          DeletionPolicy retains stored content when Responses is disabled or the
+                          tenant is deleted.
+                        enum:
+                        - Retain
+                        type: string
+                      mode:
+                        default: PlatformDefault
+                        description: Mode selects the platform-provisioned Responses
+                          database binding.
+                        enum:
+                        - PlatformDefault
+                        type: string
+                    type: object
                 type: object
+                x-kubernetes-validations:
+                - message: storage and retention are required when enabled
+                  rule: '!has(self.enabled) || !self.enabled || (has(self.storage)
+                    && has(self.retention))'
             type: object
           status:
             description: AITenantStatus defines the observed tenant bootstrap state.
