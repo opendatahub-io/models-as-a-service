@@ -1591,6 +1591,18 @@ func (r *MaaSSubscriptionReconciler) updateStatus(ctx context.Context, subscript
 
 	subscription.Status.Phase = phase
 
+	if subscription.Spec.OrganizationID() == "" {
+		apimeta.SetStatusCondition(&subscription.Status.Conditions, metav1.Condition{
+			Type:               maasv1alpha1.ConditionBillingAttributionWarning,
+			Status:             metav1.ConditionTrue,
+			Reason:             "NoOrganization",
+			Message:            "spec.organization is not set; usage lacks a stable organization association for billing",
+			ObservedGeneration: subscription.GetGeneration(),
+		})
+	} else {
+		apimeta.RemoveStatusCondition(&subscription.Status.Conditions, maasv1alpha1.ConditionBillingAttributionWarning)
+	}
+
 	var status metav1.ConditionStatus
 	var reason maasv1alpha1.ConditionReason
 	switch phase {
@@ -1623,11 +1635,38 @@ func (r *MaaSSubscriptionReconciler) updateStatus(ctx context.Context, subscript
 		return nil
 	}
 
+	priorBillingWarning := apimeta.FindStatusCondition(
+		currentStatus.Conditions, maasv1alpha1.ConditionBillingAttributionWarning)
 	statusTarget.Status = subscription.Status
 	if err := r.Status().Update(ctx, statusTarget); err != nil {
 		return fmt.Errorf("failed to update MaaSSubscription status: %w", err)
 	}
+	r.recordBillingAttributionTransition(statusTarget, priorBillingWarning)
 	return nil
+}
+
+func (r *MaaSSubscriptionReconciler) recordBillingAttributionTransition(
+	subscription *maasv1alpha1.MaaSSubscription,
+	prior *metav1.Condition,
+) {
+	if r.Recorder == nil {
+		return
+	}
+	current := apimeta.FindStatusCondition(
+		subscription.Status.Conditions, maasv1alpha1.ConditionBillingAttributionWarning)
+	warning := current != nil && current.Status == metav1.ConditionTrue
+	wasWarning := prior != nil && prior.Status == metav1.ConditionTrue
+	if warning == wasWarning {
+		return
+	}
+
+	if warning {
+		r.Recorder.Eventf(subscription, nil, corev1.EventTypeWarning, current.Reason,
+			"ReconcileSubscription", "%s", current.Message)
+		return
+	}
+	r.Recorder.Eventf(subscription, nil, corev1.EventTypeNormal, "BillingAttributionRestored",
+		"ReconcileSubscription", "spec.organization provides a stable billing association")
 }
 
 // scanForDuplicatePriority lists live MaaSSubscriptions and sets SpecPriorityDuplicate

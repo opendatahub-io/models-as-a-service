@@ -2,11 +2,15 @@
 #
 # Emits structured usage logs for inference requests via OTel Access Log Service.
 #
-# Identity:  subscription, groups, key_name, and cost_center from
-#            X-MaaS-Subscription / X-MaaS-Group / X-MaaS-KeyName /
-#            X-MaaS-Cost-Center (still present on Limitador 429 local
-#            replies) or from header_to_metadata captured before
-#            payload-processing ext_proc strips the headers.
+# Identity:  subscription, groups, key_name, cost_center, fairness_id,
+#            priority_class, and identity_resolution_outcome from
+#            X-MaaS-* and llm-d contract headers from header_to_metadata
+#            captured before payload-processing ext_proc strips the headers.
+#            Contract identity fields fail closed to unattributed/critical
+#            when trusted metadata is unavailable and never fall back to raw
+#            client headers. request_id is captured from X-Request-ID after
+#            auth and falls back to the request header for local replies that
+#            skip the capture filter.
 #            user_id (X-MaaS-Username) is NOT captured by default; it is
 #            injected at runtime by the tenant reconciler when
 #            MaasTenantConfig.spec.telemetry.logs.captureUser is true.
@@ -103,8 +107,10 @@ spec:
   # ── Identity header capture: header_to_metadata ───────────────────────────
   #
   # Captures X-MaaS-Username, X-MaaS-Subscription, X-MaaS-Group,
-  # X-MaaS-KeyName, X-MaaS-Organization-Id, and X-MaaS-Cost-Center into
-  # dynamic metadata BEFORE payload-processing ext_proc drops them.
+  # X-MaaS-KeyName, X-MaaS-Organization-Id, X-MaaS-Cost-Center,
+  # X-MaaS-Identity-Resolution-Outcome, llm-d contract headers, and
+  # X-Request-ID into dynamic metadata BEFORE payload-processing ext_proc
+  # drops them.
   # Username is injected at apply time when logs.captureUser is true.
   # Organization-Id is injected by default; omitted when
   # logs.captureOrganization is false.
@@ -162,6 +168,26 @@ spec:
               metadata_namespace: envoy.filters.http.header_to_metadata
               key: cost_center
               type: STRING
+          - header: X-LLM-D-Inference-Fairness-Id
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: fairness_id
+              type: STRING
+          - header: X-LLM-D-Inference-Priority-Class
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: priority_class
+              type: STRING
+          - header: X-MaaS-Identity-Resolution-Outcome
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: identity_resolution_outcome
+              type: STRING
+          - header: X-Request-ID
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: request_id
+              type: STRING
   # ODH/community Kuadrant injects auth via WasmPlugin (no envoy.filters.http.wasm).
   # Only one of this patch and the wasm INSERT_AFTER above matches per cluster.
   - applyTo: HTTP_FILTER
@@ -199,6 +225,26 @@ spec:
             on_header_present:
               metadata_namespace: envoy.filters.http.header_to_metadata
               key: cost_center
+              type: STRING
+          - header: X-LLM-D-Inference-Fairness-Id
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: fairness_id
+              type: STRING
+          - header: X-LLM-D-Inference-Priority-Class
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: priority_class
+              type: STRING
+          - header: X-MaaS-Identity-Resolution-Outcome
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: identity_resolution_outcome
+              type: STRING
+          - header: X-Request-ID
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: request_id
               type: STRING
 
   # ── Composite filter: json_to_metadata with path-based pattern matching ────
@@ -527,23 +573,36 @@ spec:
                   value:
                     string_value: '%CEL(response.code >= 200 && response.code < 300 ? "hit" : (response.code == 429 ? "rate_limit" : "error"))%'
                 # ── Identity ──
-                # Prefer metadata captured by header_to_metadata after auth.
-                # Fall back to request headers when metadata namespace is unavailable
-                # (e.g., Limitador 429 before header_to_metadata runs).
+                # Prefer metadata captured by header_to_metadata after auth. Kuadrant's
+                # local Limitador 429 short-circuits that capture filter, so on that one
+                # outcome read the headers Authorino already injected. Every other
+                # response fails closed to metadata or the contract defaults.
                 # user_id is injected here by the tenant reconciler when logs.captureUser=true.
                 - key: subscription
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] : request.headers["x-maas-subscription"])%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "subscription" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] : (response.code == 429 && "x-maas-subscription" in request.headers && request.headers["x-maas-subscription"] != "" ? request.headers["x-maas-subscription"] : ""))%'
                 - key: groups
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["groups"] : request.headers["x-maas-group"])%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "groups" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["groups"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["groups"] : (response.code == 429 && "x-maas-group" in request.headers && request.headers["x-maas-group"] != "" ? request.headers["x-maas-group"] : ""))%'
                 - key: key_name
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["key_name"] : request.headers["x-maas-keyname"])%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "key_name" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["key_name"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["key_name"] : (response.code == 429 && "x-maas-keyname" in request.headers && request.headers["x-maas-keyname"] != "" ? request.headers["x-maas-keyname"] : ""))%'
                 # organization_id is injected here by the tenant reconciler unless logs.captureOrganization=false.
                 - key: cost_center
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["cost_center"] : request.headers["x-maas-cost-center"])%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "cost_center" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["cost_center"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["cost_center"] : (response.code == 429 && "x-maas-cost-center" in request.headers && request.headers["x-maas-cost-center"] != "" ? request.headers["x-maas-cost-center"] : ""))%'
+                - key: fairness_id
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "fairness_id" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["fairness_id"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["fairness_id"] : (response.code == 429 ? ("x-llm-d-inference-fairness-id" in request.headers && request.headers["x-llm-d-inference-fairness-id"] != "" ? request.headers["x-llm-d-inference-fairness-id"] : ("x-gateway-inference-fairness-id" in request.headers && request.headers["x-gateway-inference-fairness-id"] != "" ? request.headers["x-gateway-inference-fairness-id"] : "unattributed")) : "unattributed"))%'
+                - key: priority_class
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "priority_class" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["priority_class"] == "critical" ? "critical" : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "priority_class" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["priority_class"] == "sheddable" ? "sheddable" : (response.code == 429 && "x-llm-d-inference-priority-class" in request.headers && (request.headers["x-llm-d-inference-priority-class"] == "critical" || request.headers["x-llm-d-inference-priority-class"] == "sheddable") ? request.headers["x-llm-d-inference-priority-class"] : (response.code == 429 && "x-maas-identity-resolution-outcome" in request.headers && request.headers["x-maas-identity-resolution-outcome"] == "subscription" ? "unknown" : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "subscription" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] != "" ? "unknown" : "critical")))))%'
+                - key: identity_resolution_outcome
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "identity_resolution_outcome" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["identity_resolution_outcome"] == "subscription" ? "subscription" : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "identity_resolution_outcome" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["identity_resolution_outcome"] == "unattributed" ? "unattributed" : (response.code == 429 && "x-maas-identity-resolution-outcome" in request.headers && (request.headers["x-maas-identity-resolution-outcome"] == "subscription" || request.headers["x-maas-identity-resolution-outcome"] == "unattributed") ? request.headers["x-maas-identity-resolution-outcome"] : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "subscription" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] != "" ? "subscription" : "unattributed"))))%'
+                - key: request_id
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "request_id" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["request_id"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["request_id"] : ("x-request-id" in request.headers && request.headers["x-request-id"] != "" ? request.headers["x-request-id"] : ""))%'
                 # ── Tokens (json_to_metadata → dynamic metadata) ──
                 - key: tokens_total
                   value:

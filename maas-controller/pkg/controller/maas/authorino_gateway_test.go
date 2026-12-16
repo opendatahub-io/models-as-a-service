@@ -494,9 +494,13 @@ type authorinoGateway struct {
 // newAuthorinoGateway loads the rules of a generated gateway AuthPolicy into Authorino,
 // with maas-api answering from replies. Every CEL expression and predicate in the policy
 // must also compile on RHCL's Authorino. spec is left unchanged.
-func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIReplies) *authorinoGateway {
+func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIReplies, authConfigNames ...string) *authorinoGateway {
 	t.Helper()
 	assertAllAuthPolicyCEL_RHCLCompatible(t, spec)
+	authConfigName := "gateway"
+	if len(authConfigNames) > 0 {
+		authConfigName = authConfigNames[0]
+	}
 	log := &pipelineLog{
 		failingMetadata: map[string]bool{},
 		names:           map[auth.AuthConfigEvaluator]string{},
@@ -545,7 +549,7 @@ func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIRepli
 	}
 	authConfigSpec.Hosts = []string{gatewayTestHost}
 	authConfig := &authorinoapi.AuthConfig{
-		ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "gateway-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: authConfigName, Namespace: "gateway-ns"},
 		Spec:       authConfigSpec,
 	}
 

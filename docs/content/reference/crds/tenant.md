@@ -288,7 +288,11 @@ Keep no other RateLimitPolicy on the batch route: with two on one route, Kuadran
 | Field | Type | Description |
 |-------|------|-------------|
 | phase | string | High-level lifecycle phase. One of: `Pending`, `Active`, `Degraded`, `Failed` |
-| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `Degraded`, `IPPResponseModesApplied` |
+| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `UsageLogsAvailable`, `Degraded`, `IPPResponseModesApplied` |
+
+### UsageLogsAvailable
+
+Reports the tenant's controller-owned usage-logs EnvoyFilter. `True` means the filter was applied. `False` can mean telemetry is intentionally disabled, the monitoring namespace is not configured, the manifest or EnvoyFilter CRD is unavailable, or reconciliation/cleanup failed. The message identifies the specific outcome; `Ready` and `Degraded` still aggregate the overall tenant state.
 
 ### IPPResponseModesApplied
 

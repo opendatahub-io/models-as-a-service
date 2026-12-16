@@ -42,6 +42,17 @@ func AccessLogger(log *logger.Logger, cfg TenantLoggerConfig) gin.HandlerFunc {
 		if organizationID := token.OrganizationIDFromContext(c); organizationID != "" {
 			fields = append(fields, "organization_id", organizationID)
 		}
+		if identity, ok := token.InferenceIdentityFromContext(c); ok {
+			if identity.FairnessID != "" {
+				fields = append(fields, "fairness_id", identity.FairnessID)
+			}
+			if identity.PriorityClass != "" {
+				fields = append(fields, "priority_class", identity.PriorityClass)
+			}
+			if identity.IdentityResolutionOutcome != "" {
+				fields = append(fields, "identity_resolution_outcome", identity.IdentityResolutionOutcome)
+			}
+		}
 		log.WithContext(c.Request.Context()).Info("request completed", fields...)
 	}
 }

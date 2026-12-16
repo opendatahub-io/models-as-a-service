@@ -217,6 +217,41 @@ var _ = Describe("MaaSSubscription organization association", func() {
 		Expect(err.Error()).To(ContainSubstring("spec.organization.id"))
 	})
 
+	It("defaults and validates the inference priority class", func(ctx SpecContext) {
+		strict := client.FieldValidation(metav1.FieldValidationStrict)
+
+		omitted := organizationSubscription("priority-class-default", "")
+		Expect(envTest.Create(ctx, omitted, strict)).To(Succeed())
+		critical := organizationSubscription("priority-class-critical", "")
+		critical.Spec.InferencePriorityClass = maasv1alpha1.InferencePriorityClassCritical
+		Expect(envTest.Create(ctx, critical, strict)).To(Succeed())
+		sheddable := organizationSubscription("priority-class-sheddable", "")
+		sheddable.Spec.InferencePriorityClass = maasv1alpha1.InferencePriorityClassSheddable
+		Expect(envTest.Create(ctx, sheddable, strict)).To(Succeed())
+
+		for name, want := range map[string]string{
+			"priority-class-default":   maasv1alpha1.InferencePriorityClassCritical,
+			"priority-class-critical":  maasv1alpha1.InferencePriorityClassCritical,
+			"priority-class-sheddable": maasv1alpha1.InferencePriorityClassSheddable,
+		} {
+			var got maasv1alpha1.MaaSSubscription
+			Expect(envTest.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &got)).To(Succeed())
+			Expect(got.Spec.InferencePriorityClass).To(Equal(want))
+		}
+
+		for name, value := range map[string]string{
+			"priority-class-urgent":  "urgent",
+			"priority-class-capital": "Critical",
+			"priority-class-upper":   "SHEDDABLE",
+		} {
+			invalid := organizationSubscription(name, "")
+			invalid.Spec.InferencePriorityClass = value
+			err := envTest.Create(ctx, invalid, strict)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("spec.inferencePriorityClass"))
+		}
+	})
+
 	It("keeps the association available for Pending, Failed, and Degraded subscriptions", func(ctx SpecContext) {
 		sub := organizationSubscription("lifecycle", "grid-org-a")
 		Expect(envTest.Create(ctx, sub)).To(Succeed())

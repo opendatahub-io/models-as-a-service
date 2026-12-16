@@ -2594,6 +2594,49 @@ func TestSelect_FlowControlObjectiveAndFairnessID(t *testing.T) {
 			if resp.FairnessID != "acme" {
 				t.Errorf("FairnessID = %q, want acme", resp.FairnessID)
 			}
+			if resp.PriorityClass != subscription.InferencePriorityClassCritical {
+				t.Errorf("PriorityClass = %q, want critical", resp.PriorityClass)
+			}
+			if resp.IdentityResolutionOutcome != subscription.IdentityResolutionOutcomeSubscription {
+				t.Errorf("IdentityResolutionOutcome = %q, want subscription", resp.IdentityResolutionOutcome)
+			}
+		})
+	}
+}
+
+func TestSelect_InferencePriorityClass(t *testing.T) {
+	tests := []struct {
+		name  string
+		class any
+		want  string
+	}{
+		{name: "omitted defaults to critical", class: nil, want: subscription.InferencePriorityClassCritical},
+		{name: "explicit critical", class: subscription.InferencePriorityClassCritical, want: subscription.InferencePriorityClassCritical},
+		{name: "sheddable", class: subscription.InferencePriorityClassSheddable, want: subscription.InferencePriorityClassSheddable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sub := createSubscriptionWithFlowControl(t)
+			if tt.class != nil {
+				if err := unstructured.SetNestedField(sub.Object, tt.class, "spec", "inferencePriorityClass"); err != nil {
+					t.Fatalf("SetNestedField: %v", err)
+				}
+			}
+			selector := subscription.NewSelector(logger.New(false),
+				&fakeLister{subscriptions: []*unstructured.Unstructured{sub}}, nil, nil)
+
+			//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+			resp, err := selector.Select([]string{"g1"}, "", "", "ns1/model-a")
+			if err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			if resp.PriorityClass != tt.want {
+				t.Errorf("PriorityClass = %q, want %q", resp.PriorityClass, tt.want)
+			}
+			if resp.IdentityResolutionOutcome != subscription.IdentityResolutionOutcomeSubscription {
+				t.Errorf("IdentityResolutionOutcome = %q, want %q",
+					resp.IdentityResolutionOutcome, subscription.IdentityResolutionOutcomeSubscription)
+			}
 		})
 	}
 }
@@ -2618,6 +2661,12 @@ func TestSelect_FlowControlObjectiveMissing(t *testing.T) {
 			}
 			if resp.Objective != "" || resp.FairnessID != "" {
 				t.Errorf("Objective = %q, FairnessID = %q; want both empty", resp.Objective, resp.FairnessID)
+			}
+			if resp.PriorityClass != subscription.InferencePriorityClassCritical {
+				t.Errorf("PriorityClass = %q, want critical", resp.PriorityClass)
+			}
+			if resp.IdentityResolutionOutcome != subscription.IdentityResolutionOutcomeSubscription {
+				t.Errorf("IdentityResolutionOutcome = %q, want subscription", resp.IdentityResolutionOutcome)
 			}
 		})
 	}
