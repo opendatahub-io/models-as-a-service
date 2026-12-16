@@ -6,9 +6,10 @@ import (
 	"slices"
 	"testing"
 
-	. "github.com/onsi/gomega"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
+
+	. "github.com/onsi/gomega"
 )
 
 func TestSupplementalConfigRBACManifestSupportsControllerCaches(t *testing.T) {

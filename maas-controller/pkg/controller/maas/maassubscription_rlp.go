@@ -68,13 +68,13 @@ func requestSubInfosForModelRef(log logr.Logger, subs []maasv1alpha1.MaaSSubscri
 // Limit must be > 0, window must not be empty.
 func validateRequestLimit(limit *maasv1alpha1.RequestRateLimit) error {
 	if limit == nil {
-		return fmt.Errorf("requestRateLimit is nil")
+		return errors.New("requestRateLimit is nil")
 	}
 	if limit.Limit <= 0 {
 		return fmt.Errorf("requestRateLimit.limit must be > 0, got %d", limit.Limit)
 	}
 	if limit.Window == "" {
-		return fmt.Errorf("requestRateLimit.window must not be empty")
+		return errors.New("requestRateLimit.window must not be empty")
 	}
 	return nil
 }

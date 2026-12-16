@@ -128,9 +128,9 @@ const modelDiscoveryExemption = `!(request.method == "GET" && request.url_path.e
 // counter expressions, so addRateGroupLimits splits them first.
 func buildGroupLimit(members []subInfo, requestOnlyNames []string) map[string]any {
 	// Generate token-limited predicates
-	clauses := make([]string, len(members))
+	clauses := make([]string, 0, len(members)+len(requestOnlyNames))
 	for i, si := range members {
-		clauses[i] = subscriptionSelectClause(si)
+		clauses = append(clauses, subscriptionSelectClause(si))
 	}
 
 	// Add request-only subscription predicates (request-only are always new, not legacy)

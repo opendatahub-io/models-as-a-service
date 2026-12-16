@@ -136,18 +136,18 @@ func parseDurationToSeconds(window string) int64 {
 	}
 
 	// Extract number and unit
-	var numStr string
+	var numStr strings.Builder
 	var unit string
 	for i, ch := range window {
 		if ch >= '0' && ch <= '9' {
-			numStr += string(ch)
+			numStr.WriteRune(ch)
 		} else {
 			unit = window[i:]
 			break
 		}
 	}
 
-	if numStr == "" {
+	if numStr.Len() == 0 {
 		return 60 // default
 	}
 

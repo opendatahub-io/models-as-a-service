@@ -28,7 +28,7 @@ import (
 // Test Suite: requestSubInfosForModelRef
 
 func TestRequestSubInfosForModelRef_SingleSubscriptionWithRequestLimits(t *testing.T) {
-	logger := log.FromContext(nil)
+	logger := log.FromContext(context.Background())
 
 	sub := &maasv1alpha1.MaaSSubscription{
 		ObjectMeta: metav1.ObjectMeta{Name: "sub-1", Namespace: "default"},
@@ -60,7 +60,7 @@ func TestRequestSubInfosForModelRef_SingleSubscriptionWithRequestLimits(t *testi
 }
 
 func TestRequestSubInfosForModelRef_MultipleSubscriptionsIdenticalLimits(t *testing.T) {
-	logger := log.FromContext(nil)
+	logger := log.FromContext(context.Background())
 
 	sub1 := &maasv1alpha1.MaaSSubscription{
 		ObjectMeta: metav1.ObjectMeta{Name: "sub-1", Namespace: "default"},
@@ -109,7 +109,7 @@ func TestRequestSubInfosForModelRef_MultipleSubscriptionsIdenticalLimits(t *test
 }
 
 func TestRequestSubInfosForModelRef_MultipleSubscriptionsDifferentLimits(t *testing.T) {
-	logger := log.FromContext(nil)
+	logger := log.FromContext(context.Background())
 
 	sub1 := &maasv1alpha1.MaaSSubscription{
 		ObjectMeta: metav1.ObjectMeta{Name: "sub-1", Namespace: "default"},
@@ -156,7 +156,7 @@ func TestRequestSubInfosForModelRef_MultipleSubscriptionsDifferentLimits(t *test
 }
 
 func TestRequestSubInfosForModelRef_SkipsSubscriptionWithoutRequestLimits(t *testing.T) {
-	logger := log.FromContext(nil)
+	logger := log.FromContext(context.Background())
 
 	sub1 := &maasv1alpha1.MaaSSubscription{
 		ObjectMeta: metav1.ObjectMeta{Name: "sub-1", Namespace: "default"},
@@ -196,7 +196,7 @@ func TestRequestSubInfosForModelRef_SkipsSubscriptionWithoutRequestLimits(t *tes
 }
 
 func TestRequestSubInfosForModelRef_SkipsInvalidLimits(t *testing.T) {
-	logger := log.FromContext(nil)
+	logger := log.FromContext(context.Background())
 
 	sub1 := &maasv1alpha1.MaaSSubscription{
 		ObjectMeta: metav1.ObjectMeta{Name: "sub-1", Namespace: "default"},
@@ -241,7 +241,7 @@ func TestRequestSubInfosForModelRef_SkipsInvalidLimits(t *testing.T) {
 }
 
 func TestRequestSubInfosForModelRef_SkipsDifferentModel(t *testing.T) {
-	logger := log.FromContext(nil)
+	logger := log.FromContext(context.Background())
 
 	sub := &maasv1alpha1.MaaSSubscription{
 		ObjectMeta: metav1.ObjectMeta{Name: "sub-1", Namespace: "default"},
