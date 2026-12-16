@@ -299,13 +299,22 @@ def _loki_service_name() -> str:
     return "usage-gateway-http" if usage_logging else "data-science-usage-logs-lokistack-gateway-http"
 
 
-def _usage_log_records(request_id):
-    """Query the exported OTel access-log record by its pre-auth request ID."""
+def _usage_log_records(request_id=None, *, model=None, response_code=None):
+    """Query the exported OTel access-log record by request ID or stable request fields."""
     service_name = _loki_service_name()
     namespace = _usage_logs_monitoring_namespace()
+    filters = []
+    if request_id is not None:
+        filters.append(f'request_id="{request_id}"')
+    if model is not None:
+        filters.append(f'model="{model}"')
+    if response_code is not None:
+        filters.append(f'response_code="{response_code}"')
+    assert filters, "usage-log query needs at least one filter"
+    filter_query = " | ".join(filters)
     query = (
         '{service_name="models-as-a-service"} '
-        f'| request_id="{request_id}" '
+        f'| {filter_query} '
         '| label_format request_id="{{.request_id}}" '
         '| label_format response_code="{{.response_code}}" '
         '| label_format response_type="{{.response_type}}" '
@@ -330,6 +339,34 @@ def _usage_log_records(request_id):
     assert result.returncode == 0, f"Loki usage-log query failed: {result.stderr}"
     payload = json.loads(result.stdout)
     return (payload.get("data") or {}).get("result") or []
+
+
+def _wait_for_denied_usage_record(model, response_code):
+    """Find the auth-rejected record without trusting a client-supplied request ID."""
+    def found():
+        records = _usage_log_records(model=model, response_code=response_code)
+        assert records, (
+            f"maas-usage-log has no record for model {model} "
+            f"with response {response_code}"
+        )
+        record = records[0].get("stream") or {}
+        assert record.get("request_id"), f"usage log has no request ID: {record}"
+        assert record.get("priority_class") == "critical", f"wrong priority class: {record}"
+        assert record.get("fairness_id") == "unattributed", f"wrong fairness ID: {record}"
+        assert record.get("identity_resolution_outcome") == "unattributed", (
+            f"wrong identity-resolution outcome: {record}"
+        )
+        assert (record.get("subscription") or "") == "", (
+            f"unauthenticated request was attributed to a subscription: {record}"
+        )
+        assert record.get("response_type") == "error", f"wrong request outcome: {record}"
+        return record
+
+    return wait_until(
+        found, USAGE_LOG_TIMEOUT,
+        f"maas-usage-log never exported a valid denied record for {model}",
+        interval=5,
+    )
 
 
 def _wait_for_usage_log_record(
@@ -905,6 +942,9 @@ class TestInferencePriority:
         )
 
     def test_denied_request_is_exported_with_unattributed_usage_identity(self, pool_model):
+        # Envoy replaces client-supplied request IDs at the edge, and a 401 does
+        # not expose the generated ID in its response headers. Recover it from
+        # the access log using the request's unique model and rejection code.
         response = requests.post(
             f"{_gateway_url()}/v1/chat/completions",
             headers={"Content-Type": "application/json"},
@@ -923,15 +963,8 @@ class TestInferencePriority:
         assert response.headers.get(EPP_RESPONSE_HEADER) != "true", (
             "denied request reached the endpoint picker"
         )
-        denial_id = _response_request_id(response)
         _require_usage_logs()
-        _wait_for_usage_log_record(
-            denial_id,
-            priority_class="critical",
-            identity_resolution_outcome="unattributed",
-            response_code=response.status_code,
-            response_type="error",
-        )
+        _wait_for_denied_usage_record(pool_model["model"], response.status_code)
 
     def test_access_log_epp_and_limitador_metrics_agree(self, pool_model, epp_metrics_token):
         # The pool fixture already sends one request, so a router that supports
