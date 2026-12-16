@@ -3505,7 +3505,7 @@
 <p>with the caller’s groups, username, requested subscription header (when applicable), and model scope.</p>
 <ol>
 <li>
-<p><strong>maas-api</strong> resolves which <strong>MaaSSubscription</strong> applies (including validation, auto-selection when only one subscription applies, and error paths). Results are exposed to Authorino as <strong><code>subscription-info</code></strong> metadata. When a guardrail resolver is configured, a successful model selection also includes <strong><code>selectedGuardrailChecks</code></strong>, a sparse map whose keys are the shared SHA-256 check IDs and whose values are <code>true</code>. The map is <code>{}</code> when no guardrails apply; if a selected attachment cannot be resolved, the endpoint returns <code>guardrail_unavailable</code> and does not return a partial selection. The field carries selection state only; request headers are handled separately.</p>
+<p><strong>maas-api</strong> resolves which <strong>MaaSSubscription</strong> applies (including validation, auto-selection when only one subscription applies, and error paths). Results are exposed to Authorino as <strong><code>subscription-info</code></strong> metadata, including the subscription's <code>fairnessId</code>, <code>priorityClass</code>, and <code>identityResolutionOutcome</code>. When a guardrail resolver is configured, a successful model selection also includes <strong><code>selectedGuardrailChecks</code></strong>, a sparse map whose keys are the shared SHA-256 check IDs and whose values are <code>true</code>. The map is <code>{}</code> when no guardrails apply; if a selected attachment cannot be resolved, the endpoint returns <code>guardrail_unavailable</code> and does not return a partial selection. The field carries selection state only; request headers are handled separately.</p>
 </li>
 <li>
 <p><strong>AuthPolicy <code>filters.identity</code></strong> copies resolved fields onto <strong><code>auth.identity</code></strong>, including:</p>
@@ -3606,7 +3606,11 @@
 <ul>
 <li><strong><code>x-llm-d-inference-objective</code></strong> and <strong><code>x-gateway-inference-objective</code></strong>: the <code>objective</code> returned by maas-api subscription selection, which is the requested model's <code>objectiveName</code> from the subscription's <a href="../../reference/crds/maas-subscription/#status-flowcontrolstatuses"><code>flowControlStatuses</code></a>. Empty when the model has none (for example, an ExternalModel) or when another object holds the name, so the scheduler applies priority <code>0</code>.</li>
 <li><strong><code>x-llm-d-inference-fairness-id</code></strong> and <strong><code>x-gateway-inference-fairness-id</code></strong>: the <code>fairnessId</code> returned by maas-api, which is the tenant name of the maas-api instance.</li>
+<li><strong><code>x-llm-d-inference-priority-class</code></strong>: the <code>priorityClass</code> returned by maas-api, from <code>MaaSSubscription.spec.inferencePriorityClass</code>.</li>
+<li><strong><code>x-maas-identity-resolution-outcome</code></strong>: whether identity came from a selected subscription or the unattributed fallback; this is telemetry only and does not authorize access.</li>
 </ul>
+<p>All of these headers replace client-supplied values, including duplicate and case-variant copies. For an explicitly allowlisted route that intentionally permits authenticated traffic without a subscription, MaaS injects the RHAIRFE-2710 fallback: <code>fairnessId=unattributed</code>, <code>priorityClass=critical</code>, and <code>identityResolutionOutcome=unattributed</code>. Default-deny routes still reject such requests.</p>
+<p>The generated AuthPolicy forwards Envoy's current <code>X-Request-ID</code> to the maas-api subscription callback. maas-api includes this request ID in its access logs and tracing attributes; if W3C trace context is not propagated through the callback, the request ID is the correlation key. The gateway access-log schema and EPP logs use the same request ID.</p>
 <p><strong>MaaS API routes</strong> use a separate static AuthPolicy that may inject headers required by maas-api middleware (trusted internal service).</p>
 <hr />
 <h2 id="token-validation-short">Token validation (short)</h2>
@@ -3647,7 +3651,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 2, 2026 18:24:50 UTC">December 2, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 16, 2026 21:42:00 UTC">December 16, 2026</span>
   </span>
 
     
