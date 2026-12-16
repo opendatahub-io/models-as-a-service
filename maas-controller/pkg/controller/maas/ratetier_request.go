@@ -152,7 +152,7 @@ func parseDurationToSeconds(window string) int64 {
 	}
 
 	var num int64
-	_, _ = fmt.Sscanf(numStr, "%d", &num)
+	_, _ = fmt.Sscanf(numStr.String(), "%d", &num)
 
 	switch strings.TrimSpace(unit) {
 	case "s":

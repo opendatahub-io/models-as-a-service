@@ -17,6 +17,7 @@ limitations under the License.
 package maas
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/go-logr/logr"

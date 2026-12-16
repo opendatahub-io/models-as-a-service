@@ -129,7 +129,7 @@ const modelDiscoveryExemption = `!(request.method == "GET" && request.url_path.e
 func buildGroupLimit(members []subInfo, requestOnlyNames []string) map[string]any {
 	// Generate token-limited predicates
 	clauses := make([]string, 0, len(members)+len(requestOnlyNames))
-	for i, si := range members {
+	for _, si := range members {
 		clauses = append(clauses, subscriptionSelectClause(si))
 	}
 
