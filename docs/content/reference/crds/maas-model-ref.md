@@ -13,6 +13,7 @@ Identifies an AI/ML model for the MaaS platform. The backend may be on-cluster (
 | modelRef | ModelReference | Yes | Reference to the model backend (kind and name) |
 | endpointOverride | string | No | Optional override for the endpoint URL. See [Endpoint Override](#endpoint-override) below. |
 | tenantRef | string | No | Name of the AITenant this model belongs to. When omitted, the controller auto-resolves the tenant from the HTTPRoute's gateway. See [Multi-Tenant Models](#multi-tenant-models) below. |
+| capabilities.responses.mode | string | No | Responses backend adapter: `ChatCompletions` (default) translates Responses requests to Chat Completions, `Native` forwards native Responses requests, `Unsupported` rejects Responses requests for this model. Does not enable Responses on a tenant (see AITenant `spec.responses`). No controller acts on this field yet. |
 
 ### ModelReference
 

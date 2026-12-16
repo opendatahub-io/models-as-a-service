@@ -101,6 +101,19 @@ type AITenantSpec struct {
 	// this field is unset the portal is enabled.
 	// +kubebuilder:validation:Optional
 	ConsumerPortal *AITenantConsumerPortalConfig `json:"consumerPortal,omitempty"`
+
+	// Responses configures Responses and Conversations support for this tenant.
+	// Omission disables both APIs.
+	// +kubebuilder:validation:Optional
+	Responses *AITenantResponsesConfig `json:"responses,omitempty"`
+}
+
+// AITenantResponsesConfig configures Responses and Conversations for this tenant.
+type AITenantResponsesConfig struct {
+	// Enabled enables Responses and Conversations together. Requires Praxis.
+	// +optional
+	// +kubebuilder:default=false
+	Enabled bool `json:"enabled,omitempty"`
 }
 
 // AITenantConsumerPortalConfig toggles the consumer portal for this tenant.

@@ -293,6 +293,17 @@ spec:
                     maxItems: 128
                     type: array
                 type: object
+              responses:
+                description: |-
+                  Responses configures Responses and Conversations support for this tenant.
+                  Omission disables both APIs.
+                properties:
+                  enabled:
+                    default: false
+                    description: Enabled enables Responses and Conversations together.
+                      Requires Praxis.
+                    type: boolean
+                type: object
             type: object
           status:
             description: AITenantStatus defines the observed tenant bootstrap state.
