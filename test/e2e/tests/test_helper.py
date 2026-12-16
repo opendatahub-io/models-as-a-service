@@ -2847,7 +2847,7 @@ def _create_llmis(
         mode_args = ["--mode", "random"]
         ready_path = "/health/ready"
     llmis = {
-        "apiVersion": "serving.kserve.io/v1alpha1",
+        "apiVersion": "serving.kserve.io/v1alpha2",
         "kind": "LLMInferenceService",
         "metadata": {
             "name": name,
