@@ -1,5 +1,8 @@
 # ExternalModel
 
+!!! warning "Deprecated API"
+    The `maas.opendatahub.io/v1alpha1` ExternalModel documented here is deprecated; RHOAI 3.6 rejects new instances. Use the `inference.opendatahub.io/v1alpha1` [ExternalModel + ExternalProvider](../../install/external-model-setup.md) instead. For migrating existing objects, see [Upgrade to 3.6](../../migration/upgrade-to-3.6.md#legacy-maasopendatahubio-externalmodels).
+
 Defines an external AI/ML model hosted outside the cluster (e.g., OpenAI, Anthropic, Azure OpenAI). The ExternalModel CRD contains provider details, endpoint URL, and credential references that were previously inlined in MaaSModelRef.
 
 ## ExternalModelSpec
