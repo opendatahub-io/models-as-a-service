@@ -167,8 +167,23 @@ func TestFetchPolicyEnforcement(t *testing.T) {
 	}
 }
 
-// TestPolicyEnforcementChangedPredicate_IgnoresMessages covers the one update that must not
-// start a pass. The envtest spec covers those that must.
+// A relist can collapse a delete and create, or a brief recovery, into one update.
+func TestPolicyEnforcementChangedPredicate_Relist(t *testing.T) {
+	g := NewWithT(t)
+	now := time.Now()
+	before := policyWithStatus(reportedEnforced, now)
+	before.SetUID("old")
+	after := before.DeepCopy()
+	after.SetUID("replacement")
+	g.Expect(unstructured.SetNestedField(after.Object, "listener", "spec", "targetRef", "sectionName")).To(Succeed())
+	g.Expect(policyEnforcementChangedPredicate{}.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})).To(BeTrue())
+
+	waiting := reportedStatus{accepted: "True", enforced: "False", reason: "Unknown"}
+	before = policyWithStatus(waiting, now.Add(-3*time.Minute))
+	after = policyWithStatus(waiting, now)
+	g.Expect(policyEnforcementChangedPredicate{}.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})).To(BeTrue())
+}
+
 func TestPolicyEnforcementChangedPredicate_IgnoresMessages(t *testing.T) {
 	g := NewWithT(t)
 	before := policyWithStatus(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown"}, time.Now())

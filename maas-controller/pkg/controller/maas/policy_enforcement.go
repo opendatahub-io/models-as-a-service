@@ -139,15 +139,23 @@ type policyEnforcementChangedPredicate struct {
 
 func (policyEnforcementChangedPredicate) Update(e event.UpdateEvent) bool {
 	before, after := kuadrantStatusOf(e.ObjectOld), kuadrantStatusOf(e.ObjectNew)
-	return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+	// A relist can deliver a replacement at the same generation as one update.
+	return uidChanged(e) || e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
 		before.ObservedGeneration != after.ObservedGeneration ||
 		!sameConditions(before.Conditions, after.Conditions)
 }
 
-// sameConditions ignores messages and times: those can differ on every write.
+// Ignore message churn. The transition time matters only when it sets the
+// enforcement deadline, which can restart during a gap in the watch.
 func sameConditions(a, b []metav1.Condition) bool {
 	return slices.EqualFunc(a, b, func(a, b metav1.Condition) bool {
-		return a.Type == b.Type && a.Status == b.Status && a.Reason == b.Reason
+		if a.Type != b.Type || a.Status != b.Status || a.Reason != b.Reason {
+			return false
+		}
+		if a.Type == "Enforced" && a.Status != metav1.ConditionTrue && a.Reason == kuadrantReasonNotYet {
+			return a.LastTransitionTime.Equal(&b.LastTransitionTime)
+		}
+		return true
 	})
 }
 
