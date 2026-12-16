@@ -17,6 +17,7 @@ limitations under the License.
 package maas
 
 import (
+	"strings"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -649,4 +650,134 @@ func TestBuildGroupLimit_RatesRenderedCanonically(t *testing.T) {
 			break
 		}
 	}
+}
+
+// TestBuildGroupLimit_E2E_RequestOnlyInclusion tests that request-only subscriptions
+// are properly included in TRLP predicates alongside token-limited subscriptions.
+func TestBuildGroupLimit_E2E_RequestOnlyInclusion(t *testing.T) {
+	t.Log("Test: Request-only subscriptions included in TRLP predicates")
+
+	tokenLimited := subInfo{
+		subNamespace: "default",
+		subName:      "token-tier",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-tier@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	requestOnlyNames := []string{"default/request-tier@models/llm"}
+	limit := buildGroupLimit([]subInfo{tokenLimited}, requestOnlyNames)
+
+	if limit == nil {
+		t.Fatal("limit should not be nil")
+	}
+
+	whenClauses := limit["when"].([]any)
+	predicate := whenClauses[0].(map[string]any)["predicate"].(string)
+
+	if !strings.Contains(predicate, "||") {
+		t.Error("predicate should use OR operator to combine subscriptions")
+	}
+
+	if !strings.Contains(predicate, "auth.identity.selected_subscription_id") {
+		t.Error("predicate should use selected_subscription_id")
+	}
+
+	if !strings.Contains(predicate, "request.method") {
+		t.Error("predicate should include model discovery exemption")
+	}
+
+	t.Log("✓ Request-only subscriptions properly included in predicates")
+}
+
+// TestBuildGroupLimit_E2E_DeterministicOrdering verifies predicates are deterministic.
+func TestBuildGroupLimit_E2E_DeterministicOrdering(t *testing.T) {
+	t.Log("Test: Deterministic predicate ordering with mixed subscriptions")
+
+	tokenA := subInfo{
+		subNamespace: "default",
+		subName:      "token-a",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-a@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	tokenB := subInfo{
+		subNamespace: "default",
+		subName:      "token-b",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-b@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	requestOnly := []string{"default/request@models/llm"}
+
+	limit1 := buildGroupLimit([]subInfo{tokenA, tokenB}, requestOnly)
+	limit2 := buildGroupLimit([]subInfo{tokenB, tokenA}, requestOnly)
+
+	predicate1 := limit1["when"].([]any)[0].(map[string]any)["predicate"].(string)
+	predicate2 := limit2["when"].([]any)[0].(map[string]any)["predicate"].(string)
+
+	if predicate1 != predicate2 {
+		t.Errorf("predicates should be deterministic:\nOrder1: %s\nOrder2: %s", predicate1, predicate2)
+	}
+
+	t.Log("✓ Predicates are deterministically ordered")
+}
+
+// TestBuildGroupedLimits_E2E_NoRegression tests backward compatibility.
+func TestBuildGroupedLimits_E2E_NoRegression(t *testing.T) {
+	t.Log("Test: No regression - token-limited only scenarios")
+
+	tokenA := subInfo{
+		subNamespace: "default",
+		subName:      "token-a",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-a@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	tokenB := subInfo{
+		subNamespace: "default",
+		subName:      "token-b",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-b@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	var requestOnlyNames []string
+	limitsMap, subNames := buildGroupedLimits([]subInfo{tokenA, tokenB}, requestOnlyNames)
+
+	if len(limitsMap) == 0 {
+		t.Fatal("should have at least one limit group")
+	}
+
+	if len(subNames) != 2 {
+		t.Errorf("should have 2 subscription names, got %d", len(subNames))
+	}
+
+	var limitFound bool
+	for _, limit := range limitsMap {
+		limitMap, ok := limit.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, hasRates := limitMap["rates"]; hasRates {
+			if _, hasWhen := limitMap["when"]; hasWhen {
+				limitFound = true
+				break
+			}
+		}
+	}
+
+	if !limitFound {
+		t.Fatal("should have created at least one valid limit")
+	}
+
+	t.Log("✓ Token-limited only scenarios work correctly (backward compatible)")
 }

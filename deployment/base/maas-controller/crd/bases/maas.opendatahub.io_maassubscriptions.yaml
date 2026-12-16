@@ -583,12 +583,72 @@ spec:
                 - short
                 - legacy
                 type: string
+              requestRateLimitStatuses:
+                description: RequestRateLimitStatuses reports the status of each generated
+                  RateLimitPolicy
+                items:
+                  description: |-
+                    TokenRateLimitStatus reports the status of a generated TokenRateLimitPolicy.
+                    RequestRateLimitStatus reports the status of a generated RateLimitPolicy.
+                  properties:
+                    message:
+                      description: Message is a human-readable description of the
+                        status
+                      maxLength: 1024
+                      type: string
+                    model:
+                      description: Model is the MaaSModelRef name this RateLimitPolicy
+                        targets
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    name:
+                      description: Name of the referenced resource
+                      maxLength: 253
+                      type: string
+                    namespace:
+                      description: Namespace of the referenced resource
+                      maxLength: 63
+                      type: string
+                    ready:
+                      description: Ready indicates whether the resource is valid and
+                        healthy
+                      type: boolean
+                    reason:
+                      description: Reason is a machine-readable reason code
+                      enum:
+                      - Reconciled
+                      - ReconcileFailed
+                      - PartialFailure
+                      - Valid
+                      - NotFound
+                      - GetFailed
+                      - Accepted
+                      - AcceptedEnforced
+                      - NotAccepted
+                      - Enforced
+                      - NotEnforced
+                      - BackendNotReady
+                      - ConditionsNotFound
+                      - InvalidSpec
+                      - Unknown
+                      - NoPairingFound
+                      - GovernancePaired
+                      - GovernanceGap
+                      - RuntimeHealthy
+                      - RuntimeHealthFailure
+                      type: string
+                  required:
+                  - model
+                  - name
+                  - namespace
+                  - ready
+                  type: object
+                type: array
               tokenRateLimitStatuses:
                 description: TokenRateLimitStatuses reports the status of each generated
                   TokenRateLimitPolicy
                 items:
-                  description: TokenRateLimitStatus reports the status of a generated
-                    TokenRateLimitPolicy.
                   properties:
                     message:
                       description: Message is a human-readable description of the
