@@ -63,7 +63,7 @@ Every MaaSAuthPolicy of a tenant reports the policy engine's last observation of
 | Status | Reason | Meaning |
 |--------|--------|---------|
 | `True` | `Enforced` | The policy is enforced at its current generation |
-| `Unknown` | `EnforcementUnconfirmed` | The policy engine has not reported on the current generation of the policy, or has reported "not enforced yet" for less than 2 minutes. Expected for some seconds after each change |
+| `Unknown` | `EnforcementUnconfirmed` | The engine has no report for the current policy generation or has reported "not enforced yet" for less than 2 minutes. A tenant that gains the Gateway claim after skipping a policy write also reports this until its next reconciliation |
 | `Unknown` | `GetFailed` | The controller could not read the policy, resolve the tenant's Gateway or verify its claim. The message gives the error |
 | `Unknown` | `ClaimedByAnotherTenant` | Another tenant has claimed the Gateway, so the state of its access policy says nothing about this tenant |
 | `False` | `NotEnforced` | The policy has not been enforced for 2 minutes, or the policy engine gave another reason, which the message repeats. Normal until the first model is published |

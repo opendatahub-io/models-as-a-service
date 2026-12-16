@@ -976,6 +976,7 @@ func (r *TenantReconciler) ensureGatewayManagementAuth(ctx context.Context, log 
 	authR := &MaaSAuthPolicyReconciler{
 		Client:                          r.Client,
 		apiReader:                       r.APIReader,
+		AITenantNamespace:               r.AITenantNamespace,
 		Scheme:                          r.Scheme,
 		InfraNamespace:                  r.appNamespaceForTenant(),
 		TenantNamespace:                 r.TenantNamespace,

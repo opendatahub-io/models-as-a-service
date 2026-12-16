@@ -1410,6 +1410,7 @@ func main() {
 		Scheme:                          mgr.GetScheme(),
 		ManifestPath:                    manifestPath,
 		AppNamespace:                    infraNamespace,
+		AITenantNamespace:               aitenantNamespace,
 		ControllerNamespace:             controllerNamespace,
 		TenantNamespace:                 maasSubscriptionNamespace,
 		GatewayName:                     gatewayName,

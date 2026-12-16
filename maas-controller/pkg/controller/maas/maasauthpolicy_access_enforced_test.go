@@ -718,6 +718,99 @@ func TestMaaSAuthPolicyReconciler_GatewayRefused(t *testing.T) {
 	}
 }
 
+func TestMaaSAuthPolicyReconciler_GatewayClaimTransferDuringWrite(t *testing.T) {
+	g := NewWithT(t)
+	policy := newActiveAccessPolicy(t, ownTenantNS)
+	tenant := &maasv1alpha1.AITenant{}
+	g.Expect(policy.Get(t.Context(), client.ObjectKey{Namespace: tenantreconcile.DefaultAITenantNamespace, Name: "shared"}, tenant)).To(Succeed())
+	tenant.Status.GatewayRef = ownGateway
+	g.Expect(policy.Update(t.Context(), tenant)).To(Succeed())
+	claim := gatewayClaim(tenant.Namespace, ownGateway, tenant.Name)
+	g.Expect(policy.Create(t.Context(), claim)).To(Succeed())
+	_, err := policy.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKey{Namespace: sharedTenantNS, Name: "one"}})
+	g.Expect(err).NotTo(HaveOccurred())
+	current, err := getGatewayPolicy(t.Context(), policy.Client, ownGatewayPolicy)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// The cache still names the former holder. By the time it reads the policy,
+	// the new holder has claimed the Gateway and installed its own callbacks.
+	claim.Annotations[aitenantNameAnnotation] = "own"
+	g.Expect(policy.Update(t.Context(), claim)).To(Succeed())
+	policy.reads = nil
+	regainClaim := false
+	policy.apiReader = fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, _ client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
+			return policy.List(ctx, objs, opts...)
+		},
+		Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			g.Expect(key.Name).To(Equal(gatewayClaimName(ownGateway)))
+			holder := "shared"
+			if len(policy.reads) == 0 || (regainClaim && len(policy.reads) >= 2) {
+				holder = "own"
+			}
+			claim, ok := obj.(*corev1.ConfigMap)
+			g.Expect(ok).To(BeTrue())
+			gatewayClaim(key.Namespace, ownGateway, holder).DeepCopyInto(claim)
+			return nil
+		},
+	}).Build()
+
+	_, err = policy.Reconcile(t.Context(), policy.req)
+
+	g.Expect(err).NotTo(HaveOccurred())
+	after, err := getGatewayPolicy(t.Context(), policy.Client, ownGatewayPolicy)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(after.GetResourceVersion()).To(Equal(current.GetResourceVersion()))
+	assertCondition(t, policy.status().Conditions, "AccessEnforced", metav1.ConditionUnknown, "ClaimedByAnotherTenant")
+	g.Expect(policy.mapGatewayClaimToMaaSAuthPolicies(t.Context(), claim)).To(HaveLen(4))
+
+	// Now the claim comes back between a skipped write and the readiness read.
+	// The previous holder's ready policy still cannot authorize cutover.
+	legacy := newPreexistingAuthPolicy("maas-auth-llm", "models", "llm", nil)
+	g.Expect(policy.Create(t.Context(), legacy)).To(Succeed())
+	g.Expect(policy.Create(t.Context(), newMaaSAPIEndpointSlice(policy.InfraNamespace, tenantreconcile.MaaSAPIServiceName("own"), true))).To(Succeed())
+	policy.reads = nil
+	regainClaim = true
+	result, err := policy.Reconcile(t.Context(), policy.req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(policy.Get(t.Context(), client.ObjectKeyFromObject(legacy), legacy)).To(Succeed())
+	g.Expect(result.RequeueAfter).To(Equal(pendingPollInterval))
+	assertCondition(t, policy.status().Conditions, "AccessEnforced", metav1.ConditionUnknown, "EnforcementUnconfirmed")
+}
+
+func TestMaaSAuthPolicyReconciler_ForeignClaimProtectsGateway(t *testing.T) {
+	g := NewWithT(t)
+	policy := newActiveAccessPolicy(t, ownTenantNS)
+	policy.AITenantNamespace = "infra"
+	g.Expect(policy.Create(t.Context(), gatewayClaim("infra", ownGateway, "shared"))).To(Succeed())
+	current, err := getGatewayPolicy(t.Context(), policy.Client, ownGatewayPolicy)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	// The former holder still sees a missing Gateway. Its stale cleanup must
+	// leave the current holder's AuthPolicy alone.
+	gateway := &gatewayapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: ownGateway.Name, Namespace: ownGateway.Namespace}}
+	g.Expect(policy.Delete(t.Context(), gateway)).To(Succeed())
+	_, err = policy.Reconcile(t.Context(), policy.req)
+	g.Expect(err).NotTo(HaveOccurred())
+	after, err := getGatewayPolicy(t.Context(), policy.Client, ownGatewayPolicy)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(after.GetResourceVersion()).To(Equal(current.GetResourceVersion()))
+
+	// Bootstrap must also respect the configured claim namespace.
+	g.Expect(policy.Create(t.Context(), gateway)).To(Succeed())
+	g.Expect(policy.Delete(t.Context(), after)).To(Succeed())
+	tenant := &maasv1alpha1.MaasTenantConfig{}
+	g.Expect(policy.Get(t.Context(), client.ObjectKey{Namespace: ownTenantNS, Name: maasv1alpha1.MaasTenantConfigInstanceName}, tenant)).To(Succeed())
+	r := &TenantReconciler{
+		Client: policy.Client, APIReader: policy.Client, AITenantNamespace: policy.AITenantNamespace,
+		GatewayNamespace: policy.GatewayNamespace, GatewayName: policy.GatewayName, TenantNamespace: policy.TenantNamespace,
+		TenantNamespaceDiscoveryEnabled: true,
+	}
+	g.Expect(r.ensureGatewayManagementAuth(t.Context(), ctrl.LoggerFrom(t.Context()), tenant)).To(Succeed())
+	_, err = getGatewayPolicy(t.Context(), policy.Client, ownGatewayPolicy)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+}
+
 func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksEveryPage(t *testing.T) {
 	g := NewWithT(t)
 	policy := newActiveAccessPolicy(t, ownTenantNS)
@@ -744,6 +837,46 @@ func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksEveryPage(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(found).To(BeTrue())
 	g.Expect(pages).To(Equal(2))
+}
+
+func TestMaaSAuthPolicyReconciler_LegacyCutoverRequiresClaim(t *testing.T) {
+	for _, tc := range []struct {
+		holder  string
+		readErr error
+		reason  string
+	}{
+		{holder: "own", reason: "Enforced"},
+		{holder: "shared", reason: "ClaimedByAnotherTenant"},
+		{holder: "own", readErr: errors.New("cannot read claim"), reason: "GetFailed"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			g := NewWithT(t)
+			policy := newActiveAccessPolicy(t, ownTenantNS)
+			legacy := newPreexistingAuthPolicy("maas-auth-llm", "models", "llm", nil)
+			g.Expect(policy.Create(t.Context(), legacy)).To(Succeed())
+			g.Expect(policy.Create(t.Context(), newMaaSAPIEndpointSlice(policy.InfraNamespace, tenantreconcile.MaaSAPIServiceName("own"), true))).To(Succeed())
+			g.Expect(policy.Create(t.Context(), gatewayClaim(tenantreconcile.DefaultAITenantNamespace, ownGateway, tc.holder))).To(Succeed())
+			policy.claimErr = tc.readErr
+
+			_, err := policy.Reconcile(t.Context(), policy.req)
+
+			if tc.readErr != nil {
+				g.Expect(err).To(MatchError(tc.readErr))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			status := policy.status()
+			g.Expect(status.Phase).To(Equal(maasv1alpha1.PhaseActive))
+			err = policy.Get(t.Context(), client.ObjectKeyFromObject(legacy), legacy)
+			if tc.reason == "Enforced" {
+				assertCondition(t, status.Conditions, "AccessEnforced", metav1.ConditionTrue, tc.reason)
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			} else {
+				assertCondition(t, status.Conditions, "AccessEnforced", metav1.ConditionUnknown, tc.reason)
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+		})
+	}
 }
 
 func TestMaaSAuthPolicyReconciler_GatewayClaimEvidence(t *testing.T) {
