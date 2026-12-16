@@ -58,6 +58,7 @@ from test_helper import (
     MAAS_API_DEPLOYMENT_NAMESPACE,
     MODEL_NAMESPACE,
     MODEL_REF,
+    RATE_LIMIT_ENFORCEMENT_TIMEOUT,
     TIMEOUT,
     TLS_VERIFY,
     _apply_cr,
@@ -1088,24 +1089,34 @@ class TestInferencePriority:
 
             rate_limited = None
             request_id = None
-            for _ in range(3):
-                rate_limited = _chat(
+            # Limitador can trail the TRLP status while it reloads the generated
+            # limits; probe for the observable data-plane 429 instead of trusting
+            # the Enforced condition immediately after the patch.
+            deadline = time.time() + RATE_LIMIT_ENFORCEMENT_TIMEOUT
+            while time.time() < deadline:
+                response = _chat(
                     pool_model["api_key"],
                     model_name=pool_model["model"],
                 )
-                if rate_limited.status_code == 429:
-                    request_id = _response_request_id(rate_limited)
+                if response.status_code == 429:
+                    rate_limited = response
+                    request_id = _response_request_id(response)
                     break
-            assert rate_limited is not None, "no inference response was returned"
-            if rate_limited.status_code != 429 and not _token_rate_limit_policy_enforced(
+                assert response.status_code == 200, (
+                    f"unexpected inference status while waiting for rate limit: "
+                    f"{response.status_code} {response.text[:200]!r}"
+                )
+                time.sleep(1)
+
+            if rate_limited is None and not _token_rate_limit_policy_enforced(
                 pool_model["llmis"]
             ):
                 pytest.skip(
                     f"Limitador is not enforcing TokenRateLimitPolicy maas-trlp-{pool_model['llmis']}"
                 )
-            assert rate_limited.status_code == 429, (
-                f"subscription never returned a local rate-limit 429: "
-                f"{rate_limited.status_code} {rate_limited.text[:200]!r}"
+            assert rate_limited is not None and rate_limited.status_code == 429, (
+                f"subscription never returned a local rate-limit 429 within "
+                f"{RATE_LIMIT_ENFORCEMENT_TIMEOUT}s"
             )
             assert rate_limited.headers.get(EPP_RESPONSE_HEADER) != "true", (
                 "rate-limited request reached the endpoint picker"
