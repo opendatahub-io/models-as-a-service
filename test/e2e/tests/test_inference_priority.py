@@ -373,6 +373,40 @@ def _wait_for_denied_usage_record(model, response_code, not_before):
     )
 
 
+def _wait_for_rate_limited_usage_record(model, subscription, not_before):
+    """Find a rate-limited record when the 429 omits its response request ID."""
+    def found():
+        records = _usage_log_records(
+            model=model, response_code=429, not_before=not_before
+        )
+        assert records, (
+            f"maas-usage-log has no rate-limit record for model {model}"
+        )
+        record = records[0].get("stream") or {}
+        assert record.get("request_id"), f"usage log has no request ID: {record}"
+        assert record.get("response_code") == "429", f"wrong response code: {record}"
+        assert record.get("response_type") == "rate_limit", (
+            f"wrong request outcome: {record}"
+        )
+        assert record.get("priority_class") == "critical", f"wrong priority class: {record}"
+        assert record.get("identity_resolution_outcome") == "subscription", (
+            f"wrong identity-resolution outcome: {record}"
+        )
+        assert record.get("fairness_id") == DEFAULT_AITENANT_NAME, (
+            f"wrong fairness ID: {record}"
+        )
+        assert (record.get("subscription") or "") == subscription, (
+            f"wrong subscription attribution: {record}"
+        )
+        return record
+
+    return wait_until(
+        found, USAGE_LOG_TIMEOUT,
+        f"maas-usage-log never exported a valid rate-limit record for {model}",
+        interval=5,
+    )
+
+
 def _wait_for_usage_log_record(
     request_id,
     *,
@@ -1088,7 +1122,7 @@ class TestInferencePriority:
             )
 
             rate_limited = None
-            request_id = None
+            probe_started_at = time.time()
             # Limitador can trail the TRLP status while it reloads the generated
             # limits; probe for the observable data-plane 429 instead of trusting
             # the Enforced condition immediately after the patch.
@@ -1100,7 +1134,6 @@ class TestInferencePriority:
                 )
                 if response.status_code == 429:
                     rate_limited = response
-                    request_id = _response_request_id(response)
                     break
                 assert response.status_code == 200, (
                     f"unexpected inference status while waiting for rate limit: "
@@ -1123,14 +1156,10 @@ class TestInferencePriority:
             )
 
             _require_usage_logs()
-            _wait_for_usage_log_record(
-                request_id,
-                priority_class="critical",
-                identity_resolution_outcome="subscription",
-                response_code=429,
-                response_type="rate_limit",
-                subscription=subscription,
-                fairness_id=DEFAULT_AITENANT_NAME,
+            # The local 429 does not echo Envoy's generated request ID; the
+            # access log captures it from the request side.
+            _wait_for_rate_limited_usage_record(
+                pool_model["model"], subscription, probe_started_at
             )
         finally:
             restore = [{"op": "replace", "path": "/spec/modelRefs/0/tokenRateLimits/0/limit", "value": 100000}]
