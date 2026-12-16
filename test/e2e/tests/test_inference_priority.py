@@ -556,7 +556,7 @@ def _epp_pods(llmis):
     return running
 
 
-def _epp_fairness_samples(llmis, token, pool):
+def _epp_fairness_samples(llmis, token, pool=None):
     samples = []
     for pod in _epp_pods(llmis):
         with _scrape_pod_metrics(MODEL_NAMESPACE, pod, token) as metrics:
@@ -564,7 +564,7 @@ def _epp_fairness_samples(llmis, token, pool):
                 if not line.startswith(f"{FAIRNESS_METRIC}{{"):
                     continue
                 labels = dict(_METRIC_LABEL_RE.findall(line.split("}", 1)[0]))
-                if labels.get("inference_pool") == pool:
+                if pool is None or labels.get("inference_pool") == pool:
                     value = float(line.split("}", 1)[1].strip().split()[0])
                     samples.append({**labels, "value": value})
     return samples
@@ -934,15 +934,33 @@ class TestInferencePriority:
         )
 
     def test_access_log_epp_and_limitador_metrics_agree(self, pool_model, epp_metrics_token):
+        # The pool fixture already sends one request, so a router that supports
+        # llm-d-router#3518 exposes the fairness counter before this test
+        # begins. Absence therefore identifies an old EPP image, not a cold
+        # metric registry.
+        baseline_all_samples = _epp_fairness_samples(
+            pool_model["llmis"], epp_metrics_token
+        )
+        # The pool fixture has already served a request, so a supported router
+        # exposes this counter even before the request made below.
+        if not baseline_all_samples:
+            pytest.skip(
+                f"Endpoint picker does not expose {FAIRNESS_METRIC}; the deployed "
+                "llm-d router predates llm-d-router#3518"
+            )
         _wait_for_token_rate_limit_policy(
             pool_model["llmis"],
             subscription_name=pool_model["subscription"],
         )
         limitador_enforced = _token_rate_limit_policy_enforced(pool_model["llmis"])
         limitador_source = _limitador_source() if limitador_enforced else None
-        baseline_samples = _epp_fairness_samples(
-            pool_model["llmis"], epp_metrics_token, pool_model["pool"]
-        )
+        # Keep capability detection separate from pool-label validation: an
+        # unsupported image has no samples at all, while a supported image with
+        # a wrong pool label must still fail the later assertions.
+        baseline_samples = [
+            sample for sample in baseline_all_samples
+            if sample.get("inference_pool") == pool_model["pool"]
+        ]
         baseline_counter = _epp_fairness_counter(baseline_samples, DEFAULT_AITENANT_NAME)
         if limitador_enforced:
             baseline_limitador_samples = _limitador_identity_samples(
