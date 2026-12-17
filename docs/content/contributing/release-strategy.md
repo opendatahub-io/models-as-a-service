@@ -4,23 +4,25 @@ Models-as-a-Service (MaaS) uses a **"release anytime"** strategy based on the St
 
 ## Bodies of Water
 
-The release flow moves code through four stages, each mapped to a branch and environment:
+The release flow moves code from `main` to the release branches through the stages below, each mapped to a branch and environment:
 
 | Body of Water | Branch | Repository | Purpose |
 |---|---|---|---|
 | **Stream** | `main` | `opendatahub-io/models-as-a-service` | Active development — all feature work lands here |
 | **Lake** | `stable` | `opendatahub-io/models-as-a-service` | Created from main — source for [upstream ODH](https://github.com/opendatahub-io/opendatahub-operator/blob/cd1a94b265255a80a127939fef901f2d630f7bc6/get_all_manifests.sh) builds |
 |  | `rhoai` | `opendatahub-io/models-as-a-service` | Created from stable — source for downstream RHOAI builds |
-| **Ocean** | `main` | `red-hat-data-services/models-as-a-service` | DevOps-owned — production RHOAI deliverables |
+| **Ocean** | `main` | `red-hat-data-services/models-as-a-service` | DevOps-owned — synced daily from upstream `rhoai`, entry point for gated promotion |
+|  | `stable` | `red-hat-data-services/models-as-a-service` | Gated by Promotion Gates — every component build must pass before code lands here |
+|  | `rhoai-3.7` | `red-hat-data-services/models-as-a-service` | Active release branch (from `releases.yaml`) — auto-merged from `stable` every 15 minutes |
 
 
 ## How Promotion Works
 
-Promotions between branches are automated via GitHub Actions workflows. The `main` → `stable` promotion creates a PR; the `stable` → `rhoai` promotion merges and pushes directly. Both fail on merge conflicts — conflicts must be resolved manually before re-running.
+Promotions between branches are automated. The ODH-side promotions run via GitHub Actions workflows in this repository; the downstream side is managed by the DevOps team's automation and Promotion Gates (described below). Promotions fail on merge conflicts — conflicts must be resolved manually before re-running.
 
 ### Stream to Lake (`main` → `stable`)
 
-- **Schedule:** Every Sunday at midnight UTC (also available on-demand)
+- **Schedule:** Sundays and Wednesdays at midnight UTC (also available on-demand)
 - **Workflow:** `promote-main-to-stable.yml`
 - Performs a dry-run merge to verify no conflicts exist
 - Creates a PR from `main` to `stable` listing all new commits
@@ -29,16 +31,30 @@ Promotions between branches are automated via GitHub Actions workflows. The `mai
 
 ### Lake to RHOAI (`stable` → `rhoai`)
 
-- **Schedule:** Nightly at 12am ET (also available on-demand)
+- **Schedule:** Daily at 05:00 UTC (also available on-demand)
 - **Workflow:** `promote-stable-to-rhoai.yml`
 - Merges `stable` into `rhoai` with a merge commit (`--no-ff`) and pushes directly as `odh-release-bot[bot]` — no PR, no re-validation
 - Commit history is preserved: every `stable` commit keeps its original SHA; no force-push
 - Does nothing when `rhoai` is already up to date
 - Fails and leaves `rhoai` untouched on merge conflicts, or if `rhoai` has workflow changes that are not in `stable` — resolve manually and re-run
 
-### RHOAI to Ocean (`rhoai` → downstream)
+### RHOAI to Ocean (`rhoai` → RHDS `main`)
 
-The sync from the `rhoai` branch to the downstream `red-hat-data-services/models-as-a-service` repository is managed by the DevOps team and is outside the scope of these workflows.
+- **Schedule:** Daily at 00:00 UTC
+- **Workflow:** [Upstream to Downstream Auto-Merge](https://github.com/red-hat-data-services/rhods-devops-infra/blob/main/.github/workflows/upstream-auto-merge.yaml) (DevOps-owned, lives in `rhods-devops-infra`)
+- Merges upstream `rhoai` into RHDS `main` — these are the "Merged upstream" commits on the downstream repo
+- Some paths are excluded from the sync (notably `.tekton/*`); downstream Tekton definitions are managed separately
+- Because `stable` is only refreshed from `main` on Sundays and Wednesdays, and `rhoai` from `stable` daily, a merge to upstream `main` typically appears in RHDS `main` 2–5 days later depending on where it falls in the schedule
+
+### Ocean to Release (RHDS `main` → `stable` → release branches)
+
+From RHDS `main` onward, promotion is managed centrally by **Promotion Gates (GAP)**:
+
+1. GAP opens a `main` → `stable` sync PR in the component repo (via the `rhods-devops-app` GitHub App) and groups all components under a Leader PR in the [gated-artifacts-promoter](https://github.com/red-hat-data-services/gated-artifacts-promoter) repository
+2. Every component's Konflux build (x86_64 and arm64, P01) must pass before the batch can merge — a single failing build holds the entire batch until it is fixed or retried green
+3. Once the batch passes, the sync PRs merge into RHDS `stable`, and the stable-release auto-merge (every 15 minutes) carries them to the active release branch (currently `rhoai-3.7`)
+
+For authoritative details, see the [Promotion Gates user guide](https://github.com/red-hat-data-services/gated-artifacts-promoter/blob/main/docs/promotion-gates-user-guide.md); for live batch status, see the [Promotion Gates dashboard](https://team-tracker.apps.int.spoke.prod.us-west-2.aws.paas.redhat.com/#/system-health/promotion-gates).
 
 ## Running a Promotion Manually
 
@@ -49,6 +65,16 @@ Both promotion workflows support `workflow_dispatch`, so they can be triggered o
 3. Click **Run workflow**
 
 This is useful when a fix needs to be fast-tracked without waiting for the next scheduled run.
+
+## When a Promotion Gate Build Fails
+
+If a MaaS component build fails during the gated promotion:
+
+- **Where it shows up:** a red `gated-artifacts-promoter` commit status on the sync PR, an auto-created Jira ticket in the RHAI project, a Slack notification in the team channel, and the failing batch on the [Promotion Gates dashboard](https://team-tracker.apps.int.spoke.prod.us-west-2.aws.paas.redhat.com/#/system-health/promotion-gates)
+- **Fix in ODH first:** the failing code should be fixed in this repository (upstream `main`), not patched downstream. Once the fix travels down to RHDS `main`, GAP picks it up automatically (the monitor re-checks builds every 30 minutes)
+- **Transient failures:** comment `/retest` on the sync PR to retrigger the build. GAP also auto-retries failed builds up to 5 times per revision — retry activity appears as `/retest` comments from `rhods-ci-bot` on the sync PR
+- **Escalation:** persistent infrastructure or Konflux-side failures (not code bugs) go to [#rhoai-devtestops-requests](https://redhat.enterprise.slack.com/archives/C07TF3MBMMW) (Promotion Gates request type) with the relevant PR and run links
+- Keep the auto-created Jira ticket open — GAP updates it automatically and resolves it when the build passes again
 
 ## Image Tags
 
