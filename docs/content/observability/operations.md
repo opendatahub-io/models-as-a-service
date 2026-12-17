@@ -265,7 +265,12 @@ curl -s -H "Authorization: Bearer $(oc whoami -t)" --get \
   jq '.data.result[] | {metric: .metric.__name__, series: .value[1]}'
 ```
 
-Watch: `authorized_hits_total{user!="",organization_id!="",tenant_name!="",tenant_namespace!="",subscription!=""}`, `authorized_calls_total{user!="",organization_id!="",tenant_name!="",tenant_namespace!="",subscription!=""}`, and `istio_request_duration_milliseconds_bucket{tenant_name!="",tenant_namespace!="",subscription!=""}`. Empty scope labels identify incomplete or unscopable series and must not be included in organization-specific claims.
+Watch bounded Prometheus series such as
+`authorized_hits_total{tenant_name!="",tenant_namespace!="",model!=""}`,
+`authorized_calls_total{tenant_name!="",tenant_namespace!=""}`, and
+`istio_request_duration_milliseconds_bucket{tenant_name!="",tenant_namespace!=""}`.
+User, subscription, organization, and cost-center claims must come from the
+structured Loki access logs instead.
 
 ### Regular Maintenance Tasks
 
@@ -284,27 +289,30 @@ Watch: `authorized_hits_total{user!="",organization_id!="",tenant_name!="",tenan
 | Feature | Blocker | Workaround |
 |---------|---------|------------|
 | **`model` label on `authorized_calls_total` / `limited_calls_total`** | Kuadrant wasm-shim doesn't pass `responseBodyJSON` context | Use `authorized_hits_total` for per-model breakdown |
-| **Input/output token split** | TokenRateLimitPolicy sends single `hits_addend` | Total tokens via `authorized_hits_total`; response body has `usage.prompt_tokens` and `usage.completion_tokens` but wasm-shim doesn't split |
-| **Input/output per user** | vLLM doesn't label with `user` | Total tokens per user via `authorized_hits_total{user!=""}`; vLLM prompt/gen metrics are per-model only |
+| **Input/output token split in Prometheus** | TokenRateLimitPolicy sends a single `hits_addend` | Use total tokens via `authorized_hits_total`; the OTel/Loki access-log path provides `tokens_prompt`, `tokens_completion`, and `tokens_total` |
+| **Input/output per user in Prometheus** | User identity is intentionally not a Prometheus label | Use the Loki Usage dashboard; vLLM prompt/gen metrics remain per-model |
 | **Rate-limited in Istio metrics** | WASM plugin `sendLocalReply()` short-circuits filter chain | Use `limited_calls_total` from Limitador (has correct labels) |
 | **Policy health metrics** | `kuadrant_policies_enforced`, `kuadrant_policies_total` not in RHCL 1.x | `limitador_up` and `datastore_partitioned` available now |
 | **maas-api metrics** | Requires HTTPS scrape + `/metrics` get RBAC | Use ServiceMonitor `maas-api-metrics` with bearer token; grant scrapers `nonResourceURLs: ["/metrics"]` get |
 | **PromQL `_total` suffix** | OTel prometheus receiver stores Limitador counters as `authorized_hits_total` (and the same for `authorized_calls` / `limited_calls`) | Query the `_total` names; Grafana panels that omit `_total` return no data |
-| **MaaS labels on `limited_calls_total`** | Limitador emits only `limitador_namespace` for this family | Use `authorized_hits_total` or `authorized_calls_total` for tenant/subscription/organization attribution |
+| **MaaS identity labels in Prometheus** | User, subscription, organization, and cost-center labels are intentionally removed | Use the OTel/Loki usage dashboards and their structured metadata |
 
 !!! note "Total vs Split"
-    Total token consumption per user **is available** via `authorized_hits_total{user!=""}`. Input/output split at gateway requires wasm-shim to send two counter updates.
+    Prometheus provides model-level total token consumption via
+    `authorized_hits_total`. The OTel/Loki access-log path provides
+    per-user/organization detail and split `tokens_prompt`,
+    `tokens_completion`, and `tokens_total` fields.
 
 ### Available Metrics
 
 | Feature | Metric | Label |
 |---------|--------|-------|
-| **Latency per subscription** | `istio_request_duration_milliseconds_bucket` | `subscription`, `tenant_namespace`, `tenant_name` |
-| **Tokens per user** | `authorized_hits_total` | `user`, `tenant_name`, `tenant_namespace`, `subscription` |
-| **Tokens per subscription** | `authorized_hits_total` | `subscription`, `tenant_namespace`, `tenant_name` |
-| **Tokens per model** | `authorized_hits_total` | `model` |
-| **Requests per user** | `authorized_calls_total` | `user` |
-| **Requests per subscription** | `authorized_calls_total` | `subscription` |
+| **Latency per tenant** | `istio_request_duration_milliseconds_bucket` | `tenant_namespace`, `tenant_name` |
+| **Tokens per user** | OTel/Loki access logs | `user_id`, `organization_id`, `subscription`, `model` |
+| **Tokens per subscription** | OTel/Loki access logs | `subscription`, `organization_id`, `tenant_name` |
+| **Tokens per model** | `authorized_hits_total` | `model`, `tenant_name`, `tenant_namespace` |
+| **Requests per user** | OTel/Loki access logs | `user_id`, `organization_id`, `subscription` |
+| **Requests per subscription** | OTel/Loki access logs | `subscription`, `organization_id`, `tenant_name` |
 | **Rate limited totals** | `limited_calls_total` | `limitador_namespace` only |
 
 ## Reporting Issues

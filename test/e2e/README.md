@@ -122,8 +122,9 @@ The fixture reuses the worker-tenant bootstrap with one simulator and creates it
 own tenant, gateway and two subscriptions. Both use `spec.organization.id`; one
 also has a conflicting deprecated `tokenMetadata.organizationId`. Three measured
 requests per subscription follow separately recorded warm-up attempts. The test
-checks source Limitador counters and their `organization_id` labels, and revokes
-keys and removes its resources on teardown. It does not require ACM or dashboards.
+checks model-scoped source Limitador counters and verifies that identity labels
+are absent from Prometheus, then revokes keys and removes its resources on
+teardown. It does not require ACM or dashboards.
 JSON evidence is written to `ARTIFACT_DIR/observability-identity-<suffix>/evidence.json`,
 including expected IDs, resource specifications, deployed images, request statuses
 and filtered before/after metric samples. Credentials and response bodies are not
@@ -134,9 +135,10 @@ To verify the collector-to-federation path as well, configure both
 `E2E_IDENTITY_COLLECTOR` and `E2E_IDENTITY_PROMETHEUS` as `namespace/service:port`.
 The first service must expose the collector's Prometheus exporter; the second
 must expose the Prometheus-compatible query API after the federation scrape's
-metric relabeling. The additional checks wait for usage counters to increase
-at both stages, verify that `organization_id` survives export, and require each
-scraped `grid_tenant_id` to equal that subscription's `spec.organization.id`.
+metric relabeling. The additional checks wait for model-scoped usage counters
+to increase at both stages and verify that identity labels remain absent from
+Prometheus. Loki attribution is covered by the usage-log dashboards and
+AI Grid/OATS contract.
 Export verification fails setup if only one endpoint is supplied. Optionally
 set `E2E_IDENTITY_TENANT_ID` to require the scraped samples to retain that
 internal ACM `tenant_id`, independently of the two organization UUIDs.

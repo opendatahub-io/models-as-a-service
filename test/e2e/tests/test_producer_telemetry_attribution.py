@@ -1,4 +1,4 @@
-"""Producer attribution E2E for MaaS Limitador telemetry."""
+"""Prometheus cardinality contract E2E for MaaS Limitador telemetry."""
 
 from __future__ import annotations
 
@@ -89,24 +89,19 @@ def _wait_for_telemetry_policy_labels(policy_name: str, timeout: int = 120) -> d
     while time.monotonic() < deadline:
         try:
             labels = _telemetry_policy_labels(policy_name)
-            if labels.get("tenant_name") and labels.get("subscription"):
+            if labels.get("tenant_name") and labels.get("model"):
                 return labels
-            last_error = f"producer scope labels are missing: {labels!r}"
+            last_error = f"bounded producer labels are missing: {labels!r}"
         except AssertionError as error:
             last_error = str(error)
         time.sleep(3)
     pytest.fail(last_error)
 
 
-def _wait_for_telemetry_policy_user(policy_name: str, timeout: int = 120) -> None:
-    labels = _wait_for_telemetry_policy_labels(policy_name)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if labels.get("user") == "auth.identity.userid":
-            return
-        labels = _telemetry_policy_labels(policy_name)
-        time.sleep(3)
-    pytest.fail(f"user label is missing or invalid: {labels.get('user')!r}")
+def _assert_prometheus_label_contract(labels: dict[str, str]) -> None:
+    assert labels.get("model"), f"model label is missing: {labels!r}"
+    for forbidden in ("user", "subscription", "organization_id", "cost_center"):
+        assert forbidden not in labels, f"{forbidden} must remain Loki-only: {labels!r}"
 
 
 def _apply_governance(
@@ -218,21 +213,18 @@ def _limitador_metric_labels() -> list[dict[str, str]]:
 def _has_scoped_series(
     series: list[dict[str, str]],
     expected: dict[str, str],
-    *,
-    require_user: bool = False,
 ) -> bool:
     for labels in series:
         if not all(labels.get(key) == value for key, value in expected.items()):
             continue
-        if require_user and labels.get("user", "") == "":
+        if not labels.get("model"):
             continue
         return True
     return False
 
 
 def _wait_for_scoped_series(
-    expected_a: dict[str, str],
-    expected_b: dict[str, str],
+    expected_shared: dict[str, str],
     expected_unrelated: dict[str, str],
     timeout: int = 180,
 ) -> list[dict[str, str]]:
@@ -241,15 +233,14 @@ def _wait_for_scoped_series(
     while time.monotonic() < deadline:
         series = _limitador_metric_labels()
         if (
-            _has_scoped_series(series, expected_a, require_user=True)
-            and _has_scoped_series(series, expected_b, require_user=True)
+            _has_scoped_series(series, expected_shared)
             and _has_scoped_series(series, expected_unrelated)
         ):
             return series
         time.sleep(5)
     pytest.fail(
         "Expected scoped authorized_hits series did not appear; "
-        f"expected A={expected_a}, B={expected_b}, unrelated={expected_unrelated}, "
+        f"expected shared={expected_shared}, unrelated={expected_unrelated}, "
         f"observed={series}"
     )
 
@@ -280,7 +271,6 @@ def test_limitador_series_are_producer_scoped_and_isolated() -> None:
         )
         _apply_governance(unrelated, {subscription_unrelated: organization_unrelated})
 
-        _wait_for_telemetry_policy_user(f"maas-telemetry-{shared.tenant_name}")
         shared_policy = _telemetry_policy_labels(
             f"maas-telemetry-{shared.tenant_name}"
         )
@@ -288,8 +278,11 @@ def test_limitador_series_are_producer_scoped_and_isolated() -> None:
             f"maas-telemetry-{unrelated.tenant_name}"
         )
 
-        assert "cluster_id" not in shared_policy
-        assert "cluster_id" not in unrelated_policy
+        for policy in (shared_policy, unrelated_policy):
+            assert "cluster_id" not in policy
+            _assert_prometheus_label_contract(
+                {key: str(value) for key, value in policy.items()}
+            )
 
         token = _get_cluster_token()
         with activate_worker_tenant(shared):
@@ -333,35 +326,28 @@ def test_limitador_series_are_producer_scoped_and_isolated() -> None:
             )
             assert response_unrelated.status_code == 200, response_unrelated.text[:500]
 
-        expected_a = {
+        expected_shared = {
             "tenant_name": shared.tenant_name,
             "tenant_namespace": shared.tenant_namespace,
-            "subscription": subscription_a,
-            "organization_id": organization_a,
         }
-        expected_b = expected_a | {"subscription": subscription_b, "organization_id": organization_b}
         expected_unrelated = {
             "tenant_name": unrelated.tenant_name,
             "tenant_namespace": unrelated.tenant_namespace,
-            "subscription": subscription_unrelated,
-            "organization_id": organization_unrelated,
         }
 
         series = _wait_for_scoped_series(
-            expected_a, expected_b, expected_unrelated
+            expected_shared, expected_unrelated
         )
 
         for labels in series:
-            assert labels.get("organization_id") != "forged-org"
-            assert labels.get("subscription") != "forged-subscription"
-            organization_id = labels.get("organization_id", "")
-            if organization_id in {organization_a, organization_b}:
+            tenant_name = labels.get("tenant_name", "")
+            if tenant_name in {shared.tenant_name, unrelated.tenant_name}:
+                _assert_prometheus_label_contract(labels)
+            if tenant_name == shared.tenant_name:
                 assert labels.get("tenant_name") == shared.tenant_name
-                assert labels.get("organization_id") != "forged-org"
                 assert labels.get("tenant_namespace") == shared.tenant_namespace
                 assert "subscription_namespace" not in labels
-                assert labels.get("user", "") != ""
-            elif organization_id == organization_unrelated:
+            elif tenant_name == unrelated.tenant_name:
                 assert labels.get("tenant_name") == unrelated.tenant_name
                 assert labels.get("tenant_namespace") == unrelated.tenant_namespace
                 assert "subscription_namespace" not in labels

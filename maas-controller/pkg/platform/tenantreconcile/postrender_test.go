@@ -41,28 +41,26 @@ func TestBuildTelemetryLabels(t *testing.T) {
 			expectedLabels: map[string]any{
 				"tenant_name":                 `"models-as-a-service"`,
 				"tenant_namespace":            `"models-as-a-service"`,
-				"subscription":                "auth.identity.selected_subscription",
-				"cost_center":                 `has(auth.identity.subscription_info.costCenter) ? auth.identity.subscription_info.costCenter : ""`,
 				"priority_class":              telemetryPriorityClassCEL,
 				"identity_resolution_outcome": telemetryIdentityResolutionCEL,
-				"organization_id":             `has(auth.identity.subscription_info.organizationId) ? auth.identity.subscription_info.organizationId : ""`,
 				"model":                       "responseBodyJSON(\"/model\")",
 			},
-			absentKeys: []string{"user", "group", "subscription_namespace"},
+			absentKeys: []string{
+				"user", "group", "subscription", "organization_id", "cost_center",
+				"subscription_namespace",
+			},
 		},
 		{
-			name: "captureGroup true emits groups_str path",
+			name: "legacy captureGroup true does not emit a group metric dimension",
 			config: &maasv1alpha1.TenantTelemetryConfig{
 				Metrics: &maasv1alpha1.TenantMetricsConfig{
 					CaptureGroup: boolPtr(true),
 				},
 			},
-			expectedLabels: map[string]any{
-				"group": "auth.identity.groups_str",
-			},
+			absentKeys: []string{"group"},
 		},
 		{
-			name: "captureGroup false omits group label",
+			name: "legacy captureGroup false omits group label",
 			config: &maasv1alpha1.TenantTelemetryConfig{
 				Metrics: &maasv1alpha1.TenantMetricsConfig{
 					CaptureGroup: boolPtr(false),
@@ -71,18 +69,16 @@ func TestBuildTelemetryLabels(t *testing.T) {
 			absentKeys: []string{"group"},
 		},
 		{
-			name: "captureUser true emits userid path",
+			name: "legacy captureUser true does not emit a user metric dimension",
 			config: &maasv1alpha1.TenantTelemetryConfig{
 				Metrics: &maasv1alpha1.TenantMetricsConfig{
 					CaptureUser: boolPtr(true),
 				},
 			},
-			expectedLabels: map[string]any{
-				"user": "auth.identity.userid",
-			},
+			absentKeys: []string{"user"},
 		},
 		{
-			name: "captureOrganization false omits organization_id",
+			name: "legacy captureOrganization false omits organization_id",
 			config: &maasv1alpha1.TenantTelemetryConfig{
 				Metrics: &maasv1alpha1.TenantMetricsConfig{
 					CaptureOrganization: boolPtr(false),
@@ -112,21 +108,19 @@ func TestBuildTelemetryLabels(t *testing.T) {
 			expectedLabels: map[string]any{
 				"tenant_name":                 `"models-as-a-service"`,
 				"tenant_namespace":            `"models-as-a-service"`,
-				"subscription":                "auth.identity.selected_subscription",
-				"cost_center":                 `has(auth.identity.subscription_info.costCenter) ? auth.identity.subscription_info.costCenter : ""`,
 				"priority_class":              telemetryPriorityClassCEL,
 				"identity_resolution_outcome": telemetryIdentityResolutionCEL,
-				"organization_id":             `has(auth.identity.subscription_info.organizationId) ? auth.identity.subscription_info.organizationId : ""`,
-				"user":                        "auth.identity.userid",
-				"group":                       "auth.identity.groups_str",
 				"model":                       "responseBodyJSON(\"/model\")",
+			},
+			absentKeys: []string{
+				"user", "group", "subscription", "organization_id", "cost_center",
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			labels := buildTelemetryLabels(logr.Discard(), tt.config, telemetryTenant)
+			labels := buildTelemetryLabels(tt.config, telemetryTenant)
 
 			for k, v := range tt.expectedLabels {
 				assert.Equal(t, v, labels[k], "label %q", k)
@@ -165,7 +159,6 @@ func TestConfigureTelemetryPolicyResourcesIncludesProducerScope(t *testing.T) {
 	require.True(t, found)
 	assert.Equal(t, `"redteam"`, labels["tenant_name"])
 	assert.Equal(t, `"ai-tenant-redteam"`, labels["tenant_namespace"])
-	assert.Equal(t, "auth.identity.selected_subscription", labels["subscription"])
 	assert.Equal(
 		t,
 		telemetryPriorityClassCEL,
@@ -176,8 +169,11 @@ func TestConfigureTelemetryPolicyResourcesIncludesProducerScope(t *testing.T) {
 		telemetryIdentityResolutionCEL,
 		labels["identity_resolution_outcome"],
 	)
+	assert.Equal(t, `responseBodyJSON("/model")`, labels["model"])
+	for _, label := range []string{"user", "group", "subscription", "organization_id", "cost_center"} {
+		assert.NotContains(t, labels, label)
+	}
 	assert.NotContains(t, labels, "subscription_namespace")
-	assert.Contains(t, labels, "organization_id")
 }
 
 func TestBuildIstioTelemetryTagOverridesIncludesProducerScope(t *testing.T) {
@@ -188,7 +184,7 @@ func TestBuildIstioTelemetryTagOverridesIncludesProducerScope(t *testing.T) {
 			Labels:    map[string]string{LabelTenantName: "redteam"},
 		},
 	}
-	overrides := buildIstioTelemetryTagOverrides(tenant, nil)
+	overrides := buildIstioTelemetryTagOverrides(tenant)
 	assert.Equal(t, map[string]any{
 		"operation": "UPSERT",
 		"value":     `"redteam"`,
@@ -197,29 +193,12 @@ func TestBuildIstioTelemetryTagOverridesIncludesProducerScope(t *testing.T) {
 		"operation": "UPSERT",
 		"value":     `"ai-tenant-redteam"`,
 	}, overrides["tenant_namespace"])
-	assert.Equal(t, map[string]any{
-		"operation": "UPSERT",
-		"value":     `request.headers["x-maas-subscription"]`,
-	}, overrides["subscription"])
-	assert.NotContains(t, overrides, "subscription_namespace")
-	assert.Equal(t, map[string]any{
-		"operation": "UPSERT",
-		"value":     `request.headers["x-maas-organization-id"]`,
-	}, overrides["organization_id"])
-	assert.NotContains(t, overrides, "user")
-
-	overrides = buildIstioTelemetryTagOverrides(tenant, &maasv1alpha1.TenantTelemetryConfig{
-		Metrics: &maasv1alpha1.TenantMetricsConfig{CaptureUser: boolPtr(true)},
-	})
-	assert.NotContains(t, overrides, "user")
-
-	overrides = buildIstioTelemetryTagOverrides(tenant, &maasv1alpha1.TenantTelemetryConfig{
-		Metrics: &maasv1alpha1.TenantMetricsConfig{CaptureOrganization: boolPtr(false)},
-	})
+	assert.NotContains(t, overrides, "subscription")
 	assert.NotContains(t, overrides, "organization_id")
-
-	overrides = buildIstioTelemetryTagOverrides(tenant, nil)
+	assert.NotContains(t, overrides, "cost_center")
 	assert.NotContains(t, overrides, "user")
+	assert.NotContains(t, overrides, "group")
+	assert.NotContains(t, overrides, "subscription_namespace")
 }
 
 func TestConfigurePayloadProcessingHPA(t *testing.T) {

@@ -881,9 +881,10 @@ sequenceDiagram
     Note over Gateway,User: Continue inference only if required checks pass<br/>Authentication, quota or check errors must not silently pass
 ```
 
-Judge usage remains visible under its subscription and subject to its configured limits. Excluding those metrics from
-customer chargeback is an accounting choice, not a gateway bypass. No requirement for unlimited judge quota or disabled
-usage accounting was settled in the discussion. The deliberate 3.6 tradeoff is manual credential issuance,
+Judge usage remains visible under its subscription and subject to its configured limits. Excluding that usage from
+customer chargeback is an accounting choice, not a gateway bypass. Prometheus retains bounded operational dimensions;
+subscription and identity attribution is available in structured access logs. No requirement for unlimited judge quota or
+disabled usage accounting was settled in the discussion. The deliberate 3.6 tradeoff is manual credential issuance,
 distribution and renewal in exchange for reusing the existing authorization path and reducing new policy testing.
 NeMo configuration is Kubernetes-API-based in this scope, not a new UI flow.
 

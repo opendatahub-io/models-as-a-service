@@ -267,9 +267,9 @@ Keep no other RateLimitPolicy on the batch route: with two on one route, Kuadran
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| captureOrganization | bool | No | `true` | Add an "organization" dimension to telemetry metrics |
-| captureUser | bool | No | `false` | Add a "user" dimension containing the authenticated user ID. May have privacy implications; ensure compliance before enabling. |
-| captureGroup | bool | No | `false` | Add a "group" dimension to telemetry metrics |
+| captureOrganization | bool | No | `true` | Legacy compatibility field; organization identity is retained in usage logs, not Prometheus metrics |
+| captureUser | bool | No | `false` | Legacy compatibility field; user identity is retained in usage logs, not Prometheus metrics |
+| captureGroup | bool | No | `false` | Legacy compatibility field; group identity is not emitted as a Prometheus metric dimension |
 | captureModelUsage | bool | No | `true` | Capture per-model usage metrics |
 
 ### TenantLogsConfig

@@ -189,8 +189,8 @@ func TestBatchCreationRequestWithModelHeaderKeepsModelIdentity(t *testing.T) {
 // A request the limit counts must find everything its rate-limit request reads, or the
 // gateway lets it through uncounted: Kuadrant's rate-limit service fails open by default.
 // That is the counter and, because Kuadrant adds them to every rate-limit request, the
-// labels of the tenant TelemetryPolicy. The gateway's CEL fails on a missing map key, in
-// has() too unless it is the last key, as cel-go does here.
+// bounded labels of the tenant TelemetryPolicy. The gateway's CEL fails on a missing
+// map key, in has() too unless it is the last key, as cel-go does here.
 func TestBatchCreationLimitResolvesOnBatchIdentity(t *testing.T) {
 	// given
 	expressions := map[string]string{"counter": celBatchCreationCounter}
@@ -240,8 +240,8 @@ func TestBatchCreationLimitResolvesOnBatchIdentity(t *testing.T) {
 	}
 }
 
-// allTelemetryLabels returns the labels of the TelemetryPolicy the tenant reconcile
-// renders with every optional metric dimension turned on.
+// allTelemetryLabels returns the bounded labels of the TelemetryPolicy the tenant
+// reconcile renders when legacy metric compatibility toggles are enabled.
 func allTelemetryLabels(t *testing.T) map[string]string {
 	t.Helper()
 	tenant := &maasv1alpha1.MaasTenantConfig{

@@ -87,7 +87,7 @@ If you read older notes about a “string trick” solely for TRLP group matchin
 
 - Controller-generated AuthPolicies generally **do not** inject most identity headers (`X-MaaS-Username`, `X-MaaS-Group`, `X-MaaS-Key-Id`) upstream to model pods, to reduce leakage via logs or misconfigured proxies.
 
-For **API keys**, AuthPolicy injects **`X-MaaS-Subscription`** only when validation returns a nonempty bound subscription. For **user tokens**, AuthPolicy preserves a client-supplied subscription header and uses it for subscription selection; it does not inject another copy. A user-token request without that header does not gain one during authentication, so telemetry that reads the header may have an empty subscription label.
+For **API keys**, AuthPolicy injects **`X-MaaS-Subscription`** only when validation returns a nonempty bound subscription. For **user tokens**, AuthPolicy preserves a client-supplied subscription header and uses it for subscription selection; it does not inject another copy. A user-token request without that header does not gain one during authentication. The header remains available to policy and structured access-log processing; it is not emitted as a Prometheus label.
 
 AuthPolicy always sets organization scope and the llm-d flow-control headers, replacing any client-supplied values. Organization comes from the subscription selected by maas-api; an empty value identifies unresolved scope rather than trusting client input:
 

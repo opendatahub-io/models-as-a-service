@@ -382,23 +382,32 @@ spec:
                         type: boolean
                     type: object
                   metrics:
-                    description: TenantMetricsConfig defines optional metric dimensions.
+                    description: TenantMetricsConfig defines optional bounded metric
+                      dimensions.
                     properties:
                       captureGroup:
                         default: false
+                        description: |-
+                          Legacy compatibility field: group identity is not emitted as a
+                          Prometheus metric dimension. The field remains accepted for backwards
+                          compatibility.
                         type: boolean
                       captureModelUsage:
                         default: true
                         type: boolean
                       captureOrganization:
                         default: true
+                        description: |-
+                          Legacy compatibility field: organization identity is retained in usage
+                          logs, not Prometheus metrics. The field remains accepted for backwards
+                          compatibility.
                         type: boolean
                       captureUser:
                         default: false
                         description: |-
-                          CaptureUser adds a "user" dimension to telemetry metrics containing
-                          the authenticated user ID. Defaults to false. Enabling this may
-                          have GDPR / privacy implications — ensure compliance before use.
+                          Legacy compatibility field: user identity is retained in usage logs, not
+                          Prometheus metrics. The field remains accepted for backwards
+                          compatibility.
                         type: boolean
                     type: object
                 type: object

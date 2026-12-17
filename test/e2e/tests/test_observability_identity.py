@@ -1,4 +1,4 @@
-"""Opt-in reproduction of organization attribution through the MaaS gateway.
+"""Opt-in verification of the Prometheus/Loki observability boundary.
 
 Requires tenant discovery, a simulator-capable MaaS deployment, and Limitador
 telemetry. Enable with E2E_OBSERVABILITY_IDENTITY=true. Evidence is written under
@@ -23,6 +23,7 @@ from multitenancy_helpers import (
     response_summary,
     wait_for_gateway_authpolicy_ready,
 )
+from test_inference_priority import _require_usage_logs, _usage_log_records
 from worker_tenant_fixtures import (
     activate_worker_tenant,
     bootstrap_worker_tenant,
@@ -47,16 +48,6 @@ REQUESTS_PER_SUBSCRIPTION = 3
 METRICS_TIMEOUT = 60
 _SAMPLE = re.compile(r"^(authorized_(?:hits|calls)(?:_total)?)\{(.*)\}\s+(\S+)")
 _LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
-_EVIDENCE_LABELS = {
-    "subscription",
-    "organization_id",
-    "model",
-    "limitador_namespace",
-    "grid_tenant_id",
-    "tenant_id",
-}
-
-
 # Shared with test_echo_auth_leak.py, which also redacts stderr before raising.
 _oc_json = helper._oc_json
 
@@ -114,21 +105,14 @@ def _metrics_response(source, endpoint="/metrics"):
     return result.stdout
 
 
-def _source_metrics(source, subscriptions):
+def _source_metrics(source):
     samples = []
     for line in _metrics_response(source).splitlines():
         match = _SAMPLE.match(line)
         if not match:
             continue
-        labels = {
-            key: json.loads(f'"{value}"')
-            for key, value in _LABEL.findall(match[2])
-            if key in _EVIDENCE_LABELS
-        }
-        if labels.get("subscription") in subscriptions:
-            samples.append(
-                {"metric": match[1], "labels": labels, "value": float(match[3])}
-            )
+        labels = {key: json.loads(f'"{value}"') for key, value in _LABEL.findall(match[2])}
+        samples.append({"metric": match[1], "labels": labels, "value": float(match[3])})
     return {"observed_at": time.time(), "samples": samples}
 
 
@@ -153,11 +137,9 @@ def _exported_sources():
     return sources
 
 
-def _scraped_metrics(source, subscriptions):
-    names = "|".join(re.escape(name) for name in subscriptions)
+def _scraped_metrics(source):
     query = (
-        f'{{__name__=~"authorized_(hits|calls)(_total)?",subscription=~{json.dumps(names)}'
-        + "}"
+        '{__name__=~"authorized_(hits|calls)(_total)?",model!=""}'
     )
     response = json.loads(
         _metrics_response(
@@ -174,7 +156,7 @@ def _scraped_metrics(source, subscriptions):
                 "labels": {
                     key: value
                     for key, value in item["metric"].items()
-                    if key in _EVIDENCE_LABELS
+                    if key not in {"__name__"}
                 },
                 "value": float(item["value"][1]),
             }
@@ -183,19 +165,18 @@ def _scraped_metrics(source, subscriptions):
     }
 
 
-def _export_snapshot(sources, subscriptions):
+def _export_snapshot(sources):
     return {
-        "collector": _source_metrics(sources["collector"], subscriptions),
-        "scrape": _scraped_metrics(sources["scrape"], subscriptions),
+        "collector": _source_metrics(sources["collector"]),
+        "scrape": _scraped_metrics(sources["scrape"]),
     }
 
 
-def _hits(snapshot, subscription):
+def _hits(snapshot):
     return sum(
         sample["value"]
         for sample in snapshot["samples"]
         if sample["metric"] in {"authorized_hits", "authorized_hits_total"}
-        and sample["labels"]["subscription"] == subscription
     )
 
 
@@ -287,6 +268,10 @@ def organization_case():
                         "captureModelUsage": True,
                         "captureUser": False,
                         "captureGroup": False,
+                    },
+                    "logs": {
+                        "captureUser": True,
+                        "captureOrganization": True,
                     },
                 }
             )
@@ -441,11 +426,10 @@ def organization_case():
                 _write_evidence(evidence, directory)
 
 
-def test_subscription_organization_identity(organization_case):
-    """Two keys on one gateway/model meter usage under their stable organization IDs."""
+def test_prometheus_omits_identity_dimensions(organization_case):
+    """Prometheus keeps model metrics while identity attribution remains in Loki."""
     context, keys, evidence, directory = organization_case
     source = evidence["metrics_source"]
-    expected = evidence["expected_organizations"]
 
     def inference(api_key, *, subscription, phase):
         response = helper._inference(
@@ -484,21 +468,20 @@ def test_subscription_organization_identity(organization_case):
         # Require metered warm-up traffic before recording the measured baseline.
         deadline = time.monotonic() + 90
         while True:
-            evidence["before"] = _source_metrics(source, expected)
-            missing = [
-                name for name in expected if _hits(evidence["before"], name) <= 0
-            ]
-            if not missing:
+            evidence["before"] = _source_metrics(source)
+            if _hits(evidence["before"]) > 0:
                 break
             assert time.monotonic() < deadline, (
-                f"No metered warm-up requests for subscriptions: {missing}"
+                "No metered warm-up requests were observed"
             )
-            for name in missing:
+            for name in keys:
                 inference(keys[name], subscription=name, phase="warmup")
             time.sleep(2)
         exported = evidence.get("exported_metrics")
         if exported:
-            exported["before"] = _export_snapshot(exported["sources"], expected)
+            exported["before"] = _export_snapshot(exported["sources"])
+        _require_usage_logs()
+        loki_not_before = int(time.time())
         for name, key in keys.items():
             for _ in range(REQUESTS_PER_SUBSCRIPTION):
                 response = inference(key, subscription=name, phase="measured")
@@ -507,38 +490,30 @@ def test_subscription_organization_identity(organization_case):
                 )
         deadline = time.monotonic() + METRICS_TIMEOUT
         while True:
-            evidence["after"] = _source_metrics(source, expected)
+            evidence["after"] = _source_metrics(source)
             _write_evidence(evidence, directory)
-            if all(
-                _hits(evidence["after"], name) > _hits(evidence["before"], name)
-                for name in expected
-            ):
+            if _hits(evidence["after"]) > _hits(evidence["before"]):
                 break
             assert time.monotonic() < deadline, (
-                "Limitador authorized_hits did not increase for both subscriptions"
+                "Limitador authorized_hits did not increase"
             )
             time.sleep(2)
-        for name, organization_id in expected.items():
-            samples = [
-                sample
-                for sample in evidence["after"]["samples"]
-                if sample["labels"]["subscription"] == name
-            ]
-            assert samples, f"No source metrics found for {name}"
-            observed = {sample["labels"].get("organization_id") for sample in samples}
-            assert observed == {organization_id}, (
-                f"{name}: expected spec.organization.id={organization_id}, observed organization_id={observed}"
-            )
+        for sample in evidence["after"]["samples"]:
+            labels = sample["labels"]
+            if sample["metric"] in {"authorized_hits", "authorized_hits_total"}:
+                assert labels.get("model"), f"model label is missing: {labels}"
+            for forbidden in ("user", "subscription", "organization_id", "cost_center"):
+                assert forbidden not in labels, (
+                    f"{forbidden} must remain Loki-only: {labels}"
+                )
         if exported:
             deadline = time.monotonic() + 120
             while True:
-                exported["after"] = _export_snapshot(exported["sources"], expected)
+                exported["after"] = _export_snapshot(exported["sources"])
                 _write_evidence(evidence, directory)
                 if all(
-                    _hits(exported["after"][stage], name)
-                    > _hits(exported["before"][stage], name)
+                    _hits(exported["after"][stage]) > _hits(exported["before"][stage])
                     for stage in ("collector", "scrape")
-                    for name in expected
                 ):
                     break
                 assert time.monotonic() < deadline, (
@@ -548,19 +523,24 @@ def test_subscription_organization_identity(organization_case):
             for stage, snapshot in exported["after"].items():
                 for sample in snapshot["samples"]:
                     labels = sample["labels"]
-                    organization_id = expected[labels["subscription"]]
-                    assert labels.get("organization_id") == organization_id, (
-                        f"{stage}: organization_id was lost or changed: {labels}"
-                    )
-                    if stage == "scrape":
-                        assert labels.get("grid_tenant_id") == organization_id, (
-                            f"Scraped grid_tenant_id does not match spec.organization.id: {labels}"
+                    if sample["metric"] in {"authorized_hits", "authorized_hits_total"}:
+                        assert labels.get("model"), (
+                            f"{stage}: model label is missing: {labels}"
                         )
-                        if exported["expected_tenant_id"] is not None:
-                            assert (
-                                labels.get("tenant_id")
-                                == exported["expected_tenant_id"]
-                            ), f"ACM tenant_id was lost or changed: {labels}"
+                    for forbidden in (
+                        "user",
+                        "subscription",
+                        "organization_id",
+                        "cost_center",
+                    ):
+                        assert forbidden not in labels, (
+                            f"{stage}: {forbidden} must remain Loki-only: {labels}"
+                        )
+        evidence["loki"] = _wait_for_loki_identity_records(
+            context,
+            evidence["expected_organizations"],
+            loki_not_before,
+        )
         evidence["outcome"] = "passed"
     except Exception as exc:
         evidence["outcome"] = "failed"
@@ -568,3 +548,57 @@ def test_subscription_organization_identity(organization_case):
         raise
     finally:
         _write_evidence(evidence, directory)
+
+
+def _wait_for_loki_identity_records(context, expected_organizations, not_before):
+    """Wait for measured records and verify identity and split token fields."""
+    deadline = time.monotonic() + METRICS_TIMEOUT
+    model_name = f"e2e/{context.model_ref}"
+    while True:
+        observed = {}
+        missing = []
+        for subscription, organization_id in expected_organizations.items():
+            records = _usage_log_records(
+                response_code=200,
+                subscription=subscription,
+                organization_id=organization_id,
+                not_before=not_before,
+            )
+            if not records:
+                missing.append(subscription)
+                continue
+            observed[subscription] = records[-1].get("stream") or {}
+        if not missing:
+            for subscription, organization_id in expected_organizations.items():
+                record = observed[subscription]
+                assert record.get("model") == model_name, (
+                    f"wrong model attribution for {subscription}: {record}"
+                )
+                assert record.get("subscription") == subscription, (
+                    f"wrong subscription attribution: {record}"
+                )
+                assert record.get("organization_id") == organization_id, (
+                    f"wrong organization attribution: {record}"
+                )
+                assert record.get("user_id") not in (None, "", "-"), (
+                    f"user identity was not preserved in Loki: {record}"
+                )
+                assert record.get("key_name") == subscription, (
+                    f"API key name was not preserved in Loki: {record}"
+                )
+                for field in (
+                    "tokens_total",
+                    "tokens_prompt",
+                    "tokens_completion",
+                    "tokens_cached",
+                ):
+                    value = record.get(field)
+                    assert value not in (None, "", "-"), (
+                        f"{field} was not preserved in Loki: {record}"
+                    )
+                    assert value.isdigit(), f"{field} is not numeric: {record}"
+            return observed
+        assert time.monotonic() < deadline, (
+            f"Loki usage records were not exported for subscriptions: {missing}"
+        )
+        time.sleep(2)

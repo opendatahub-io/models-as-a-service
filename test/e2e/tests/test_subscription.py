@@ -837,8 +837,8 @@ def _trlp_actions_per_action_set(plugin_config, model_ref):
     return counts
 
 
-def _limitador_authorized_hits(subscription_name):
-    """Sum Limitador's authorized_hits for a subscription, or skip when they are not observable."""
+def _limitador_authorized_hits():
+    """Sum Limitador's model-level authorized_hits, or skip when unavailable."""
     result = subprocess.run(["oc", "get", "limitador", "-A", "-o", "json"], capture_output=True, text=True)
     if result.returncode != 0 or not json.loads(result.stdout).get("items"):
         pytest.skip(f"Limitador CR not readable: {result.stderr.strip()}")
@@ -851,10 +851,13 @@ def _limitador_authorized_hits(subscription_name):
     if metrics.returncode != 0:
         pytest.skip(f"Limitador metrics not reachable: {metrics.stderr.strip()}")
 
-    hits = [line for line in metrics.stdout.splitlines() if line.startswith("authorized_hits{")]
-    if not any('subscription="' in line for line in hits):
-        pytest.skip("authorized_hits carry no subscription label (maas-telemetry TelemetryPolicy not deployed)")
-    return sum(float(line.rsplit(" ", 1)[1]) for line in hits if f'subscription="{subscription_name}"' in line)
+    hits = [
+        line for line in metrics.stdout.splitlines()
+        if line.startswith("authorized_hits{") and 'model="' in line
+    ]
+    if not hits:
+        pytest.skip("authorized_hits carry no model label (maas-telemetry TelemetryPolicy not deployed)")
+    return sum(float(line.rsplit(" ", 1)[1]) for line in hits)
 
 
 class TestUnlimitedSubscription:
@@ -984,7 +987,7 @@ class TestUnlimitedSubscription:
     @pytest.mark.serial
     def test_unlimited_usage_is_metered(self, mixed_model):
         _, keys = mixed_model
-        before = _limitador_authorized_hits(self.UNLIMITED_SUB)
+        before = _limitador_authorized_hits()
 
         r = _poll_status(keys[self.UNLIMITED_SUB], 200, path=UNCONFIGURED_MODEL_PATH, timeout=90)
         log.info("unlimited inference -> %s", r.status_code)
@@ -993,7 +996,7 @@ class TestUnlimitedSubscription:
         after = before
         while after <= before and time.time() < deadline:
             time.sleep(3)
-            after = _limitador_authorized_hits(self.UNLIMITED_SUB)
+            after = _limitador_authorized_hits()
         assert after > before, f"authorized_hits for {self.UNLIMITED_SUB} did not grow: {before} -> {after}"
 
 

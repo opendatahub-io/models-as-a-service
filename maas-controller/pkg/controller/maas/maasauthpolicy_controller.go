@@ -1521,10 +1521,10 @@ allow {
 					// fetch. With a client-sent x-gateway-model-name the identity filter
 					// runs and this entry stays out of its way.
 					//
-					// userid is the counter. The other properties are the ones the tenant
-					// TelemetryPolicy labels read: Kuadrant evaluates those labels with
-					// every rate-limit request, and one that cannot be resolved drops the
-					// limit for that request. No subscription is selected on a batch path.
+					// userid is the counter. The other properties support the bounded
+					// TelemetryPolicy labels: Kuadrant evaluates those labels with every
+					// rate-limit request, and one that cannot be resolved drops the limit
+					// for that request. No subscription is selected on a batch path.
 					//
 					// It has a priority of its own because Authorino cancels the other
 					// response items of a priority when one of them fails.

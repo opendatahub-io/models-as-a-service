@@ -185,19 +185,25 @@ type TenantTelemetryConfig struct {
 	Logs *TenantLogsConfig `json:"logs,omitempty"`
 }
 
-// TenantMetricsConfig defines optional metric dimensions.
+// TenantMetricsConfig defines optional bounded metric dimensions.
 type TenantMetricsConfig struct {
+	// Legacy compatibility field: organization identity is retained in usage
+	// logs, not Prometheus metrics. The field remains accepted for backwards
+	// compatibility.
 	// +kubebuilder:default=true
 	// +kubebuilder:validation:Optional
 	CaptureOrganization *bool `json:"captureOrganization,omitempty"`
 
-	// CaptureUser adds a "user" dimension to telemetry metrics containing
-	// the authenticated user ID. Defaults to false. Enabling this may
-	// have GDPR / privacy implications — ensure compliance before use.
+	// Legacy compatibility field: user identity is retained in usage logs, not
+	// Prometheus metrics. The field remains accepted for backwards
+	// compatibility.
 	// +kubebuilder:default=false
 	// +kubebuilder:validation:Optional
 	CaptureUser *bool `json:"captureUser,omitempty"`
 
+	// Legacy compatibility field: group identity is not emitted as a
+	// Prometheus metric dimension. The field remains accepted for backwards
+	// compatibility.
 	// +kubebuilder:default=false
 	// +kubebuilder:validation:Optional
 	CaptureGroup *bool `json:"captureGroup,omitempty"`
