@@ -1,0 +1,22 @@
+# Build artifacts
+manager
+bin/
+dist/
+*.o
+*.a
+*.so
+
+# Testing
+coverage.out
+*.test
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db

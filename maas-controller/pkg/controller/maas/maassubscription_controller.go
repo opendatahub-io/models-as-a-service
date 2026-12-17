@@ -188,9 +188,15 @@ var errNoTokenBudget = errors.New("model reference sets neither tokenRateLimits 
 // The CRD makes unlimited and tokenRateLimits mutually exclusive. Should a
 // reference bypass that validation, the declared limits win as the
 // restrictive choice.
-func modelRefTokenRates(mRef maasv1alpha1.ModelSubscriptionRef) (rates []any, unlimited bool, err error) {
+//
+// Request-only subscriptions (RequestRateLimits > 0, TokenRateLimits == 0)
+// are allowed: they get unlimited tokens but still count requests via RLP.
+func modelRefTokenRates(mRef maasv1alpha1.ModelSubscriptionRef, requestOnly bool) (rates []any, unlimited bool, err error) {
 	if len(mRef.TokenRateLimits) == 0 {
 		if mRef.Unlimited {
+			return nil, true, nil
+		}
+		if requestOnly {
 			return nil, true, nil
 		}
 		return nil, false, errNoTokenBudget
@@ -650,6 +656,9 @@ func (r *MaaSSubscriptionReconciler) reconcileTokenRateLimitPolicies(ctx context
 		if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name, false); err != nil {
 			return err
 		}
+		if err := r.reconcileRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name, false); err != nil {
+			return err
+		}
 		// The enforced policy on a shared route may belong to a sibling
 		// modelref (oldest wins); rebuild the siblings so they pick up this
 		// subscription's changes too.
@@ -710,6 +719,9 @@ func (r *MaaSSubscriptionReconciler) reconcileSiblingTRLPsForModel(ctx context.C
 		// the reconcile so it retries with the existing policies intact.
 		if err := r.reconcileTRLPForModel(ctx, log, modelNamespace, sibling.Name, true); err != nil {
 			return fmt.Errorf("failed to reconcile sibling TokenRateLimitPolicy for model %s/%s: %w", modelNamespace, sibling.Name, err)
+		}
+		if err := r.reconcileRLPForModel(ctx, log, modelNamespace, sibling.Name, true); err != nil {
+			return fmt.Errorf("failed to reconcile sibling RateLimitPolicy for model %s/%s: %w", modelNamespace, sibling.Name, err)
 		}
 	}
 	return nil
@@ -871,8 +883,21 @@ func (r *MaaSSubscriptionReconciler) reconcileTRLPForModel(ctx context.Context, 
 	// route match) grows with the number of distinct rate sets, not with the number of
 	// subscriptions behind them (RHOAIENG-95277) — except a mixed legacy/short group of the
 	// same rate splits into two limits because the counter expressions differ. See
-	// buildGroupedLimits.
-	limitsMap, subNames := buildGroupedLimits(subs)
+	// buildGroupedLimits. Request-only subscriptions are included in TRLP predicates to bypass
+	// gateway-default-deny, while their request counting is enforced by the RLP.
+	requestOnlySubs := requestOnlySubsForModelRef(allSubs, modelNamespace, modelName)
+	var requestOnlyNames []string
+	for _, sub := range requestOnlySubs {
+		for _, mRef := range sub.Spec.ModelRefs {
+			if mRef.Namespace == modelNamespace && mRef.Name == modelName {
+				requestOnlyNames = append(requestOnlyNames, fmt.Sprintf("%s/%s@%s/%s", sub.Namespace, sub.Name, mRef.Namespace, mRef.Name))
+				break
+			}
+		}
+	}
+	sort.Strings(requestOnlyNames)
+
+	limitsMap, subNames := buildGroupedLimits(subs, requestOnlyNames)
 
 	// Build the aggregated TokenRateLimitPolicy (one per model, covering all subscriptions)
 	// policyName already declared during early opt-out check
@@ -963,6 +988,28 @@ func sortedUniqueSubNames(infos []subInfo) []string {
 	return names
 }
 
+// requestOnlySubsForModelRef extracts subscriptions that have RequestRateLimits
+// but NO TokenRateLimits for the specified model. These subscriptions should
+// have predicates in the grouped TRLP (bypassing gateway-default-deny) and be
+// routed to the tokens-unlimited counter, while their request counting is
+// enforced by the RLP.
+func requestOnlySubsForModelRef(subs []maasv1alpha1.MaaSSubscription, modelNamespace, modelName string) []maasv1alpha1.MaaSSubscription {
+	var requestOnlySubs []maasv1alpha1.MaaSSubscription
+	for _, sub := range subs {
+		for _, mRef := range sub.Spec.ModelRefs {
+			if mRef.Namespace != modelNamespace || mRef.Name != modelName {
+				continue
+			}
+			// Request-only: has RequestRateLimits but NO TokenRateLimits
+			if len(mRef.RequestRateLimits) > 0 && len(mRef.TokenRateLimits) == 0 {
+				requestOnlySubs = append(requestOnlySubs, sub)
+			}
+			break
+		}
+	}
+	return requestOnlySubs
+}
+
 // subInfosForModelRef turns the subscriptions referencing one modelref into
 // the (subscription, modelref) pairs the TRLP builder groups by rate set.
 // Subscriptions with an invalid token budget are skipped so they cannot
@@ -974,7 +1021,8 @@ func subInfosForModelRef(log logr.Logger, subs []maasv1alpha1.MaaSSubscription, 
 			if mRef.Namespace != modelNamespace || mRef.Name != modelName {
 				continue
 			}
-			rates, unlimited, err := modelRefTokenRates(mRef)
+   hasRequestLimits := len(mRef.RequestRateLimits) > 0
+			rates, unlimited, err := modelRefTokenRates(mRef, hasRequestLimits)
 			if err != nil {
 				log.Error(err, "Skipping subscription with invalid token budget - fix the spec to include it in TRLP",
 					"subscription", sub.Name, "model", modelNamespace+"/"+modelName)
@@ -1411,6 +1459,10 @@ func (r *MaaSSubscriptionReconciler) handleDeletion(ctx context.Context, log log
 			log.Info("Rebuilding TokenRateLimitPolicy without deleted subscription", "model", modelRef.Namespace+"/"+modelRef.Name, "subscription", subscription.Name)
 			if err := r.reconcileTRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name, false); err != nil {
 				log.Error(err, "failed to reconcile TokenRateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
+				return ctrl.Result{}, err
+			}
+			if err := r.reconcileRLPForModel(ctx, log, modelRef.Namespace, modelRef.Name, false); err != nil {
+				log.Error(err, "failed to reconcile RateLimitPolicy during deletion, will retry", "model", modelRef.Namespace+"/"+modelRef.Name)
 				return ctrl.Result{}, err
 			}
 			// The deleted subscription also contributed limits to the sibling
