@@ -486,7 +486,7 @@ The controller accepts the following command-line flags:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--metrics-bind-address` | `:8443` | The address the metrics endpoint binds to. |
-| `--metrics-secure` | `true` | Serve metrics over HTTPS with authn/authz. Set `false` for non-OpenShift/xKS. |
+| `--metrics-secure` | `true` | Serve metrics over HTTPS with authn/authz. Kept `true` on all platforms: on xKS the certificate comes from cert-manager instead of service-ca. |
 | `--health-probe-bind-address` | `:8081` | The address the probe endpoint binds to. |
 | `--leader-elect` | `false` | Enable leader election for controller manager. |
 | `--gateway-name` | `maas-default-gateway` | The name of the Gateway resource to use for model HTTPRoutes. |

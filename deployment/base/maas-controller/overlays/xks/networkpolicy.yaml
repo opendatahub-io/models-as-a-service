@@ -1,0 +1,21 @@
+# Ingress isolation for the maas-controller pods on xKS: kubelet health
+# probes (8081) and API-server webhook calls (9443). Neither peer is a
+# namespaced pod, so the policy restricts the ports, not the source. Metrics
+# stay network-closed; add an ingress rule for TCP 8443 if scraping is
+# needed (see README.md).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: maas-controller-xks-ingress
+spec:
+  podSelector:
+    matchLabels:
+      control-plane: maas-controller
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8081
+        - protocol: TCP
+          port: 9443
