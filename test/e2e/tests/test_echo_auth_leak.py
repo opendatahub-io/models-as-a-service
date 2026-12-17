@@ -67,7 +67,7 @@ from test_helper import (
 # MaaSAuthPolicy regenerates the shared gateway AuthPolicy.
 # full_suite: off the smoke/group-test path (restarts a shared pod); still runs
 # in the regular serial pass.
-pytestmark = [pytest.mark.xdist_group("echo_auth_leak"), pytest.mark.serial, pytest.mark.full_suite]
+pytestmark = [pytest.mark.xdist_group("echo_auth_leak"), pytest.mark.serial, pytest.mark.full_suite, pytest.mark.smoke]
 
 log = logging.getLogger(__name__)
 

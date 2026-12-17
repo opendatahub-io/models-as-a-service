@@ -67,6 +67,7 @@ pytestmark = [
     pytest.mark.legacy_ipp_pass2b,
     pytest.mark.serial,
     pytest.mark.xdist_group("tenant_ipp_legacy"),
+    pytest.mark.smoke,
 ]
 
 GATEWAY_PROPAGATION_RETRIES = 6

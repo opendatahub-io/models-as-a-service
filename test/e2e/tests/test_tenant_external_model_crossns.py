@@ -60,7 +60,7 @@ from test_helper import _delete_cr, _get_cr
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("tenant_ipp_ext_crossns")
+pytestmark = [pytest.mark.xdist_group("tenant_ipp_ext_crossns"), pytest.mark.smoke]
 
 # Failure text expected when a cross-namespace reference is not authorized.
 GRANT_FAILURE_PATTERN = r"grant|authoriz|not allowed|permission|forbidden|reference"

@@ -31,7 +31,7 @@ from test_helper import (
     _wait_for_subscription_trlp_status,
 )
 
-pytestmark = pytest.mark.xdist_group("tenant_iso_sub")
+pytestmark = [pytest.mark.xdist_group("tenant_iso_sub"), pytest.mark.smoke]
 
 # Tenant subscription isolation tests are enabled by default (Phase 1 implementation)
 

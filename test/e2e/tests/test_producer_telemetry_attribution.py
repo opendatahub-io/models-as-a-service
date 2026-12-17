@@ -39,6 +39,7 @@ pytestmark = [
     pytest.mark.full_suite,
     pytest.mark.serial,
     pytest.mark.xdist_group("producer_telemetry"),
+    pytest.mark.smoke,
 ]
 
 _LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"])*)"')
