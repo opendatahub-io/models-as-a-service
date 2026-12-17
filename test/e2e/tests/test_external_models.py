@@ -294,6 +294,7 @@ def _check_external_endpoint_reachable():
 pytestmark = [
     pytest.mark.legacy_ipp,
     pytest.mark.xdist_group("legacy_ipp_external_models"),
+    pytest.mark.smoke,
 ]
 
 
