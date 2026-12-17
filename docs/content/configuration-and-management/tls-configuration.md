@@ -124,6 +124,9 @@ Client → Gateway (TLS termination) → [DestinationRule] → maas-api:8443 (TL
 
 ## ExternalModel TLS Origination
 
+!!! note "Legacy API"
+    This section applies to the deprecated `maas.opendatahub.io/v1alpha1` ExternalModel. For the current `inference.opendatahub.io/v1alpha1` ExternalModel, ai-gateway-controller always uses TLS; see [External Model Setup — Provider endpoint options](../install/external-model-setup.md#provider-endpoint-options).
+
 By default, the ExternalModel reconciler enables TLS origination for external provider endpoints. The Istio sidecar performs the TLS handshake with the provider, and a DestinationRule with `tls.mode: SIMPLE` is created.
 
 To disable TLS origination for an ExternalModel (e.g., for internal non-TLS endpoints), set the `maas.opendatahub.io/tls` annotation to `"false"`:

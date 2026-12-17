@@ -11,11 +11,15 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/authpolicy"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/constant"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/logger"
+	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/middleware"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/models"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/subscription"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/token"
@@ -94,16 +98,78 @@ func setupTestRouter(lister subscription.Lister) *gin.Engine {
 }
 
 func setupTestRouterWithMetrics(lister subscription.Lister, metrics subscription.MetricsRecorder) *gin.Engine {
+	return setupTestRouterWithLogger(lister, nil, metrics)
+}
+
+func setupTestRouterWithLogger(lister subscription.Lister, log *logger.Logger, metrics subscription.MetricsRecorder) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
+	router.Use(middleware.RequestID())
 
-	log := logger.New(false)
+	if log == nil {
+		log = logger.New(false)
+	}
 	selector := subscription.NewSelector(log, lister, nil, nil)
 	handler := subscription.NewHandler(log, selector, metrics)
 	tokenHandler := token.NewHandler(log, "tenant")
 
 	router.POST("/subscriptions/select", tokenHandler.RejectTrustedIdentityHeaders(), handler.SelectSubscription)
 	return router
+}
+
+func TestHandler_SelectSubscription_NotFoundIncludesRequestID(t *testing.T) {
+	observedCore, observedLogs := observer.New(zapcore.DebugLevel)
+	log := logger.New(true)
+	log.SugaredLogger = zap.New(observedCore).Sugar()
+	router := setupTestRouterWithLogger(&mockLister{}, log, nil)
+
+	body, err := json.Marshal(subscription.SelectRequest{
+		Groups:   []string{"other-group"},
+		Username: "alice",
+	})
+	require.NoError(t, err)
+	request := httptest.NewRequest(http.MethodPost, "/subscriptions/select", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Request-ID", "gateway-request-not-found")
+	recorder := httptest.NewRecorder()
+
+	router.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response subscription.SelectResponse
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.Equal(t, "not_found", response.Error)
+
+	matchingLogs := observedLogs.FilterMessage("No subscription found for user").All()
+	require.NotEmpty(t, matchingLogs, "not_found selection was not logged")
+	fields := matchingLogs[0].ContextMap()
+	assert.Equal(t, "gateway-request-not-found", fields["request_id"])
+}
+
+func TestHandler_SelectSubscription_DoesNotLogUnvalidatedRequestID(t *testing.T) {
+	observedCore, observedLogs := observer.New(zapcore.DebugLevel)
+	log := logger.New(true)
+	log.SugaredLogger = zap.New(observedCore).Sugar()
+	router := setupTestRouterWithLogger(&mockLister{}, log, nil)
+
+	body, err := json.Marshal(subscription.SelectRequest{
+		Groups:   []string{"other-group"},
+		Username: "alice",
+	})
+	require.NoError(t, err)
+	request := httptest.NewRequest(http.MethodPost, "/subscriptions/select", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Request-ID", "bad request id")
+	recorder := httptest.NewRecorder()
+
+	router.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	matchingLogs := observedLogs.FilterMessage("No subscription found for user").All()
+	require.NotEmpty(t, matchingLogs, "not_found selection was not logged")
+	fields := matchingLogs[0].ContextMap()
+	assert.NotEqual(t, "bad request id", fields["request_id"])
+	assert.Equal(t, recorder.Header().Get("X-Request-ID"), fields["request_id"])
 }
 
 func TestHandler_SelectSubscription_Success(t *testing.T) {
@@ -165,6 +231,7 @@ func TestHandler_SelectSubscription_Success(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodPost, "/subscriptions/select", bytes.NewBuffer(jsonBody))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Request-ID", "gateway-request-123")
 			w := httptest.NewRecorder()
 
 			router.ServeHTTP(w, req)
@@ -186,9 +253,35 @@ func TestHandler_SelectSubscription_Success(t *testing.T) {
 				if response.OrganizationID != tt.expectedOrgID {
 					t.Errorf("expected orgID %q, got %q", tt.expectedOrgID, response.OrganizationID)
 				}
+				if response.PriorityClass != subscription.InferencePriorityClassCritical {
+					t.Errorf("expected critical priority class, got %q", response.PriorityClass)
+				}
+				if response.IdentityResolutionOutcome != subscription.IdentityResolutionOutcomeSubscription {
+					t.Errorf("expected subscription identity outcome, got %q", response.IdentityResolutionOutcome)
+				}
+				var gatewayResponse map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &gatewayResponse); err != nil {
+					t.Fatalf("failed to unmarshal gateway response: %v", err)
+				}
+				if _, ok := gatewayResponse["requestId"]; ok {
+					t.Error("gateway response must not cache the callback request ID")
+				}
 			}
 		})
 	}
+}
+
+func TestHandler_SelectSubscription_RejectsRequestIDBodyField(t *testing.T) {
+	router := setupTestRouter(&mockLister{})
+	body := `{"username":"alice","requestID":"gateway-request-123"}`
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/subscriptions/select", bytes.NewBufferString(body)))
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response subscription.SelectResponse
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.Equal(t, "bad_request", response.Error)
+	assert.Contains(t, response.Message, "invalid request body")
 }
 
 func TestHandler_SelectSubscription_GatewayResponseOmitsUnreadFields(t *testing.T) {

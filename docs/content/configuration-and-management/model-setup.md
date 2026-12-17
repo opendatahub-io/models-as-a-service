@@ -70,17 +70,17 @@ External models route traffic to providers outside the cluster (OpenAI, Anthropi
 
 ### How It Works
 
-1. **Define ExternalModel CR** - Specify provider, endpoint, credentials, and target model
+1. **Define ExternalProvider + ExternalModel CRs** - Specify provider type, endpoint, credentials, and target model
 2. **Register with MaaSModelRef** - Reference the ExternalModel by name
-3. **Controller creates routing** - Service, ServiceEntry, DestinationRule, HTTPRoute (owned by ExternalModel CR)
+3. **ai-gateway-controller creates routing** - HTTPRoute, Service, ServiceEntry, and DestinationRule
 4. **Apply policies** - MaaSAuthPolicy and MaaSSubscription work the same as on-cluster models
-5. **Traffic flows** - Requests route through the gateway → Inference Payload Processor (IPP) injects provider API key → external provider
+5. **Traffic flows** - Requests route through the gateway → Praxis selects the provider, injects credentials, and rewrites the request → external provider
 
-The **Inference Payload Processor** (ext-proc) handles provider-specific authentication and request/response translation.
+**Praxis** handles provider-specific authentication and request/response translation.
 
 ### Setup
 
-For complete setup including IPP deployment, provider credentials, and examples, see [External Model Setup (Tech Preview)](../install/external-model-setup.md).
+For complete setup including provider credentials and examples, see [External Model Setup (Tech Preview)](../install/external-model-setup.md).
 
 ---
 
@@ -91,7 +91,7 @@ For complete setup including IPP deployment, provider credentials, and examples,
 **LLMInferenceService with MaaS gateway:**
 
 ```yaml
-apiVersion: serving.kserve.io/v1alpha1
+apiVersion: serving.kserve.io/v1alpha2
 kind: LLMInferenceService
 metadata:
   name: qwen3-model

@@ -1,5 +1,8 @@
 # ExternalModel RBAC: Service Creation Failures
 
+!!! note "Legacy API"
+    This page applies to the deprecated `maas.opendatahub.io/v1alpha1` ExternalModel managed by maas-controller. The current `inference.opendatahub.io/v1alpha1` ExternalModel is managed by ai-gateway-controller, which has its own RBAC. See [External Model Setup](../install/external-model-setup.md).
+
 ## Symptoms
 
 ExternalModel-backed MaaSModelRef objects remain `Pending` with backend-not-ready status. The `external-model-reconciler` logs show:

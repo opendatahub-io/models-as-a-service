@@ -78,6 +78,7 @@ WASMPLUGIN_PREFIX = "extensions.istio.io/wasmplugin/"
 ROUTER = "envoy.filters.http.router"
 COMPRESSOR = "envoy.filters.http.compressor"
 DECOMPRESSOR = "envoy.filters.http.decompressor"
+IDENTITY_CAPTURE = "envoy.filters.http.header_to_metadata.identity"
 MODEL_HEADER = "x-gateway-model-name"
 # Set by the endpoint picker on responses it processed (Gateway API Inference Extension,
 # response header handling; upstream calls it a debugging aid, llm-d's own tests rely on
@@ -189,13 +190,17 @@ def _assert_chain(pod: str, listener: str, filters: list[dict]):
     names = [f.get("name") for f in filters]
     for name in (IPP_PRE, IPP, EPP, ROUTER):
         assert names.count(name) == 1, f"{pod} {listener}: {name} x{names.count(name)} in {names}"
+    assert names.count(IDENTITY_CAPTURE) == 1, (
+        f"{pod} {listener}: {IDENTITY_CAPTURE} x{names.count(IDENTITY_CAPTURE)} in {names}"
+    )
     _assert_content_encoding(pod, listener, names)
-    order = [names.index(IPP_PRE), names.index(IPP), names.index(EPP), names.index(ROUTER)]
+    order = [names.index(IPP_PRE), names.index(IDENTITY_CAPTURE), names.index(IPP), names.index(EPP), names.index(ROUTER)]
     auth = _auth_index(names)
     if auth >= 0:
         order.insert(1, auth)
     assert order == sorted(order), (
-        f"{pod} {listener}: expected ipp-pre -> auth -> ipp -> {EPP} -> router, got {names}"
+        f"{pod} {listener}: expected ipp-pre -> auth -> {IDENTITY_CAPTURE} -> ipp -> "
+        f"{EPP} -> router, got {names}"
     )
     epp = next(f for f in filters if f.get("name") == EPP)
     assert epp.get("typed_config") == ISTIO_EPP_TYPED_CONFIG, (
@@ -210,13 +215,17 @@ def _assert_praxis_chain(pod: str, listener: str, filters: list[dict]):
     names = [f.get("name") for f in filters]
     for name in (IPP_PRE, IPP, EPP, ROUTER):
         assert names.count(name) == 1, f"{pod} {listener}: {name} x{names.count(name)} in {names}"
+    assert names.count(IDENTITY_CAPTURE) == 1, (
+        f"{pod} {listener}: {IDENTITY_CAPTURE} x{names.count(IDENTITY_CAPTURE)} in {names}"
+    )
     _assert_content_encoding(pod, listener, names)
-    order = [names.index(IPP_PRE), names.index(IPP), names.index(EPP), names.index(ROUTER)]
+    order = [names.index(IPP_PRE), names.index(IDENTITY_CAPTURE), names.index(IPP), names.index(EPP), names.index(ROUTER)]
     auth = _auth_index(names)
     if auth >= 0:
         order.insert(1, auth)
     assert order == sorted(order), (
-        f"{pod} {listener}: expected ipp-pre -> auth -> ipp -> {EPP} -> router, got {names}"
+        f"{pod} {listener}: expected ipp-pre -> auth -> {IDENTITY_CAPTURE} -> ipp -> "
+        f"{EPP} -> router, got {names}"
     )
 
 

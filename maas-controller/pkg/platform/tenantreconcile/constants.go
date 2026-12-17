@@ -274,6 +274,7 @@ const (
 	ConditionDependenciesAvailable      = "DependenciesAvailable"
 	ConditionMaaSPrerequisitesAvailable = "MaaSPrerequisitesAvailable"
 	ConditionDeploymentsAvailable       = "DeploymentsAvailable"
+	ConditionUsageLogsAvailable         = "UsageLogsAvailable"
 	ConditionTypeDegraded               = "Degraded"
 	ReadyConditionType                  = "Ready"
 
