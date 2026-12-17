@@ -41,7 +41,7 @@ Promotions between branches are automated. The ODH-side promotions run via GitHu
 ### RHOAI to Ocean (`rhoai` → RHDS `main`)
 
 - **Schedule:** Daily at 00:00 UTC
-- **Workflow:** [Upstream to Downstream Auto-Merge](https://github.com/red-hat-data-services/rhods-devops-infra/blob/main/.github/workflows/upstream-auto-merge.yaml) (DevOps-owned, lives in `rhods-devops-infra`)
+- **Workflow:** Upstream to Downstream Auto-Merge (DevOps-owned)
 - Merges upstream `rhoai` into RHDS `main` — these are the "Merged upstream" commits on the downstream repo
 - Some paths are excluded from the sync (notably `.tekton/*`); downstream Tekton definitions are managed separately
 - Because `stable` is only refreshed from `main` on Sundays and Wednesdays, and `rhoai` from `stable` daily, a merge to upstream `main` typically appears in RHDS `main` 2–5 days later depending on where it falls in the schedule
@@ -50,11 +50,11 @@ Promotions between branches are automated. The ODH-side promotions run via GitHu
 
 From RHDS `main` onward, promotion is managed centrally by **Promotion Gates (GAP)**:
 
-1. GAP opens a `main` → `stable` sync PR in the component repo (via the `rhods-devops-app` GitHub App) and groups all components under a Leader PR in the [gated-artifacts-promoter](https://github.com/red-hat-data-services/gated-artifacts-promoter) repository
+1. GAP opens a `main` → `stable` sync PR in the component repo (via a DevOps automation bot) and groups all components under a single Leader PR
 2. Every component's Konflux build (x86_64 and arm64, P01) must pass before the batch can merge — a single failing build holds the entire batch until it is fixed or retried green
 3. Once the batch passes, the sync PRs merge into RHDS `stable`, and the stable-release auto-merge (every 15 minutes) carries them to the active release branch (currently `rhoai-3.7`)
 
-For authoritative details, see the [Promotion Gates user guide](https://github.com/red-hat-data-services/gated-artifacts-promoter/blob/main/docs/promotion-gates-user-guide.md); for live batch status, see the [Promotion Gates dashboard](https://team-tracker.apps.int.spoke.prod.us-west-2.aws.paas.redhat.com/#/system-health/promotion-gates).
+For authoritative details, see the internal Promotion Gates user guide; for live batch status, see the Promotion Gates dashboard (internal Org Pulse).
 
 ## Running a Promotion Manually
 
@@ -70,10 +70,10 @@ This is useful when a fix needs to be fast-tracked without waiting for the next 
 
 If a MaaS component build fails during the gated promotion:
 
-- **Where it shows up:** a red `gated-artifacts-promoter` commit status on the sync PR, an auto-created Jira ticket in the RHAI project, a Slack notification in the team channel, and the failing batch on the [Promotion Gates dashboard](https://team-tracker.apps.int.spoke.prod.us-west-2.aws.paas.redhat.com/#/system-health/promotion-gates)
+- **Where it shows up:** a red GAP commit status on the sync PR, an auto-created Jira ticket in the RHAI project, a Slack notification in the team channel, and the failing batch on the Promotion Gates dashboard
 - **Fix in ODH first:** the failing code should be fixed in this repository (upstream `main`), not patched downstream. Once the fix travels down to RHDS `main`, GAP picks it up automatically (the monitor re-checks builds every 30 minutes)
 - **Transient failures:** comment `/retest` on the sync PR to retrigger the build. GAP also auto-retries failed builds up to 5 times per revision — retry activity appears as `/retest` comments from `rhods-ci-bot` on the sync PR
-- **Escalation:** persistent infrastructure or Konflux-side failures (not code bugs) go to [#rhoai-devtestops-requests](https://redhat.enterprise.slack.com/archives/C07TF3MBMMW) (Promotion Gates request type) with the relevant PR and run links
+- **Escalation:** persistent infrastructure or Konflux-side failures (not code bugs) go to the #rhoai-devtestops-requests Slack channel (Promotion Gates request type) with the relevant PR and run links
 - Keep the auto-created Jira ticket open — GAP updates it automatically and resolves it when the build passes again
 
 ## Image Tags
