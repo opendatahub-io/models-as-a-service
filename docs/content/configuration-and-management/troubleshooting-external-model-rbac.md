@@ -1,7 +1,7 @@
 # ExternalModel RBAC: Service Creation Failures
 
-!!! note "Applies to the deprecated kind only"
-    This page covers existing `maas.opendatahub.io` ExternalModels, which maas-controller reconciles. RHOAI 3.6 rejects new ones, and ai-gateway-controller reconciles the current `inference.opendatahub.io` kind: see the [ExternalModel reference](../reference/crds/external-model.md#deprecated-maasopendatahubio-externalmodel).
+!!! note "Legacy API"
+    This page applies to the deprecated `maas.opendatahub.io/v1alpha1` ExternalModel managed by maas-controller. The current `inference.opendatahub.io/v1alpha1` ExternalModel is managed by ai-gateway-controller, which has its own RBAC. See [External Model Setup](../install/external-model-setup.md).
 
 ## Symptoms
 

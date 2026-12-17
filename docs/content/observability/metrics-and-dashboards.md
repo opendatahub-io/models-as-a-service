@@ -6,8 +6,8 @@
 
 | Metric | Type | Labels | Use For |
 |--------|------|--------|---------|
-| `authorized_hits` | Counter | `user`, `tenant_name`, `tenant_namespace`, `subscription`, `model` | **Billing/Cost** - Total tokens consumed (input + output) |
-| `authorized_calls` | Counter | `user`, `tenant_name`, `tenant_namespace`, `subscription` | **API Usage** - Number of API calls allowed |
+| `authorized_hits` | Counter | `user`, `tenant_name`, `tenant_namespace`, `subscription`, `priority_class`, `identity_resolution_outcome`, `model` | **Billing/Cost** - Total tokens consumed (input + output) |
+| `authorized_calls` | Counter | `user`, `tenant_name`, `tenant_namespace`, `subscription`, `priority_class`, `identity_resolution_outcome` | **API Usage** - Number of API calls allowed |
 | `limited_calls` | Counter | `limitador_namespace` | **Rate Limiting** - Requests denied due to quotas |
 
 !!! note "`model` label availability"
@@ -64,7 +64,7 @@ Exposed on `/server-metrics` (port 8080):
 | `auth_server_authconfig_duration_seconds` | Histogram | `namespace`, `authconfig` | Auth evaluation latency |
 | `auth_server_authconfig_response_status` | Counter | `namespace`, `authconfig`, `status` | Auth response status (OK, denied) |
 | `auth_server_response_status` | Counter | `status` | Aggregate auth response status |
-| `auth_server_evaluator_total` | Counter | `namespace`, `authconfig`, `evaluator_type`, `evaluator_name` | Per-evaluator runs (MaaS enables `metrics` on **`apiKeyValidation`** / **`subscription-info`**) |
+| `auth_server_evaluator_total` | Counter | `namespace`, `authconfig`, `evaluator_type`, `evaluator_name` | Per-evaluator runs (MaaS enables `metrics` on **`apiKeyValidation`**, **`subscription-info`**, and the fixed-name **`reject-invalid-request-id`** denial rule) |
 | `auth_server_evaluator_cancelled` | Counter | same | Failures/cancellations (metadata alert below) |
 
 !!! note "Two endpoints"

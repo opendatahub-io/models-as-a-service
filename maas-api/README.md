@@ -44,16 +44,15 @@ PROJECT_DIR=$(git rev-parse --show-toplevel)
 kustomize build ${PROJECT_DIR}/deployment/base/networking | kubectl apply --server-side=true --force-conflicts -f -
 ```
 
-### Deploying Opendatahub KServe
+### Verify KServe
+
+Enable [Model Serving](../docs/content/install/prerequisites.md#requirements-for-open-data-hub-project)
+on your cluster. The demo model requires KServe to serve `LLMInferenceService`
+at `serving.kserve.io/v1alpha2`. Check that this command prints `true` before proceeding.
 
 ```shell
-PROJECT_DIR=$(git rev-parse --show-toplevel)
-kustomize build ${PROJECT_DIR}/deployment/components/odh/kserve | kubectl apply --server-side=true --force-conflicts -f -
+kubectl get --raw /apis/serving.kserve.io/v1alpha2 | jq -e 'any(.resources[]; .name == "llminferenceservices")'
 ```
-
-> [!NOTE]
-> If it fails the first time, simply re-run. CRDs or Webhooks might not be established timely.
-> This approach is aligned with how odh-operator would process (requeue reconciliation).
 
 ### Deploying MaaS API for development
 

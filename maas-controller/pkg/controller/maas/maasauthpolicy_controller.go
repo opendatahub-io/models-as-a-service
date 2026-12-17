@@ -414,6 +414,7 @@ const (
 		`: '[]'))`
 
 	safeGroupNamePattern              = groupname.Pattern
+	safeRequestIDPattern              = `^[A-Za-z0-9._-]{1,128}$`
 	celOIDCGroupsSafe                 = `auth.identity.groups.all(g, type(g) == string && g.matches('` + safeGroupNamePattern + `'))`
 	celCanonicalOrganizationID        = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
 	celCanonicalOrganizationIDPattern = celCanonicalOrganizationID + `$`
@@ -456,6 +457,12 @@ const (
 	celSubscription = `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
 		`? auth.metadata.apiKeyValidation.subscription : ` +
 		`("x-maas-subscription" in request.headers ? request.headers["x-maas-subscription"] : "")`
+	// Envoy can merge repeated request-ID headers into one comma-joined string.
+	// Forward the first bounded, safe value to maas-api; Envoy generates and
+	// normalizes the request ID before Authorino evaluates the expression.
+	celRequestIDValid = `("x-request-id" in request.headers && request.headers["x-request-id"].split(",")[0].matches('` +
+		safeRequestIDPattern + `'))`
+	celRequestID = `(` + celRequestIDValid + ` ? request.headers["x-request-id"].split(",")[0] : "")`
 
 	// celSubscriptionInfoPresent is true when the subscription-info metadata call ran and
 	// returned JSON. The call is skipped off model routes and for rejected API keys, and
@@ -923,7 +930,8 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, 
 	apiKeyValidationURL := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/internal/v1/api-keys/validate", maasAPIServiceName, r.InfraNamespace)
 	subscriptionSelectorURL := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/internal/v1/subscriptions/select", maasAPIServiceName, r.InfraNamespace)
 
-	// subscription-info body: same fields as per-model, but requestedModel uses dynamic CEL
+	// subscription-info body: same fields as per-model, but requestedModel uses dynamic CEL.
+	// Keep this schema unchanged for older maas-api callbacks, which reject unknown fields.
 	subscriptionInfoBody := fmt.Sprintf(`{
   "groups": %s,
   "username": %s,
@@ -1281,6 +1289,11 @@ allow {
 					"body": map[string]any{
 						"expression": `{"key": auth.identity.replace("Bearer ", "")}`,
 					},
+					"headers": map[string]any{
+						"X-Request-ID": map[string]any{
+							"expression": celRequestID,
+						},
+					},
 				},
 				"metrics":  false,
 				"priority": int64(0),
@@ -1299,6 +1312,11 @@ allow {
 					"method":      "POST",
 					"body": map[string]any{
 						"expression": subscriptionInfoBody,
+					},
+					"headers": map[string]any{
+						"X-Request-ID": map[string]any{
+							"expression": celRequestID,
+						},
 					},
 				},
 				"metrics":  false,
@@ -1385,10 +1403,40 @@ allow {
 					// llm-d flow-control headers, canonical and legacy, from the subscription selected
 					// by maas-api. They are always set, empty when unknown, so client-supplied values
 					// never reach the scheduler. Keys are lowercase so they replace every client copy.
+					// Fairness and class use explicit unattributed/critical fallbacks for allowlisted
+					// routes that intentionally do not resolve a subscription.
 					"x-llm-d-inference-objective":     subscriptionInfoHeader("objective"),
 					"x-gateway-inference-objective":   subscriptionInfoHeader("objective"),
-					"x-llm-d-inference-fairness-id":   subscriptionInfoHeader("fairnessId"),
-					"x-gateway-inference-fairness-id": subscriptionInfoHeader("fairnessId"),
+					"x-llm-d-inference-fairness-id":   subscriptionInfoHeaderWithFallback("fairnessId", "unattributed"),
+					"x-gateway-inference-fairness-id": subscriptionInfoHeaderWithFallback("fairnessId", "unattributed"),
+					"x-llm-d-inference-priority-class": map[string]any{
+						"plain": map[string]any{
+							"expression": subscriptionInfoPriorityClassExpr(),
+						},
+						"metrics":  false,
+						"priority": int64(0),
+					},
+					"x-maas-identity-resolution-outcome": map[string]any{
+						"plain": map[string]any{
+							"expression": subscriptionInfoIdentityResolutionOutcomeExpr(),
+						},
+						"metrics":  false,
+						"priority": int64(0),
+					},
+					// Repeated X-Request-ID headers are normalized to the first safe value so
+					// maas-api, usage logs, and the EPP use one correlation key.
+					"x-request-id": map[string]any{
+						"when": []any{
+							map[string]any{
+								"predicate": celRequestIDValid,
+							},
+						},
+						"plain": map[string]any{
+							"expression": celRequestID,
+						},
+						"metrics":  false,
+						"priority": int64(0),
+					},
 					// Organization and cost center come from the resolved MaaSSubscription
 					// (subscription-info), not the client. Organization is always set, empty
 					// when unresolved, so a client-supplied value can never survive as
@@ -1445,6 +1493,15 @@ allow {
 								},
 								"subscription_info": map[string]any{
 									"expression": subscriptionInfoHas("name") + ` ? auth.metadata["subscription-info"] : {}`,
+								},
+								"fairness_id": map[string]any{
+									"expression": subscriptionInfoFieldOrFallbackExpr("fairnessId", "unattributed"),
+								},
+								"priority_class": map[string]any{
+									"expression": subscriptionInfoPriorityClassExpr(),
+								},
+								"identity_resolution_outcome": map[string]any{
+									"expression": subscriptionInfoIdentityResolutionOutcomeExpr(),
 								},
 								"subscription_error": map[string]any{
 									"expression": subscriptionInfoFieldExpr("error"),
@@ -1580,6 +1637,19 @@ func subscriptionInfoHeader(field string) map[string]any {
 	}
 }
 
+// subscriptionInfoHeaderWithFallback is subscriptionInfoHeader for contract
+// fields that have a defined value even when subscription selection did not
+// run (for example, an explicitly allowlisted unmapped route).
+func subscriptionInfoHeaderWithFallback(field, fallback string) map[string]any {
+	return map[string]any{
+		"plain": map[string]any{
+			"expression": subscriptionInfoFieldOrFallbackExpr(field, fallback),
+		},
+		"metrics":  false,
+		"priority": int64(0),
+	}
+}
+
 // selectedGuardrailHeader is set on model requests only. An allowed request that targets a
 // model has subscription-info: it runs under celModelIdentityAvailable, and
 // guardrail-checks-known, under the same guard and never cached, denies a request without a
@@ -1621,6 +1691,35 @@ allow {
 // subscriptionInfoFieldExpr is a CEL expression for a subscription-info field, or "" when absent.
 func subscriptionInfoFieldExpr(field string) string {
 	return fmt.Sprintf(`%s ? auth.metadata["subscription-info"].%s : ""`, subscriptionInfoHas(field), field)
+}
+
+func subscriptionInfoFieldOrFallbackExpr(field, fallback string) string {
+	return fmt.Sprintf(
+		`%s ? auth.metadata["subscription-info"].%s : %q`,
+		subscriptionInfoHas(field), field, fallback,
+	)
+}
+
+// subscriptionInfoPriorityClassExpr keeps mixed-version rollout safe. An old
+// maas-api callback can select a subscription but omit priorityClass; emitting
+// the critical fallback then would promote a subscription that is explicitly
+// sheddable. A selected subscription without the field therefore gets no class
+// header, while an absent selection remains the documented unattributed case.
+func subscriptionInfoPriorityClassExpr() string {
+	return fmt.Sprintf(
+		`%s ? auth.metadata["subscription-info"].priorityClass : (%s ? "" : "critical")`,
+		subscriptionInfoHas("priorityClass"), subscriptionInfoHas("name"),
+	)
+}
+
+// subscriptionInfoIdentityResolutionOutcomeExpr preserves rollout compatibility:
+// an older maas-api response omits the new field but still proves a selected
+// subscription through its name. Only an absent selection is unattributed.
+func subscriptionInfoIdentityResolutionOutcomeExpr() string {
+	return fmt.Sprintf(
+		`%s ? auth.metadata["subscription-info"].identityResolutionOutcome : (%s ? "subscription" : "unattributed")`,
+		subscriptionInfoHas("identityResolutionOutcome"), subscriptionInfoHas("name"),
+	)
 }
 
 // subscriptionInfoHas is a CEL presence check for a subscription-info field. has() guards only

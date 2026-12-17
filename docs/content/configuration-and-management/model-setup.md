@@ -92,7 +92,7 @@ For complete setup including provider credentials, API translation, and examples
 **LLMInferenceService with MaaS gateway:**
 
 ```yaml
-apiVersion: serving.kserve.io/v1alpha1
+apiVersion: serving.kserve.io/v1alpha2
 kind: LLMInferenceService
 metadata:
   name: qwen3-model

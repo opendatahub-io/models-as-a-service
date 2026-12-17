@@ -244,6 +244,7 @@ type subscription struct {
 	Users                    []string
 	Priority                 int32
 	MaxLimit                 int64
+	InferencePriorityClass   string
 	AssociatedOrganizationID string
 	OrganizationID           string
 	CostCenter               string
@@ -982,7 +983,7 @@ func (s *Selector) enrichModelRefs(refs []ModelRefInfo, index map[string]*unstru
 
 // parseSubscription extracts subscription data from unstructured object.
 //
-//nolint:gocyclo // TODO: refactor to reduce cyclomatic complexity
+//nolint:gocyclo,maintidx // TODO: refactor this legacy unstructured parser to reduce complexity and maintainability index
 func parseSubscription(obj *unstructured.Unstructured) (subscription, error) {
 	spec, found, err := unstructured.NestedMap(obj.Object, "spec")
 	if err != nil || !found {
@@ -1043,6 +1044,8 @@ func parseSubscription(obj *unstructured.Unstructured) (subscription, error) {
 			sub.Priority = int32(priority)
 		}
 	}
+
+	sub.InferencePriorityClass = parseInferencePriorityClass(spec)
 
 	// Parse modelRefs
 	if modelRefs, found, _ := unstructured.NestedSlice(spec, "modelRefs"); found {
@@ -1581,6 +1584,8 @@ func (s *Selector) toResponseWithResolvedModel(sub *subscription, resolvedModel 
 	resp := toResponse(sub)
 	resp.ResolvedModel = resolvedModel
 	resp.FairnessID = s.tenantName
+	resp.PriorityClass = effectiveInferencePriorityClass(sub)
+	resp.IdentityResolutionOutcome = IdentityResolutionOutcomeSubscription
 	if sub == nil {
 		return resp
 	}
@@ -1597,6 +1602,27 @@ func (s *Selector) toResponseWithResolvedModel(sub *subscription, resolvedModel 
 		resp.RateLimitID = RateLimitIDFor(sub.Namespace, sub.Name, resolvedModel)
 	}
 	return resp
+}
+
+func parseInferencePriorityClass(spec map[string]any) string {
+	// Existing subscriptions predate this field and API-server defaulting may
+	// not have rewritten their persisted spec. Treat every value other than
+	// the explicit sheddable contract value as critical.
+	if class, found, _ := unstructured.NestedString(spec, "inferencePriorityClass"); found &&
+		class == InferencePriorityClassSheddable {
+		return InferencePriorityClassSheddable
+	}
+	return InferencePriorityClassCritical
+}
+
+// effectiveInferencePriorityClass mirrors the CRD default without importing
+// maas-controller's Go module. maas-api reads unstructured CRs, so an omitted
+// field must behave identically to an explicitly critical field.
+func effectiveInferencePriorityClass(sub *subscription) string {
+	if sub == nil || sub.InferencePriorityClass != InferencePriorityClassSheddable {
+		return InferencePriorityClassCritical
+	}
+	return InferencePriorityClassSheddable
 }
 
 // NoSubscriptionError indicates no matching subscription found.
