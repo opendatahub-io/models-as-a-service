@@ -58,7 +58,7 @@ from test_helper import (
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("tenant_inference")
+pytestmark = [pytest.mark.xdist_group("tenant_inference"), pytest.mark.smoke]
 
 
 # Multi-tenant model inference tests are enabled by default (Phase 1 implementation)

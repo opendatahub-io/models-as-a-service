@@ -36,7 +36,7 @@ from test_helper import RECONCILE_WAIT, _delete_crs_and_wait
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("tenant_ipp")
+pytestmark = [pytest.mark.xdist_group("tenant_ipp"), pytest.mark.smoke]
 
 # A live edit must converge within: controller reconcile + routing-overlay
 # projection + intelligent_route debounce (500ms) + credential-copy delivery.
