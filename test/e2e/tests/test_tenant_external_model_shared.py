@@ -88,7 +88,7 @@ from test_helper import (
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("tenant_ipp_ext_shared")
+pytestmark = [pytest.mark.xdist_group("tenant_ipp_ext_shared"), pytest.mark.smoke]
 
 # Tenant A gets a tiny budget so quota isolation is observable quickly;
 # tenant B gets a large one (mirrors test_tenant_rate_limit_isolation.py).

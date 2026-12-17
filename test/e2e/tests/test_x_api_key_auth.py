@@ -157,6 +157,7 @@ pytestmark = [
     ),
     pytest.mark.xdist_group("api_xkey"),
     pytest.mark.serial,
+    pytest.mark.smoke,
 ]
 
 
