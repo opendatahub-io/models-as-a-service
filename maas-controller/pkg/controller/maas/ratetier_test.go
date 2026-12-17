@@ -821,3 +821,100 @@ func TestBuildGroupedLimits_E2E_NoRegression(t *testing.T) {
 
 	t.Log("✓ Token-limited only scenarios work correctly (backward compatible)")
 }
+
+// TestModelRefTokenRates_RequestOnly verifies that request-only subscriptions
+// (RequestRateLimits > 0, TokenRateLimits == 0) are allowed and get unlimited tokens.
+func TestModelRefTokenRates_RequestOnly(t *testing.T) {
+	t.Log("Test: Request-only subscriptions with RequestRateLimits but no TokenRateLimits")
+
+	// Request-only subscription
+	mRef := maasv1alpha1.ModelSubscriptionRef{
+		Namespace: "default",
+		Name:      "request-only-model",
+		RequestRateLimits: []maasv1alpha1.RequestRateLimit{
+			{Limit: 10, Window: "1m"},
+		},
+		TokenRateLimits: []maasv1alpha1.TokenRateLimit{},
+	}
+
+	// Should succeed with unlimited=true (allowing gateway-default-deny to pass)
+	rates, unlimited, err := modelRefTokenRates(mRef, true)
+
+	require.NoError(t, err, "Request-only subscription should not error")
+	require.True(t, unlimited, "Request-only subscription should have unlimited=true")
+	require.Nil(t, rates, "Request-only subscription should have nil rates")
+
+	t.Log("✓ Request-only subscriptions are allowed with unlimited tokens")
+}
+
+// TestModelRefTokenRates_RequestOnlyFlagFalse verifies that the requestOnly flag
+// controls whether a subscription without TokenRateLimits is allowed.
+func TestModelRefTokenRates_FlagControls(t *testing.T) {
+	t.Log("Test: requestOnly flag controls subscription acceptance")
+
+	mRef := maasv1alpha1.ModelSubscriptionRef{
+		Namespace: "default",
+		Name:      "model",
+		TokenRateLimits: []maasv1alpha1.TokenRateLimit{},
+	}
+
+	// With flag=false, should error
+	_, _, err := modelRefTokenRates(mRef, false)
+	require.Error(t, err, "Should error when requestOnly=false and no TokenRateLimits")
+
+	// With flag=true, should succeed
+	_, unlimited, err := modelRefTokenRates(mRef, true)
+	require.NoError(t, err, "Should succeed when requestOnly=true even without TokenRateLimits")
+	require.True(t, unlimited, "Should have unlimited=true")
+
+	t.Log("✓ requestOnly flag correctly controls subscription acceptance")
+}
+
+// TestBuildGroupLimit_E2E_RequestOnlyGetsUnlimitedTokens verifies that request-only
+// subscriptions are included in TRLP predicates and get unlimited tokens for gateway pass-through.
+func TestBuildGroupLimit_E2E_RequestOnlyGetsUnlimitedTokens(t *testing.T) {
+	t.Log("Test: Request-only subscriptions get unlimited tokens for gateway pass-through")
+
+	requestOnlySub := subInfo{
+		subNamespace: "default",
+		subName:      "request-only",
+		rates:        nil,
+		unlimited:    true,
+		modelScoped:  "default/request-only@models/llm",
+		groupKey:     "tokens-unlimited",
+		legacy:       false,
+	}
+
+	tokenLimitedSub := subInfo{
+		subNamespace: "default",
+		subName:      "token-limited",
+		rates:        []any{map[string]any{"limit": 1000, "window": "1h"}},
+		unlimited:    false,
+		modelScoped:  "default/token-limited@models/llm",
+		groupKey:     "1000-1h",
+		legacy:       false,
+	}
+
+	members := []subInfo{tokenLimitedSub, requestOnlySub}
+	limitsMap, subNames := buildGroupedLimits(members, nil)
+
+	require.NotEmpty(t, limitsMap, "Should have created grouped limits")
+	require.NotEmpty(t, subNames, "Should have subscription names")
+
+	require.Contains(t, subNames, "default/request-only", "Request-only should be in names")
+	require.Contains(t, limitsMap, "tokens-unlimited", "Should have unlimited tokens limit")
+
+	unlimitedLimit := limitsMap["tokens-unlimited"].(map[string]any)
+	require.Contains(t, unlimitedLimit, "when", "Unlimited limit should have when")
+
+	whenClauses := unlimitedLimit["when"].([]any)
+	require.NotEmpty(t, whenClauses, "Should have when clause")
+
+	whenSpec := whenClauses[0].(map[string]any)
+	predicate, ok := whenSpec["predicate"].(string)
+	require.True(t, ok, "Should have predicate string")
+	require.NotEmpty(t, predicate, "Predicate should not be empty")
+	require.Contains(t, predicate, "selected_subscription_id", "Predicate should check subscription ID")
+
+	t.Log("✓ Request-only subscriptions correctly get unlimited tokens")
+}

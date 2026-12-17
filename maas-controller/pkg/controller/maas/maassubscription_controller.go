@@ -188,9 +188,15 @@ var errNoTokenBudget = errors.New("model reference sets neither tokenRateLimits 
 // The CRD makes unlimited and tokenRateLimits mutually exclusive. Should a
 // reference bypass that validation, the declared limits win as the
 // restrictive choice.
-func modelRefTokenRates(mRef maasv1alpha1.ModelSubscriptionRef) (rates []any, unlimited bool, err error) {
+//
+// Request-only subscriptions (RequestRateLimits > 0, TokenRateLimits == 0)
+// are allowed: they get unlimited tokens but still count requests via RLP.
+func modelRefTokenRates(mRef maasv1alpha1.ModelSubscriptionRef, requestOnly bool) (rates []any, unlimited bool, err error) {
 	if len(mRef.TokenRateLimits) == 0 {
 		if mRef.Unlimited {
+			return nil, true, nil
+		}
+		if requestOnly {
 			return nil, true, nil
 		}
 		return nil, false, errNoTokenBudget
@@ -1015,7 +1021,8 @@ func subInfosForModelRef(log logr.Logger, subs []maasv1alpha1.MaaSSubscription, 
 			if mRef.Namespace != modelNamespace || mRef.Name != modelName {
 				continue
 			}
-			rates, unlimited, err := modelRefTokenRates(mRef)
+   hasRequestLimits := len(mRef.RequestRateLimits) > 0
+			rates, unlimited, err := modelRefTokenRates(mRef, hasRequestLimits)
 			if err != nil {
 				log.Error(err, "Skipping subscription with invalid token budget - fix the spec to include it in TRLP",
 					"subscription", sub.Name, "model", modelNamespace+"/"+modelName)
