@@ -96,6 +96,7 @@ pytestmark = [
         reason="MAAS_PORTAL is not true (consumer portal enablement is off)",
     ),
     pytest.mark.xdist_group("external"),
+    pytest.mark.smoke,
 ]
 
 
