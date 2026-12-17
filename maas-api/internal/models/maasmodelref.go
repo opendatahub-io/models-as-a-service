@@ -105,6 +105,11 @@ func maasModelRefToModel(u *unstructured.Unstructured) *Model {
 
 	annotations := u.GetAnnotations()
 	var details *Details
+	// modelCapabilities is set only when the JSON annotation parses successfully.
+	// supportedRateLimitTypes is always set when Details are retained: either from
+	// parsed capabilities or as the request-only default when no capabilities are
+	// declared. Malformed JSON leaves Details entirely absent; clients must not
+	// infer "no quota mechanism" from a missing Details object in that case.
 	if annotations != nil {
 		d := Details{
 			DisplayName:   annotations[constant.AnnotationDisplayName],
@@ -116,9 +121,13 @@ func maasModelRefToModel(u *unstructured.Unstructured) *Model {
 			var caps []string
 			if err := json.Unmarshal([]byte(raw), &caps); err == nil {
 				d.ModelCapabilities = caps
+				d.SupportedRateLimitTypes = GetSupportedRateLimitTypes(caps)
 			}
+		} else {
+			// Initialize SupportedRateLimitTypes with request-only default when no capabilities annotation
+			d.SupportedRateLimitTypes = GetSupportedRateLimitTypes(nil)
 		}
-		if d.DisplayName != "" || d.Description != "" || d.GenAIUseCase != "" || d.ContextWindow != "" || len(d.ModelCapabilities) > 0 {
+		if d.DisplayName != "" || d.Description != "" || d.GenAIUseCase != "" || d.ContextWindow != "" || len(d.ModelCapabilities) > 0 || len(d.SupportedRateLimitTypes) > 0 {
 			details = &d
 		}
 	}
