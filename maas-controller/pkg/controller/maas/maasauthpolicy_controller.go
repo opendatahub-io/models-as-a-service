@@ -2004,19 +2004,24 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 	}
 
 	currentSpec, _, _ := unstructured.NestedMap(existing.Object, "spec")
-	if err := unstructured.SetNestedMap(existing.Object, spec, "spec"); err != nil {
+	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) &&
+		(guardrailHeaders != nil || !basePolicyHasStaleGuardrailFields(currentSpec)) &&
+		!basePolicyHasStaleSubscriptionHeaderFields(currentSpec, subscriptionHeaders) {
+		// specMatchesDesired ignores extra fields. Remove only the obsolete batch
+		// filter when the rest matches so Kuadrant's defaults stay intact.
+		path := []string{"spec", "defaults", "rules", "response", "success", "filters", "batch-identity"}
+		if _, found, _ := unstructured.NestedFieldNoCopy(existing.Object, path...); !found {
+			log.Info("gateway AuthPolicy unchanged, skipping update", "name", authPolicyName)
+			return false, nil
+		}
+		unstructured.RemoveNestedField(existing.Object, path...)
+	} else if err := unstructured.SetNestedMap(existing.Object, spec, "spec"); err != nil {
 		return false, fmt.Errorf("failed to set gateway AuthPolicy spec for update: %w", err)
 	}
 	// Ensure OwnerReferences are set on existing gateway AuthPolicies when the
 	// Gateway exists (handles upgrade from pre-ownerref versions).
 	if gateway != nil {
 		setGatewayOwnerReference(gateway, existing)
-	}
-	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) &&
-		(guardrailHeaders != nil || !basePolicyHasStaleGuardrailFields(currentSpec)) &&
-		!basePolicyHasStaleSubscriptionHeaderFields(currentSpec, subscriptionHeaders) {
-		log.Info("gateway AuthPolicy unchanged, skipping update", "name", authPolicyName)
-		return false, nil
 	}
 	if err := r.Update(ctx, existing); err != nil {
 		return false, fmt.Errorf("failed to update gateway AuthPolicy: %w", err)
