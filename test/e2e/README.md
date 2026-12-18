@@ -80,7 +80,7 @@ paced. Tests on the shared fast simulators must leave both unset.
 | `test_negative_security.py` | Security / negative paths on the **default** gateway (`GATEWAY_HOST`) |
 | `test_namespace_scoping.py` | Namespace wiring |
 | `test_external_models.py` | External model refs; deterministic ExternalModel token-rate exhaustion runs in the serial pass against the dedicated, MaaS-unbound `external-token-limit` simulator Service, using the OpenShift service CA mounted in the gateway proxy |
-| `test_inference_priority.py` | Subscription `inferencePriority` (llm-d flow control): InferenceObjective lifecycle, status, gateway headers; skips without the `inferenceobjectives.llm-d.ai` CRD |
+| `test_inference_priority.py` | Subscription `inferencePriority` and `inferencePriorityClass` (llm-d flow control): InferenceObjective lifecycle, status, gateway identity stamping and header sanitization, EPP fairness/request-ID correlation, and billing warning; skips without the `inferenceobjectives.llm-d.ai` CRD |
 | `test_pool_payload_fidelity.py` | Responses from a pool-backed (EPP) echo model reach the client byte for byte: 2 KB non-streaming and 470 KB SSE, body-routed, judged by payload and the EPP response header (`serial`, `full_suite`) |
 | `test_tenant_ipp_payload_fidelity.py` | On a tenant served by the IPP, the `payload-processing` EnvoyFilter and the `IPPResponseModesApplied` condition follow the plugins ConfigMap, and a pool-backed echo model returns 470 KB completions and 2 KB streams whole (`serial`, `full_suite`, `legacy_ipp_pass2b`) |
 | `test_tenant.py` | `default-tenant` (subscription namespace): Ready/phase, optional payload-processing (gateway namespace), user CRs not owned by Tenant |
@@ -216,6 +216,10 @@ By default, `run_e2e_tests.sh` runs tests in **three marker-filtered passes** (d
 3. **Pass 2b:** `-m "((serial and not legacy_ipp) or legacy_ipp_pass2b) and not serial_exclusive"` — shared-cluster serial mutators plus **`test_per_tenant_ipp_isolation`** and **`test_tenant_ipp_payload_fidelity`** (`legacy_ipp_pass2b`). Opt-in legacy suites (`test_gateway_filter_chain`, `test_external_models`, `pytest -m legacy_ipp`) are **not** in default CI.
 
 Passes 2a and 2b still run when pass 1 fails (both results are reported).
+
+At least one cluster test must run. Skipped tests and offline checks do not count. Add new offline checks to `SUITE_CHECKS` in `run_e2e_tests.sh`. The runner reads each successful pass's JUnit report, including when you redirect it through `--junitxml` or a pytest argument file. A missing or invalid report fails the pass.
+
+Pass 1, the nightly pass and the `--limitador-triage` pass must collect tests when enabled. Passes 2a and 2b and the serial half of the nightly pass may be empty. Forwarding pytest arguments (for example, `-- -k ...`) allows any individual pass to be empty.
 
 For single-worker debugging on pass 1 only (passes 2a/2b unchanged):
 

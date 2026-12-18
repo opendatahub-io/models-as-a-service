@@ -49,7 +49,7 @@ Set `maas.opendatahub.io/retain-api-keys-on-delete: "true"` to skip tenant-wide 
 
 `AITenant` owns derived platform context for AITenant-managed tenants:
 
-- Gateway context: `spec.gateway` intent and resolved `status.gatewayRef`
+- Gateway requested in `spec.gateway`, reported in `status.gatewayRef`
 - External OIDC context: `spec.oidc`
 - Tenant namespace metadata and tenant-admin Roles
 
@@ -64,6 +64,8 @@ The `MaasTenantConfig/default-tenant` object in each tenant namespace owns MaaS-
 | name | string | No | `metadata.name` | Name of the Gateway in the controller-configured Gateway namespace. |
 
 The Gateway namespace is controller configuration, not an `AITenant` spec field. The Gateway must already exist, normally after network or cluster administrator approval. The controller only reads the Gateway and reports the resolved reference in `status.gatewayRef`; it does not create, label, annotate, reconcile, adopt, or delete Gateway resources.
+
+When you change `spec.gateway.name`, the tenant keeps its claim on the previous Gateway until it claims the new one. If the new Gateway is missing, the webhook rejects attempts to assign the previous Gateway to another tenant. Create the missing Gateway or correct the first tenant's reference, then retry the assignment after the controller releases the previous claim. The first tenant can also switch back to its previous Gateway.
 
 ### Experimental large-response buffer
 
@@ -93,9 +95,27 @@ The controller creates tenant-admin Roles but does not create RoleBindings from 
 |-------|------|-------------|
 | phase | string | High-level lifecycle phase. One of `Pending`, `Active`, `Failed`, or `Terminating`. |
 | tenantNamespace | string | Reconciled tenant namespace. |
-| gatewayRef | TenantGatewayRef | Resolved reference to the tenant Gateway. |
-| conditions | []Condition | Latest observations. |
+| gatewayRef | TenantGatewayRef | The requested Gateway. It may be missing or held by another tenant. |
+| conditions | []Condition | Latest observations. See [GatewayClaimed](#gatewayclaimed) for the claim on the tenant Gateway. |
 | consumerPortal | AITenantConsumerPortalStatus | Where the tenant's consumer portal is served and how users sign in. Written by ai-gateway-controller while the portal is served; absent otherwise. Data only: the portal's readiness and the reason it is not served are on the `ConsumerPortalProxyReady` condition. |
+
+### GatewayClaimed
+
+The controller sets `status.gatewayRef` before it claims the Gateway. Check `GatewayClaimed` to see whether this tenant holds the exclusive claim. Treat a missing condition or an `observedGeneration` that differs from `metadata.generation` as `Unknown`.
+
+Even at the current generation, `GatewayClaimed` reflects the controller's last observation. The controller does not watch claim ConfigMaps, so manual edits may go unnoticed until the next reconciliation. Downgrading to a controller that predates this condition leaves its last value in place.
+
+| Status | Reason | Meaning |
+|--------|--------|---------|
+| `True` | `Claimed` | This tenant holds the claim. |
+| `False` | `ClaimedByAnotherTenant` | Another tenant holds the claim. The message names it. The controller tries again every 30 seconds. |
+| `Unknown` | `ClaimPending` | `gatewayRef` has changed and the new Gateway is not claimed yet, for example because it does not exist. |
+| `Unknown` | `GetFailed` | The controller could not read or write the claim, or the record does not reliably identify the Gateway and its holder. |
+| `Unknown` | `Unknown` | The last reconciliation ended before the claim was checked. `Ready` has the cause. |
+
+Admission can reject a second tenant before it gets a status. If both tenants already exist, for example after concurrent requests or an upgrade, the one that loses the claim reports `False`.
+
+When a tenant moves from `gw-a` to a missing `gw-b`, it keeps its claim on `gw-a` and reports `Unknown` with reason `ClaimPending` for `gw-b`. Wait for the controller to release `gw-a` before assigning it to another tenant. If the new claim succeeds but releasing the old one fails, `GatewayClaimed` is `True` for `gw-b` while `Ready` is `False` with reason `GatewayClaimFailed`.
 
 ### AITenantConsumerPortalStatus
 

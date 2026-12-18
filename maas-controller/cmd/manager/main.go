@@ -34,6 +34,7 @@ import (
 	llmdv1alpha2 "github.com/llm-d/llm-d-router/apix/v1alpha2"
 	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/aigateway/v1alpha1"
 	confv1 "github.com/openshift/api/config/v1"
+	routv1 "github.com/openshift/api/route/v1"
 	utiltls "github.com/openshift/controller-runtime-common/pkg/tls"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -99,6 +100,7 @@ func init() {
 	utilruntime.Must(maasv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(llmdv1alpha2.Install(scheme))
 	utilruntime.Must(confv1.Install(scheme))
+	utilruntime.Must(routv1.Install(scheme))
 }
 
 //+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;create;patch
@@ -1262,6 +1264,9 @@ func main() {
 	ctx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
 
 	tlsConfig := mustLoadManagerTLSConfig(ctx, cfg)
+	// The config.openshift.io API distinguishes OpenShift from xKS, even
+	// when MAAS_PLATFORM_MANIFESTS overrides the default overlay.
+	isOCP := tlsConfig.available
 	profileTLSConfig := &tls.Config{}
 	tlsConfig.serverTLSOpt(profileTLSConfig)
 	nextProtosOpt := func(c *tls.Config) {
@@ -1325,6 +1330,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&maas.MaaSSubscriptionReconciler{
+		IsXKS:                           !isOCP,
 		Client:                          mgr.GetClient(),
 		Scheme:                          mgr.GetScheme(),
 		APIReader:                       mgr.GetAPIReader(),
@@ -1340,6 +1346,7 @@ func main() {
 	}
 	aitenantDeletionTimeout := parseAITenantDeletionTimeout()
 	if err := (&maas.AITenantReconciler{
+		IsXKS:             !isOCP,
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		APIReader:         mgr.GetAPIReader(),
@@ -1390,9 +1397,6 @@ func main() {
 
 	manifestPath := os.Getenv("MAAS_PLATFORM_MANIFESTS")
 	if manifestPath == "" {
-		// tlsConfig.available reflects whether config.openshift.io API exists,
-		// which is the authoritative signal for OCP vs vanilla Kubernetes.
-		isOCP := tlsConfig.available
 		manifestPath = tenantreconcile.ManifestPathForPlatform(isOCP)
 	}
 	if abs, err := filepath.Abs(manifestPath); err == nil {
