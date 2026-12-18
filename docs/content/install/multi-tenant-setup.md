@@ -298,7 +298,7 @@ An ExternalModel reaches a tenant Gateway in one of two ways:
 - **In the tenant namespace**, the tenant's Gateway serves it. No extra field is needed.
 - **In any other namespace**, set `spec.gatewayRefs` to the tenant's Gateway and label the namespace as above. Without `spec.gatewayRefs`, a model in a namespace that belongs to no tenant is served by the default tenant instead.
 
-In both cases, create the ExternalProvider and its Secret as in [External Model Setup](external-model-setup.md). Then create the MaaSModelRef, MaaSAuthPolicy and MaaSSubscription as above, with `kind: ExternalModel` and the ExternalModel's name in `spec.modelRef`.
+In both cases, create the ExternalProvider and its Secret in the ExternalModel's namespace: [External Model Setup](external-model-setup.md) shows the steps with `llm`. To use a provider from another namespace instead, see [Providers in another namespace](../reference/crds/external-model.md#providers-in-another-namespace). Then create the MaaSModelRef, also in the ExternalModel's namespace, and the MaaSAuthPolicy and MaaSSubscription as above, with `kind: ExternalModel` and the ExternalModel's name in `spec.modelRef`.
 
 ```bash
 cat <<EOF | oc apply -f -
@@ -324,19 +324,21 @@ oc get externalmodels.inference.opendatahub.io gpt-4o -n "${MODEL_NS}" \
   -o jsonpath='{range .status.gateways[*]}{.namespace}/{.name}{"\t"}{.conditions[?(@.type=="Ready")].status}{"\t"}{.conditions[?(@.type=="Ready")].reason}{"\n"}{end}'
 ```
 
-To share one model between tenants, list each tenant's Gateway in `spec.gatewayRefs` and label the namespace for each of them. Then create one MaaSModelRef per tenant with `spec.tenantRef`; without it, a MaaSModelRef for a model on several Gateways fails as ambiguous.
+To share one model between tenants, list each tenant's Gateway in `spec.gatewayRefs` and label the namespace for each of them. Then create one MaaSModelRef per tenant with `spec.tenantRef`, each in the ExternalModel's namespace; without `spec.tenantRef`, a MaaSModelRef for a model on several Gateways fails as ambiguous.
 
-```yaml
+```bash
+cat <<EOF | oc apply -f -
 apiVersion: maas.opendatahub.io/v1alpha1
 kind: MaaSModelRef
 metadata:
-  name: gpt-4o-red-team
-  namespace: llm
+  name: gpt-4o-${TENANT_NAME}
+  namespace: ${MODEL_NS}
 spec:
   modelRef:
     kind: ExternalModel
     name: gpt-4o
-  tenantRef: red-team
+  tenantRef: ${TENANT_NAME}
+EOF
 ```
 
 In each tenant namespace, point the MaaSAuthPolicy and MaaSSubscription at that tenant's MaaSModelRef.
