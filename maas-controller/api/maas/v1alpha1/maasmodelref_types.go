@@ -70,6 +70,31 @@ type MaaSModelSpec struct {
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=64
 	Guardrails []GuardrailAttachment `json:"guardrails,omitempty"`
+
+	// Capabilities declares the API protocols this model supports.
+	// +optional
+	Capabilities *ModelCapabilities `json:"capabilities,omitempty"`
+}
+
+// ModelCapabilities declares the API protocols a model supports.
+type ModelCapabilities struct {
+	// Responses selects how Responses requests reach this model.
+	// Omission is equivalent to mode ChatCompletions.
+	// +optional
+	Responses *ResponsesCapability `json:"responses,omitempty"`
+}
+
+// ResponsesCapability selects the Responses backend adapter for a model.
+type ResponsesCapability struct {
+	// Mode selects the backend adapter. It does not enable Responses on a
+	// tenant that has Responses disabled.
+	// ChatCompletions: translate Responses requests to Chat Completions.
+	// Native: forward native Responses requests to the backend.
+	// Unsupported: reject Responses requests for this model.
+	// +optional
+	// +kubebuilder:default=ChatCompletions
+	// +kubebuilder:validation:Enum=ChatCompletions;Native;Unsupported
+	Mode string `json:"mode,omitempty"`
 }
 
 // ModelReference references a model endpoint in the same namespace.
