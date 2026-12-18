@@ -291,13 +291,13 @@ func TestReconcileGatewayAuthPolicyWithHeaders_RewritesPreviousConditionShape(t 
 			}
 			reconcile := func() bool {
 				t.Helper()
-				changed, err := reconciler.reconcileGatewayAuthPolicyWithHeaders(
+				result, err := reconciler.reconcileGatewayAuthPolicyWithHeaders(
 					t.Context(), logr.Discard(), nil, false, "", "", gatewayNS, gatewayName, nil,
 				)
 				if err != nil {
 					t.Fatalf("reconcileGatewayAuthPolicyWithHeaders() error = %v", err)
 				}
-				return changed
+				return result.changed
 			}
 			policyName := reconciler.gatewayAuthPolicyName(gatewayNS, gatewayName)
 

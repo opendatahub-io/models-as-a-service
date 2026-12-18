@@ -381,7 +381,7 @@ func TestMaaSAuthPolicyReconciler_UnmanagedGatewayPolicyDoesNotAuthorizeCutover(
 		GatewayName:      gatewayName,
 	}
 
-	ready, message, err := r.gatewayAuthPolicyReady(context.Background(), gatewayNS, gatewayName)
+	_, ready, message, err := r.gatewayAuthPolicyReady(context.Background(), gatewayNS, gatewayName)
 	if err != nil {
 		t.Fatalf("gatewayAuthPolicyReady: %v", err)
 	}
@@ -3889,7 +3889,7 @@ func TestMaaSAuthPolicyReconciler_RequeuesUntilEnforcedAfterUpdate(t *testing.T)
 	// Step 2: Set Accepted=True but Enforced=False → still requeues.
 	_ = unstructured.SetNestedSlice(gwAP.Object, []any{
 		map[string]any{"type": "Accepted", "status": "True"},
-		map[string]any{"type": "Enforced", "status": "False"},
+		map[string]any{"type": "Enforced", "status": "False", "reason": "Unknown", "lastTransitionTime": time.Now().UTC().Format(time.RFC3339)},
 	}, "status", "conditions")
 	_ = unstructured.SetNestedField(gwAP.Object, gwAP.GetGeneration(), "status", "observedGeneration")
 	if err := c.Update(ctx, gwAP); err != nil {
