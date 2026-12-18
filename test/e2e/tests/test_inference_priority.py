@@ -285,25 +285,55 @@ def _wait_for_identity_after_cache_ttl(api_key, model, priority_class):
     )
 
 
-def _usage_logs_monitoring_namespace() -> str:
+def _loki_remaining(deadline):
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    assert remaining > 0, "Loki usage-log deadline expired"
+    return remaining
+
+
+def _usage_logs_monitoring_namespace(*, deadline=None) -> str:
     if override := os.environ.get("MONITORING_NAMESPACE"):
         return override
     deployment_namespace = os.environ.get("DEPLOYMENT_NAMESPACE", "opendatahub")
-    configmap = get_json_or_none("configmap", "maas-parameters", deployment_namespace)
+    remaining = _loki_remaining(deadline)
+    configmap = get_json_or_none(
+        "configmap",
+        "maas-parameters",
+        deployment_namespace,
+        timeout=remaining,
+        retry_budget=remaining,
+    )
     return ((configmap or {}).get("data") or {}).get("monitoring-namespace") or "opendatahub"
 
 
-def _loki_service_name() -> str:
-    configs = list_json("configs.maas.opendatahub.io", all_namespaces=True)
+def _loki_service_name(*, deadline=None) -> str:
+    remaining = _loki_remaining(deadline)
+    configs = list_json(
+        "configs.maas.opendatahub.io",
+        all_namespaces=True,
+        timeout=remaining,
+        retry_budget=remaining,
+    )
     assert configs, "Config/default must exist to resolve the usage-log LokiStack"
     usage_logging = bool((configs[0].get("spec") or {}).get("usageLogging"))
     return "usage-gateway-http" if usage_logging else "data-science-usage-logs-lokistack-gateway-http"
 
 
-def _usage_log_records(request_id=None, *, model=None, response_code=None, not_before=None):
+def _usage_log_records(
+    request_id=None,
+    *,
+    model=None,
+    response_code=None,
+    subscription=None,
+    organization_id=None,
+    not_before=None,
+    deadline=None,
+):
     """Query the exported OTel access-log record by request ID or stable request fields."""
-    service_name = _loki_service_name()
-    namespace = _usage_logs_monitoring_namespace()
+    service_name = _loki_service_name(deadline=deadline)
+    namespace = _usage_logs_monitoring_namespace(deadline=deadline)
     filters = []
     if request_id is not None:
         filters.append(f'request_id="{request_id}"')
@@ -311,6 +341,10 @@ def _usage_log_records(request_id=None, *, model=None, response_code=None, not_b
         filters.append(f'model="{model}"')
     if response_code is not None:
         filters.append(f'response_code="{response_code}"')
+    if subscription is not None:
+        filters.append(f'subscription="{subscription}"')
+    if organization_id is not None:
+        filters.append(f'organization_id="{organization_id}"')
     assert filters, "usage-log query needs at least one filter"
     filter_query = " | ".join(filters)
     query = (
@@ -320,6 +354,13 @@ def _usage_log_records(request_id=None, *, model=None, response_code=None, not_b
         '| label_format response_code="{{.response_code}}" '
         '| label_format response_type="{{.response_type}}" '
         '| label_format subscription="{{.subscription}}" '
+        '| label_format organization_id="{{.organization_id}}" '
+        '| label_format user_id="{{.user_id}}" '
+        '| label_format key_name="{{.key_name}}" '
+        '| label_format tokens_total="{{.tokens_total}}" '
+        '| label_format tokens_prompt="{{.tokens_prompt}}" '
+        '| label_format tokens_completion="{{.tokens_completion}}" '
+        '| label_format tokens_cached="{{.tokens_cached}}" '
         '| label_format fairness_id="{{.fairness_id}}" '
         '| label_format priority_class="{{.priority_class}}" '
         '| label_format identity_resolution_outcome="{{.identity_resolution_outcome}}"'
@@ -337,7 +378,12 @@ def _usage_log_records(request_id=None, *, model=None, response_code=None, not_b
         "limit": 100,
         "direction": "forward",
     })
-    result = _oc_run(["get", "--raw", f"{path}?{params}"], timeout=120)
+    remaining = _loki_remaining(deadline)
+    result = _oc_run(
+        ["get", "--raw", f"{path}?{params}"],
+        timeout=remaining if remaining is not None else 120,
+        retry_budget=remaining,
+    )
     assert result.returncode == 0, f"Loki usage-log query failed: {result.stderr}"
     payload = json.loads(result.stdout)
     return (payload.get("data") or {}).get("result") or []
@@ -492,8 +538,8 @@ def _limitador_source():
     return {"namespace": namespace, "service": service_name, "port": 8080}
 
 
-def _limitador_identity_samples(source, subscription):
-    """Read authorized_hits with the new bounded identity labels from Limitador."""
+def _limitador_identity_samples(source, expected_labels):
+    """Read the expected model/tenant authorized_hits with bounded identity labels."""
     path = (
         f"/api/v1/namespaces/{source['namespace']}/services/"
         f"{source['service']}:{source['port']}/proxy/metrics"
@@ -505,8 +551,13 @@ def _limitador_identity_samples(source, subscription):
         if not line.startswith("authorized_hits{"):
             continue
         labels = dict(_METRIC_LABEL_RE.findall(line.split("}", 1)[0]))
-        if labels.get("subscription") != subscription:
+        if "model" not in labels:
             continue
+        if any(labels.get(key) != value for key, value in expected_labels.items()):
+            continue
+        assert not (
+            {"user", "subscription", "organization_id", "cost_center"} & labels.keys()
+        ), f"identity label leaked into Prometheus metrics: {labels}"
         samples.append({"labels": labels, "value": float(line.split("}", 1)[1].strip().split()[0])})
     return samples
 
@@ -780,6 +831,7 @@ def pool_model():
             "subscription": subscription,
             "api_key": api_key,
             "model": model,
+            "response_model": served_id,
             "objective": objective_name,
             "uid": uid,
         }
@@ -1037,8 +1089,12 @@ class TestInferencePriority:
         ]
         baseline_counter = _epp_fairness_counter(baseline_samples, DEFAULT_AITENANT_NAME)
         if limitador_enforced:
+            expected_limitador_labels = {
+                "tenant_name": DEFAULT_AITENANT_NAME,
+                "model": pool_model["response_model"],
+            }
             baseline_limitador_samples = _limitador_identity_samples(
-                limitador_source, pool_model["subscription"]
+                limitador_source, expected_limitador_labels
             )
             baseline_limitador_matching = [
                 sample for sample in baseline_limitador_samples
@@ -1086,7 +1142,9 @@ class TestInferencePriority:
             )
 
         def limitador_metric_agrees():
-            samples = _limitador_identity_samples(limitador_source, pool_model["subscription"])
+            samples = _limitador_identity_samples(
+                limitador_source, expected_limitador_labels
+            )
             matching = [
                 sample for sample in samples
                 if sample.get("labels", {}).get("priority_class") == "critical"

@@ -301,9 +301,9 @@ The following table maps old `ModelsAsService` spec fields to new fields:
 | `spec.externalOIDC.clientId` | `Tenant/default-tenant.spec.externalOIDC.clientId` | (not set) |
 | `spec.externalOIDC.ttl` | `Tenant/default-tenant.spec.externalOIDC.ttl` | `300` |
 | `spec.telemetry.enabled` | `Tenant/default-tenant.spec.telemetry.enabled` | `true` |
-| `spec.telemetry.metrics.captureOrganization` | `Tenant/default-tenant.spec.telemetry.metrics.captureOrganization` | `true` |
-| `spec.telemetry.metrics.captureUser` | `Tenant/default-tenant.spec.telemetry.metrics.captureUser` | `false` |
-| `spec.telemetry.metrics.captureGroup` | `Tenant/default-tenant.spec.telemetry.metrics.captureGroup` | `false` |
+| `spec.telemetry.metrics.captureOrganization` | `Tenant/default-tenant.spec.telemetry.metrics.captureOrganization` | `true` (compatibility field; no Prometheus identity label) |
+| `spec.telemetry.metrics.captureUser` | `Tenant/default-tenant.spec.telemetry.metrics.captureUser` | `false` (compatibility field; no Prometheus identity label) |
+| `spec.telemetry.metrics.captureGroup` | `Tenant/default-tenant.spec.telemetry.metrics.captureGroup` | `false` (compatibility field; no Prometheus identity label) |
 | `spec.telemetry.metrics.captureModelUsage` | `Tenant/default-tenant.spec.telemetry.metrics.captureModelUsage` | `true` |
 | `spec.apiKeys.maxExpirationDays` | `Tenant/default-tenant.spec.apiKeys.maxExpirationDays` | (not set) |
 

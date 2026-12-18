@@ -15,7 +15,3 @@ spec:
     - match:
         metric: REQUEST_DURATION
         mode: CLIENT_AND_SERVER
-      tagOverrides:
-        subscription:
-          operation: UPSERT
-          value: request.headers["x-maas-subscription"]

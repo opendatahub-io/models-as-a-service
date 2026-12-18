@@ -212,7 +212,7 @@ func configureTelemetryPolicyResources(log logr.Logger, tenant client.Object, re
 	gatewayNamespace := params.GatewayNamespace
 	gatewayName := params.GatewayName
 	tenantID := params.TenantIdentifier
-	metricLabels := buildTelemetryLabels(log, telemetry, tenant)
+	metricLabels := buildTelemetryLabels(telemetry, tenant)
 	tp := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "extensions.kuadrant.io/v1alpha1",
@@ -254,7 +254,7 @@ func configureIstioTelemetryResources(log logr.Logger, tenant client.Object, res
 	gatewayNamespace := params.GatewayNamespace
 	gatewayName := params.GatewayName
 	tenantID := params.TenantIdentifier
-	tagOverrides := buildIstioTelemetryTagOverrides(tenant, telemetry)
+	tagOverrides := buildIstioTelemetryTagOverrides(tenant)
 	istioTelemetry := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "telemetry.istio.io/v1",
@@ -294,14 +294,7 @@ func configureIstioTelemetryResources(log logr.Logger, tenant client.Object, res
 	return nil
 }
 
-func buildIstioTelemetryTagOverrides(
-	tenant client.Object,
-	config *maasv1alpha1.TenantTelemetryConfig,
-) map[string]any {
-	captureOrganization := true
-	if config != nil && config.Metrics != nil && config.Metrics.CaptureOrganization != nil {
-		captureOrganization = *config.Metrics.CaptureOrganization
-	}
+func buildIstioTelemetryTagOverrides(tenant client.Object) map[string]any {
 	overrides := map[string]any{
 		"tenant_name": map[string]any{
 			"operation": "UPSERT",
@@ -311,16 +304,6 @@ func buildIstioTelemetryTagOverrides(
 			"operation": "UPSERT",
 			"value":     fmt.Sprintf("%q", tenant.GetNamespace()),
 		},
-		"subscription": map[string]any{
-			"operation": "UPSERT",
-			"value":     `request.headers["x-maas-subscription"]`,
-		},
-	}
-	if captureOrganization {
-		overrides["organization_id"] = map[string]any{
-			"operation": "UPSERT",
-			"value":     `request.headers["x-maas-organization-id"]`,
-		}
 	}
 	return overrides
 }
@@ -486,25 +469,12 @@ func appendIPPWorkloadHPA(log logr.Logger, resources *[]unstructured.Unstructure
 }
 
 func buildTelemetryLabels(
-	log logr.Logger,
 	config *maasv1alpha1.TenantTelemetryConfig,
 	tenant client.Object,
 ) map[string]any {
-	captureOrganization := true
-	captureUser := false
-	captureGroup := false
 	captureModelUsage := true
 	if config != nil && config.Metrics != nil {
 		metrics := config.Metrics
-		if metrics.CaptureOrganization != nil {
-			captureOrganization = *metrics.CaptureOrganization
-		}
-		if metrics.CaptureUser != nil {
-			captureUser = *metrics.CaptureUser
-		}
-		if metrics.CaptureGroup != nil {
-			captureGroup = *metrics.CaptureGroup
-		}
 		if metrics.CaptureModelUsage != nil {
 			captureModelUsage = *metrics.CaptureModelUsage
 		}
@@ -512,20 +482,8 @@ func buildTelemetryLabels(
 	labels := map[string]any{
 		"tenant_name":                 fmt.Sprintf("%q", tenantTrackingName(tenant)),
 		"tenant_namespace":            fmt.Sprintf("%q", tenant.GetNamespace()),
-		"subscription":                "auth.identity.selected_subscription",
-		"cost_center":                 `has(auth.identity.subscription_info.costCenter) ? auth.identity.subscription_info.costCenter : ""`,
 		"priority_class":              telemetryPriorityClassCEL,
 		"identity_resolution_outcome": telemetryIdentityResolutionCEL,
-	}
-	if captureOrganization {
-		labels["organization_id"] = `has(auth.identity.subscription_info.organizationId) ? auth.identity.subscription_info.organizationId : ""`
-	}
-	if captureUser {
-		log.Info("WARNING: User identity metrics enabled - ensure GDPR/privacy compliance", "field", "captureUser", "value", true)
-		labels["user"] = "auth.identity.userid"
-	}
-	if captureGroup {
-		labels["group"] = "auth.identity.groups_str"
 	}
 	if captureModelUsage {
 		labels["model"] = "responseBodyJSON(\"/model\")"

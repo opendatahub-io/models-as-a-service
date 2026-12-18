@@ -1620,7 +1620,14 @@ def _create_test_subscription(
 # Inference Helpers
 # ---------------------------------------------------------------------------
 
-def _inference(api_key, path=None, extra_headers=None, model_name=None, max_tokens=3):
+def _inference(
+    api_key,
+    path=None,
+    extra_headers=None,
+    model_name=None,
+    max_tokens=3,
+    timeout=None,
+):
     """POST completions using an API key only (subscription is bound at mint)."""
     path = path or MODEL_PATH
     if model_name is None:
@@ -1639,7 +1646,7 @@ def _inference(api_key, path=None, extra_headers=None, model_name=None, max_toke
     return requests.post(
         url, headers=headers,
         json={"model": model_name, "prompt": "Hello", "max_tokens": max_tokens},
-        timeout=TIMEOUT, verify=TLS_VERIFY,
+        timeout=TIMEOUT if timeout is None else timeout, verify=TLS_VERIFY,
     )
 
 

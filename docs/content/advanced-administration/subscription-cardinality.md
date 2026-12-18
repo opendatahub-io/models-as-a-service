@@ -6,7 +6,7 @@ This guide explains the cardinality dimensions in MaaS, when they become a probl
 
 ## How Cardinality Arises
 
-The controller generates one Kuadrant **TokenRateLimitPolicy** (TRLP) per model, shared by every MaaSSubscription that references it. The TRLP has one limit per distinct set of `tokenRateLimits` on that model, so subscriptions with identical rates share a limit. Each limit counts per subscription and per user (counters `selected_subscription_id` and `userid` for subscriptions created after the short-ID rollout, or `selected_subscription_key` and `userid` for pre-upgrade subscriptions), so sharing a limit never means sharing a budget. Limitador maintains a separate counter for each unique combination of those values. The TelemetryPolicy adds further labels (`user`, `subscription`, `model`, `organization_id`, and optionally `group`) to usage metrics.
+The controller generates one Kuadrant **TokenRateLimitPolicy** (TRLP) per model, shared by every MaaSSubscription that references it. The TRLP has one limit per distinct set of `tokenRateLimits` on that model, so subscriptions with identical rates share a limit. Each limit counts per subscription and per user (counters `selected_subscription_id` and `userid` for subscriptions created after the short-ID rollout, or `selected_subscription_key` and `userid` for pre-upgrade subscriptions), so sharing a limit never means sharing a budget. Limitador maintains a separate counter for each unique combination of those values. Prometheus telemetry intentionally exposes only bounded tenant/priority/outcome dimensions and `model`; identity and billing fields are retained in OTel/Loki access logs.
 
 A rate set that still has both generations is split into two limits so the counter expressions can differ. That extra limit is copied into every gateway ActionSet, so clusters with many leftover pre-upgrade subscriptions keep more of the wasm-config size until those CRs are replaced. See [Upgrade to 3.6](../migration/upgrade-to-3.6.md#trade-off-size-savings-only-accrue-on-new-subscriptions).
 
@@ -19,7 +19,9 @@ counters         ≈ subscriptions × models × unique_users × rate_limit_windo
 
 Model references with `unlimited: true` add no counters. All unlimited subscriptions on a model share one limit without rates, so Limitador only records their usage metrics.
 
-For Prometheus, the cardinality of `authorized_hits`, `authorized_calls`, and `limited_calls` grows with the number of distinct `user` and `subscription` label values.
+Prometheus no longer multiplies series by user or subscription values. Those
+identities still affect Limitador's internal quota counters and Loki query
+volume, but are not emitted as Prometheus labels.
 
 ## Gateway Config Size
 
@@ -65,7 +67,10 @@ spec:
 
 ### Reserve users for service accounts
 
-The `users` field creates a **separate counter per entry**. Listing 500 individual human users in `owner.users` creates 500 distinct rate-limit counters per model per window — and 500 distinct `user` label values in Prometheus metrics.
+The `users` field creates a **separate counter per entry**. Listing 500
+individual human users in `owner.users` creates 500 distinct rate-limit
+counters per model per window, but does not create 500 Prometheus `user` label
+values.
 
 Use `users` only for:
 
@@ -85,20 +90,21 @@ spec:
 
 | Approach | Counters per model per window | Prometheus label values | Recommended for |
 |----------|-------------------------------|------------------------|-----------------|
-| 1 group with 500 users | 1 | 1 subscription value | Human users |
-| 500 individual users | 500 | 500 user values | Not recommended |
-| 5 service accounts | 5 | 5 user values | CI/CD, automation |
+| 1 group with 500 users | 1 | bounded tenant/model values | Human users |
+| 500 individual users | 500 | bounded tenant/model values | Not recommended |
+| 5 service accounts | 5 | bounded tenant/model values | CI/CD, automation |
 
 ## Telemetry Label Cardinality
 
-The MaasTenantConfig CR controls which labels the TelemetryPolicy adds to Limitador usage metrics. Each enabled label multiplies cardinality.
+The MaasTenantConfig CR controls model visibility and log identity capture. The
+legacy metric identity fields remain accepted but do not add Prometheus labels.
 
 | Field | Default | Cardinality impact | Recommendation |
 |-------|---------|-------------------|----------------|
-| `captureOrganization` | `true` | Low — typically a handful of orgs | Safe to enable |
-| `captureUser` | `false` | **High** — one value per authenticated user | Enable only if you need per-user billing and accept the cost; has GDPR implications |
-| `captureGroup` | `false` | **High** — one value per group membership; users in multiple groups multiply counters | Leave disabled unless you specifically need group-level metrics |
-| `captureModelUsage` | `true` | Moderate — one value per model | Safe for typical deployments (tens of models) |
+| `captureOrganization` | accepted for compatibility | No Prometheus effect | Use `logs.captureOrganization` for Loki |
+| `captureUser` | accepted for compatibility | No Prometheus effect | Use `logs.captureUser` for Loki |
+| `captureGroup` | `false` | No Prometheus effect | Keep disabled unless a separate consumer needs it |
+| `captureModelUsage` | `true` | Model-level Prometheus dimension | Safe for typical deployments (tens of models) |
 
 To check or change these settings:
 
@@ -107,11 +113,11 @@ kubectl get maastenantconfig default-tenant -n models-as-a-service \
   -o jsonpath='{.spec.telemetry.metrics}' | jq .
 ```
 
-To disable a high-cardinality label:
+To control identity in usage logs:
 
 ```bash
 kubectl patch maastenantconfig default-tenant -n models-as-a-service --type=merge \
-  -p '{"spec":{"telemetry":{"metrics":{"captureGroup": false}}}}'
+  -p '{"spec":{"telemetry":{"logs":{"captureUser": false,"captureOrganization": true}}}}'
 ```
 
 ## Cardinality Limits and Observed Impact
@@ -128,13 +134,16 @@ There is no hard-coded limit on counter count in Limitador, but practical limits
 
 ### Prometheus
 
-High cardinality in `authorized_hits`, `authorized_calls`, and `limited_calls` metrics affects:
+High cardinality in the remaining model/tenant metrics is bounded by the
+deployed model and tenant inventory. Identity cardinality affects Limitador
+internal counters and Loki rather than Prometheus series.
 
 - **Prometheus memory and storage** — each unique label combination creates a new time series.
-- **Query performance** — queries like `sum by (user) (rate(authorized_hits[5m]))` become slow when thousands of user values exist.
+- **Query performance** — model/tenant series still grow with inventory.
 - **Dashboard responsiveness** — Perses panels using high-cardinality metrics may time out.
 
-Gateway latency metrics (`istio_request_duration_milliseconds_bucket`) are labeled by **subscription only** (not by user) specifically to keep cardinality bounded. See [Metrics & Dashboards](../observability/metrics-and-dashboards.md#per-subscription-latency-tracking).
+Gateway latency metrics use bounded tenant scope and no subscription or user
+labels. See [Metrics & Dashboards](../observability/metrics-and-dashboards.md#gateway-latency-tracking).
 
 ## Monitoring Cardinality
 
@@ -150,11 +159,11 @@ limitador_up
 ### Check Prometheus cardinality
 
 ```promql
-# Count unique user label values on usage metrics
-count(count by (user) (authorized_calls))
+# Count unique model label values on usage metrics
+count(count by (model) (authorized_hits))
 
-# Count unique subscription label values
-count(count by (subscription) (authorized_calls))
+# Count unique tenant/model series
+count by (__name__) ({__name__=~"authorized_hits|authorized_calls|limited_calls"})
 
 # Total time series for MaaS usage metrics
 count({__name__=~"authorized_hits|authorized_calls|limited_calls"})
@@ -189,18 +198,22 @@ kubectl get maassubscription -n models-as-a-service -o json | \
 
 ### Symptom: Prometheus queries for usage metrics are slow
 
-**Likely cause:** `captureUser: true` or `captureGroup: true` in the Tenant telemetry config with many users/groups.
+**Likely cause:** A large internal Limitador identity keyspace or Loki
+index/stream workload. The legacy metric capture flags do not add Prometheus
+identity labels.
 
 **Diagnosis:**
 
 ```promql
-# Check cardinality of the user label
-count(count by (user) (authorized_hits))
+# Check model cardinality in Prometheus
+count(count by (model) (authorized_hits))
 ```
 
-If this returns hundreds or more, the `user` label is driving high cardinality.
+If this returns hundreds or more, review the model inventory and retention
+settings.
 
-**Fix:** Disable `captureUser` or `captureGroup` if per-user or per-group metrics are not required for billing. Per-user token data remains available through the MaaS API even with metrics labels disabled.
+**Fix:** Use the OTel/Loki usage dashboards for per-user and per-organization
+data. Review Limitador resources and Loki sizing separately.
 
 ### Symptom: Rate limiting is not applied consistently
 
@@ -277,8 +290,12 @@ Prefer this when the tenant already standardizes on [body-based inference](../us
 ## Best Practices
 
 1. **Use groups, not individual users** — assign human users to Kubernetes groups and reference groups in `owner.groups`. Reserve `owner.users` for service accounts.
-2. **Keep telemetry labels minimal** — leave `captureUser` and `captureGroup` disabled unless you have a specific billing or compliance requirement.
-3. **Monitor counter growth** — periodically check the number of TokenRateLimitPolicies and Prometheus time series for MaaS metrics.
+2. **Keep identity capture intentional** — configure `logs.captureUser` and
+   `logs.captureOrganization` for the required Loki views; legacy metric
+   capture flags do not add Prometheus labels.
+3. **Monitor counter growth** — periodically check the number of
+   TokenRateLimitPolicies, Limitador counters, Loki streams, and Prometheus
+   model/tenant series.
 4. **Use Redis for Limitador** in production — persistent storage prevents counter resets on pod restarts and provides better visibility into counter counts. See [Limitador Persistence](limitador-persistence.md).
 5. **Prefer dedicated routes per model when practical** — per-tenant model references on a shared HTTPRoute are supported and per-subscription limits stay independent (see the quota configuration guide), but dedicated routes keep TokenRateLimitPolicy and cardinality accounting simpler.
 6. **Reuse a small set of rates** - every distinct rate set on a model adds a limit to the gateway wasm config, while another subscription at an existing rate adds only a predicate clause. See [Gateway Config Size](#gateway-config-size).
@@ -288,6 +305,6 @@ Prefer this when the tenant already standardizes on [body-based inference](../us
 
 - [Quota and Access Configuration](../configuration-and-management/quota-and-access-configuration.md) — step-by-step subscription setup including the `users` field warning
 - [Inference](../user-guide/inference.md) — body-based vs path-based client endpoints
-- [Observability](../observability/index.md) — metrics collection, TelemetryPolicy labels, and dashboard configuration
+- [Observability](../observability/index.md) — bounded Prometheus metrics, structured usage logs, and dashboard configuration
 - [Limitador Persistence](limitador-persistence.md) — configuring Redis for persistent rate-limit counters
 - [MaaSSubscription CRD Reference](../reference/crds/maas-subscription.md) — full CRD field reference

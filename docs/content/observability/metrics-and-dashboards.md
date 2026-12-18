@@ -6,12 +6,12 @@
 
 | Metric | Type | Labels | Use For |
 |--------|------|--------|---------|
-| `authorized_hits` | Counter | `user`, `tenant_name`, `tenant_namespace`, `subscription`, `priority_class`, `identity_resolution_outcome`, `model` | **Billing/Cost** - Total tokens consumed (input + output) |
-| `authorized_calls` | Counter | `user`, `tenant_name`, `tenant_namespace`, `subscription`, `priority_class`, `identity_resolution_outcome` | **API Usage** - Number of API calls allowed |
-| `limited_calls` | Counter | `limitador_namespace` | **Rate Limiting** - Requests denied due to quotas |
+| `authorized_hits_total` | Counter | `tenant_name`, `tenant_namespace`, `priority_class`, `identity_resolution_outcome`, `model` | Model-level token consumption (input + output) |
+| `authorized_calls_total` | Counter | `tenant_name`, `tenant_namespace`, `priority_class`, `identity_resolution_outcome` | Model-independent API request volume |
+| `limited_calls_total` | Counter | `limitador_namespace` | **Rate Limiting** - Requests denied due to quotas |
 
 !!! note "`model` label availability"
-    `model` label is only available on `authorized_hits`. `limited_calls` does not carry MaaS producer-scope labels. Organization-specific queries must require nonempty `organization_id`, tenant, and subscription scope; empty values identify incomplete or unscopable series.
+    `model` is only available on `authorized_hits_total`. Prometheus metrics intentionally do not contain user, subscription, organization, or cost-center labels. Use the structured access-log dashboards for identity, billing, and per-organization usage.
 
 !!! note "Total tokens only"
     Token consumption is reported as total tokens (prompt + completion) per request. Input/output split requires upstream Kuadrant wasm-shim changes.
@@ -20,28 +20,43 @@
 
 | Metric | Labels | Description |
 |--------|--------|-------------|
-| `istio_request_duration_milliseconds_bucket` | `destination_service_name`, `tenant_name`, `tenant_namespace`, `subscription`, `organization_id` (optional) | Gateway-level latency (no model or user label) |
+| `istio_request_duration_milliseconds_bucket` | `destination_service_name`, `tenant_name`, `tenant_namespace` | Gateway-level latency (no model or identity labels) |
 | `vllm:e2e_request_latency_seconds` | `model_name` | Model inference end-to-end latency |
 | `vllm:time_to_first_token_seconds` | `model_name` | Time to First Token (TTFT) |
 | `vllm:inter_token_latency_seconds` | `model_name` | Inter-Token Latency (ITL) |
 
-#### Per-Subscription Latency Tracking
+#### Gateway Latency Tracking
 
-Istio Telemetry adds producer-scope and subscription dimensions to gateway latency from controller-resolved values and the `X-MaaS-Subscription` and `x-maas-organization-id` response headers. The organization dimension is controlled by `metrics.captureOrganization`. See [Identity headers](../architecture-internals/authentication-internals.md#identity-headers-and-defense-in-depth).
+Istio Telemetry adds only bounded tenant scope to gateway latency. Subscription
+and organization attribution is available from structured access logs, not from
+Prometheus series. The controller-rendered `REQUEST_DURATION` override supplies
+the tenant labels shown below; a standalone provider-only Telemetry without
+these overrides does not add them. See [Identity headers](../architecture-internals/authentication-internals.md#identity-headers-and-defense-in-depth).
 
 ```yaml
 apiVersion: telemetry.istio.io/v1
 kind: Telemetry
 metadata:
   name: latency-per-subscription
+  namespace: <gateway-namespace>
 spec:
+  selector:
+    matchLabels:
+      gateway.networking.k8s.io/gateway-name: <gateway-name>
   metrics:
-  - overrides:
-    - match:
-        metric: REQUEST_DURATION
-      tagOverrides:
-        subscription:
-          value: request.headers["x-maas-subscription"]
+    - providers:
+        - name: prometheus
+      overrides:
+        - match:
+            metric: REQUEST_DURATION
+            mode: CLIENT_AND_SERVER
+          tagOverrides:
+            tenant_name:
+              operation: UPSERT
+              value: '"<tenant-name>"'
+            tenant_namespace:
+              operation: UPSERT
+              value: '"<tenant-namespace>"'
 ```
 
 ### Limitador Metrics
@@ -115,24 +130,22 @@ See [vLLM metrics docs](https://docs.vllm.ai/en/stable/usage/metrics/).
 **Token consumption (billing):**
 
 ```promql
-# Total tokens per user
-sum by (user) (authorized_hits)
+# Total tokens per model
+sum by (model) (authorized_hits_total)
 
 # Token rate per model (tokens/sec)
-sum by (model) (rate(authorized_hits[5m]))
+sum by (model) (rate(authorized_hits_total[5m]))
 
-# Top 10 users by tokens
-topk(10, sum by (user) (authorized_hits))
+# Total API request rate
+(sum(rate(authorized_calls_total[5m])) OR vector(0)) +
+  (sum(rate(limited_calls_total[5m])) OR vector(0))
 ```
 
 **Request volume (capacity):**
 
 ```promql
-# Request rate per subscription
-sum by (subscription) (rate(authorized_calls[5m]))
-
-# Top 10 users by request count
-topk(10, sum by (user) (authorized_calls))
+# Request rate by tenant
+sum by (tenant_name, tenant_namespace) (rate(authorized_calls_total[5m]))
 ```
 
 **Inference success rate:**
@@ -147,36 +160,77 @@ sum(rate(vllm:request_success_total[5m])) /
 
 ```promql
 # Rate limit ratio (% rejected)
-(sum(limited_calls) / (sum(authorized_calls) + sum(limited_calls))) OR vector(0)
+(100 * sum(limited_calls_total) /
+  (sum(authorized_calls_total) + sum(limited_calls_total))) OR vector(0)
 
 # Rate limit violations per second by limitador namespace
-sum by (limitador_namespace) (rate(limited_calls[5m]))
+sum by (limitador_namespace) (rate(limited_calls_total[5m]))
 ```
 
-**Latency (per-subscription SLA):**
+**Latency (tenant scope):**
 
 ```promql
-# P99 latency per subscription
-histogram_quantile(0.99, sum by (subscription, le)
-  (rate(istio_request_duration_milliseconds_bucket{subscription!=""}[5m])))
+# P99 gateway latency by tenant
+histogram_quantile(0.99, sum by (tenant_name, tenant_namespace, le)
+  (rate(istio_request_duration_milliseconds_bucket[5m])))
 
-# P50 latency per subscription
-histogram_quantile(0.5, sum by (subscription, le)
-  (rate(istio_request_duration_milliseconds_bucket{subscription!=""}[5m])))
+# P50 gateway latency by tenant
+histogram_quantile(0.5, sum by (tenant_name, tenant_namespace, le)
+  (rate(istio_request_duration_milliseconds_bucket[5m])))
 ```
 
 ## Perses Dashboards
 
-Usage dashboards appear in the ODH/RHOAI observability console. The logs-based dashboards are deployed with the usage-log resources. The legacy metrics dashboard is optional via `usageMetricsDashboard`. See [Setup](setup.md). Operator vs Kustomize ownership and cleanup: [Operations](operations.md#cleanup).
+Usage dashboards appear in the ODH/RHOAI observability console. The Loki-based
+dashboards are deployed with the usage-log resources and are the supported
+location for user, subscription, organization, and cost-center attribution. The
+legacy Prometheus dashboard is optional via `usageMetricsDashboard` and is
+limited to model-level aggregates. See [Setup](setup.md). Operator vs Kustomize
+ownership and cleanup: [Operations](operations.md#cleanup).
 
 | Dashboard | When | Contents |
 |-----------|------|----------|
-| **Usage (legacy)** (`dashboard-3-maas-usage-admin`) | `usageMetricsDashboard: true` | Token consumption overview and per-user usage (Prometheus) |
+| **Usage (legacy)** (`dashboard-3-maas-usage-admin`) | `usageMetricsDashboard: true` | Model-level token and request aggregates (Prometheus) |
 | **Usage** (`dashboard-4-maas-usage-logs-admin`) | Always, while `Config/default` exists | Admin usage from structured access logs (Loki) |
 | **My Usage** (`dashboard-5-maas-usage-logs`) | Always, while `Config/default` exists | User-scoped usage from structured access logs |
+
+## Identity-label migration audit
+
+The Prometheus path is deliberately bounded:
+
+- `TelemetryPolicy` retains `model` and bounded tenant/priority/outcome
+  dimensions. It does not emit `user`, `subscription`, `organization_id`, or
+  `cost_center`.
+- Istio gateway latency telemetry retains tenant scope but does not emit
+  subscription or organization dimensions.
+- The legacy `dashboard-3-maas-usage-admin` is model-level only. It remains
+  available as an opt-in compatibility view through
+  `Config.spec.usageMetricsDashboard`.
+- The admin and user usage dashboards (`dashboard-4` and `dashboard-5`) use
+  OTel/Loki structured access logs for per-user, subscription, organization,
+  cost-center, API-key, and model views. Loki queries exclude literal `-`
+  identity/model values and read the split `tokens_prompt`,
+  `tokens_completion`, and `tokens_total` fields.
+- AI Grid and attribution tests assert model-scoped Prometheus counters and
+  retain organization/subscription assertions on Loki records.
+
+The usage-log collector and Loki index configuration continue to promote
+`organization_id`, `user_id`, `tenant_name`, `subscription`, and model fields.
+The per-tenant EnvoyFilter supplies the tenant namespace and organization
+identity at reconcile time, so the same manifests work when the policy engine
+is installed in either `kuadrant-system` or `rh-connectivity-link`. The
+observability install script selects the Authorino namespace dynamically for
+conditional monitors and rules.
+
+End-to-end Loki parity remains environment-dependent. QE tracking currently
+blocks claiming full cross-cluster validation under `RHOAIENG-102420`,
+`RHOAIENG-102728`, and `RHOAIENG-102729`; the checked-in contract tests still
+validate the Prometheus label boundary and the Loki query/schema contract.
 
 !!! note "Inference Success Rate"
     Dashboards use `rate()` on vLLM counters to handle pod restarts correctly. `NaN` (when no traffic) is filtered to default to 100%.
 
 !!! info "Tokens vs Requests"
-    **Token consumption** (`authorized_hits`) for billing/cost. **Request counts** (`authorized_calls`) for capacity planning.
+    **Model-level token consumption** (`authorized_hits_total`) is for operational
+    aggregates. **Request counts** (`authorized_calls_total`) are for capacity
+    planning. Use OTel/Loki access logs for billing and identity attribution.

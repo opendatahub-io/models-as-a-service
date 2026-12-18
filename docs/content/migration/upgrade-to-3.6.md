@@ -46,13 +46,50 @@ Further costs while a cluster has both generations:
 
 - **A mixed-rate group splits into two TRLP limits** (`tokens-{limit}-per-{window}` for legacy members, `tokens-{limit}-per-{window}-id` for short-ID members). Kuadrant copies every limit into every route-match ActionSet, so mixed generations partially undo rate grouping (see [Subscription Cardinality](../advanced-administration/subscription-cardinality.md#gateway-config-size)) until the legacy members are gone.
 - There is **no automatic backfill**. To reclaim the size win for an old subscription you must recreate it (or set `spec.rateLimitIdentity: short`), which **resets that subscription’s in-window quota**.
-- Historical **Prometheus** and **Loki** usage is unaffected either way. Telemetry still labels by subscription name (`auth.identity.selected_subscription` / `X-MaaS-Subscription`).
+- Historical quota counters remain keyed by subscription identity inside
+  Limitador, but Prometheus usage labels are now bounded: model and tenant
+  dimensions remain, while user, subscription, organization, and cost-center
+  attribution is retained in structured Loki access logs. For token requests
+  where maas-api selects a subscription without an incoming
+  <a id="observability-subscription-header"></a>
+  `X-MaaS-Subscription` header, the Loki `subscription` field is empty; this
+  also applies to local `429` responses, whose fallback can only read the
+  request header. Send the trusted header when Loki subscription attribution is
+  required. API-key requests bound to a subscription receive that header from
+  the gateway.
+
+### Controller-only observability upgrade
+
+After a controller-only upgrade, the first tenant reconciliation re-applies the
+current default-tenant `maas-telemetry` policy. This replaces stale metric
+labels from an observability installer, including `user`, `subscription`,
+`organization_id`, and `cost_center`; those labels must not remain in the live
+policy. Verify the default-tenant policy after reconciliation:
+
+```bash
+kubectl get telemetrypolicy maas-telemetry -n <gateway-namespace> -o json | \
+  jq '(.spec.metrics.default.labels // {}) | with_entries(select(.key | IN("user", "subscription", "organization_id", "cost_center")))'
+# Expected: {}
+```
+
+If reconciliation skips `maas-telemetry` because it has
+`opendatahub.io/managed=false` or a different controller owner, remove the
+legacy labels from both the live `TelemetryPolicy` and the managing source
+(such as an observability installer manifest, Helm value, or generated
+resource). Then, only if the policy is intended to be managed by
+maas-controller, remove the opt-out annotation or set it to
+`opendatahub.io/managed=true` and resolve the competing owner first. Otherwise,
+leave the policy under its existing owner after correcting that owner's source.
+Do not remove labels only from the live object if the managing source still
+renders them; the next reconciliation will restore them.
 
 If the cluster still uses per-subscription TRLP limit names from before rate grouping, those names still change to `tokens-{limit}-per-{window}` on upgrade. That rename is independent of short IDs and can still start fresh Limitador counters for the current window.
 
 ## What else to know
 
-- `auth.identity.selected_subscription_key` remains for telemetry and debugging, and is still the rate-limit identity for legacy subscriptions.
+- `auth.identity.selected_subscription_key` remains available to policy
+  telemetry and debugging, and is still the rate-limit identity for legacy
+  subscriptions; it is not emitted as a Prometheus label.
 - Rate limiting for **new** subscriptions matches `auth.identity.selected_subscription_id` (see [Authentication Internals](../architecture-internals/authentication-internals.md)).
 - Response header `X-MaaS-Subscription-Rate-Limit-Id` may be injected when select returns `rateLimitId` (new subscriptions only). Gateway AuthPolicy rejects inbound client values for that header; also ensure Praxis / identity-header strip configs treat `x-maas-*` (prefix or explicit list) so it cannot be spoofed upstream.
 
@@ -217,13 +254,17 @@ even before the object is Migrated, so deleting the deprecated legacy object no
 longer deletes the live model. On releases without this change, or if
 maas-controller has not reconciled the legacy object since the upgrade, delete
 it with `kubectl delete externalmodels.maas.opendatahub.io <name> -n <namespace> --cascade=orphan`.
-## Legacy metrics usage dashboard is opt-in
+## Legacy metrics usage dashboard is aggregate-only
 
-`Config.spec.usageMetricsDashboard` defaults to `false`. After upgrade, the operator removes any controller-owned copy of the Prometheus-based Perses dashboard (`dashboard-3-maas-usage-admin`). To keep it:
+`Config.spec.usageMetricsDashboard` defaults to `false`. If enabled, the
+operator deploys `dashboard-3-maas-usage-admin` as a model-level Prometheus
+compatibility view. It no longer provides user, subscription, organization, or
+cost-center breakdowns:
 
 ```bash
 kubectl patch configs.maas.opendatahub.io default --type=merge \
   -p '{"spec":{"usageMetricsDashboard":true}}'
 ```
 
-Prefer the logs-based usage dashboards. The operator deploys them with the usage-log resources. See [Setup](../observability/setup.md).
+Prefer the Loki-based usage dashboards for identity and billing detail. The
+operator deploys them with the usage-log resources. See [Setup](../observability/setup.md).

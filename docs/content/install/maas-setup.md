@@ -237,9 +237,9 @@ After creating the database Secret and Gateways, create or update your DataScien
     | `spec.apiKeys.maxExpirationDays` | Maximum allowed API key lifetime in **days**. When set, users cannot mint keys with a longer lifetime than this value (via `expiresIn`). Optional; if unset, the controller does not apply a cap through this field (see also `maas-api` / `API_KEY_MAX_EXPIRATION_DAYS` in your deployment). |
     | `spec.apiKeys.deletionRetentionDays` | Retention in **days** for lifecycle-invalidated API keys before physical deletion. Defaults to 90 and must be at least 1. |
     | `spec.telemetry.enabled` | Enable TelemetryPolicy and Istio Telemetry (default `true`). |
-    | `spec.telemetry.metrics.captureOrganization` | Include `organization_id` on metrics (default `true`). |
-    | `spec.telemetry.metrics.captureUser` | Include user labels on metrics (default `false`; privacy-sensitive). |
-    | `spec.telemetry.metrics.captureGroup` | Include group labels on metrics (default `false`; higher cardinality). |
+    | `spec.telemetry.metrics.captureOrganization` | Legacy compatibility field; has no Prometheus label effect (default `true`). |
+    | `spec.telemetry.metrics.captureUser` | Legacy compatibility field; has no Prometheus label effect (default `false`). |
+    | `spec.telemetry.metrics.captureGroup` | Legacy compatibility field; has no Prometheus label effect (default `false`). |
     | `spec.telemetry.metrics.captureModelUsage` | Include model labels on usage metrics (default `true`). |
     | `spec.telemetry.logs.captureUser` | Include `user_id` on usage logs (default `false`; privacy-sensitive). Independent of `metrics.captureUser`. |
     | `spec.telemetry.logs.captureOrganization` | Include `organization_id` on usage logs (default `true`). Independent of `metrics.captureOrganization`. |
@@ -259,8 +259,8 @@ After creating the database Secret and Gateways, create or update your DataScien
       telemetry:
         enabled: true
         metrics:
-          captureUser: false
-          captureGroup: false
+           captureUser: false
+           captureGroup: false
         logs:
           captureUser: false
           captureOrganization: true

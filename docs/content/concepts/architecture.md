@@ -220,7 +220,11 @@ For inference with an `sk-oai-*` API key, the policy layer performs **two MaaS A
 2. **Validate key** — MaaS API parses the key, looks up the salted hash in PostgreSQL, and rejects unknown, revoked, expired, or malformed keys (and keys with no subscription bound). On success it returns identity (username, groups, key ID) and the **subscription name from the key record** (mint-time binding).
 3. **Subscription from the key** — The next step uses that subscription name as the requested subscription—**not** a client-supplied `X-MaaS-Subscription` value. For API keys the subscription in the request body to subscription selection is exactly the subscription returned from validation.
 4. **Confirm subscription access** — MaaS API subscription selection checks that the user and groups can use that subscription and that the requested model is allowed; failures surface as access denied (for example 403) to the policy layer.
-5. On success, identity and subscription context are available for rate limiting and metrics. That context is **not** forwarded as HTTP headers to upstream model workloads (defense in depth). Results may be cached briefly by the policy layer to avoid repeating work on every request.
+5. On success, identity and subscription context are available for rate limiting,
+   bounded operational metrics, and structured access logs. That context is
+   **not** forwarded as HTTP headers to upstream model workloads (defense in
+   depth). Results may be cached briefly by the policy layer to avoid repeating
+   work on every request.
 
 ```mermaid
 graph TB
@@ -260,7 +264,7 @@ Token usage and rate-limit data flow from Limitador into Prometheus and onward t
 
 **Flow summary:**
 
-1. Limitador stores token usage counters (e.g., `authorized_hits`, `authorized_calls`, `limited_calls`) with labels (`user`, `model`).
+1. Limitador stores token usage counters (e.g., `authorized_hits`, `authorized_calls`, `limited_calls`) with bounded Prometheus labels such as `model`; user, subscription, organization, and cost-center attribution is retained in structured OTel/Loki access logs.
 2. A ServiceMonitor (or Kuadrant PodMonitor) configures Prometheus to scrape Limitador's `/metrics` endpoint.
 3. Prometheus stores the metrics in its time-series database.
 4. Perses (ODH/RHOAI observability console) queries Prometheus to build usage dashboards.

@@ -46,6 +46,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 import uuid
@@ -143,6 +144,7 @@ def _worker_subscription_context(request):
         "SIMULATOR_SUBSCRIPTION", "TRLP_TEST_MODEL_REF", "TRLP_TEST_MODEL_PATH",
         "TRLP_TEST_MODEL_ID", "DISTINCT_MODEL_REF", "UNCONFIGURED_MODEL_PATH",
         "UNCONFIGURED_MODEL_REF", "AUTH_POLICY_NAME", "TRLP_NAME",
+        "TENANT_NAME", "TENANT_NAMESPACE", "UNCONFIGURED_RESPONSE_MODEL",
     )
     original_values = {name: globals()[name] for name in names}
     original_auth_helper = globals()["_create_test_auth_policy"]
@@ -181,6 +183,9 @@ def _worker_subscription_context(request):
                 f"/{context.model_namespace}/{context.unconfigured_model_ref}"
             ),
             "UNCONFIGURED_MODEL_REF": context.unconfigured_model_ref,
+            "TENANT_NAME": context.tenant_name,
+            "TENANT_NAMESPACE": context.tenant_namespace,
+            "UNCONFIGURED_RESPONSE_MODEL": f"e2e/{context.unconfigured_model_ref}",
             "AUTH_POLICY_NAME": f"maas-auth-{context.model_ref}",
             "TRLP_NAME": f"maas-trlp-{context.model_ref}",
         }
@@ -248,6 +253,11 @@ GATEWAY_PROPAGATION_DELAY = 5
 # Cache for API keys to avoid creating too many during test runs.
 # Keyed by process ID to ensure test isolation when running in parallel workers.
 _default_api_key_cache: dict = {}
+TENANT_NAME = os.environ.get("E2E_TENANT_NAME", "models-as-a-service")
+TENANT_NAMESPACE = os.environ.get("E2E_TENANT_NAMESPACE", "models-as-a-service")
+UNCONFIGURED_RESPONSE_MODEL = os.environ.get(
+    "E2E_UNCONFIGURED_MODEL_NAME", "test/e2e-unconfigured-model"
+)
 
 
 def _request_with_gateway_retry(method, url, retries=GATEWAY_PROPAGATION_RETRIES, **kwargs):
@@ -837,8 +847,8 @@ def _trlp_actions_per_action_set(plugin_config, model_ref):
     return counts
 
 
-def _limitador_authorized_hits(subscription_name):
-    """Sum Limitador's authorized_hits for a subscription, or skip when they are not observable."""
+def _limitador_authorized_hits(expected_labels):
+    """Sum the expected tenant/model Limitador authorized_hits series."""
     result = subprocess.run(["oc", "get", "limitador", "-A", "-o", "json"], capture_output=True, text=True)
     if result.returncode != 0 or not json.loads(result.stdout).get("items"):
         pytest.skip(f"Limitador CR not readable: {result.stderr.strip()}")
@@ -851,10 +861,28 @@ def _limitador_authorized_hits(subscription_name):
     if metrics.returncode != 0:
         pytest.skip(f"Limitador metrics not reachable: {metrics.stderr.strip()}")
 
-    hits = [line for line in metrics.stdout.splitlines() if line.startswith("authorized_hits{")]
-    if not any('subscription="' in line for line in hits):
-        pytest.skip("authorized_hits carry no subscription label (maas-telemetry TelemetryPolicy not deployed)")
-    return sum(float(line.rsplit(" ", 1)[1]) for line in hits if f'subscription="{subscription_name}"' in line)
+    hits = []
+    for line in metrics.stdout.splitlines():
+        if not line.startswith(("authorized_hits{", "authorized_hits_total{")):
+            continue
+        labels = dict(
+            re.findall(
+                r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"',
+                line.split("}", 1)[0],
+            )
+        )
+        if all(labels.get(key) == value for key, value in expected_labels.items()):
+            assert not (
+                {"user", "subscription", "organization_id", "cost_center"}
+                & labels.keys()
+            ), f"identity label leaked into Prometheus metrics: {labels}"
+            hits.append(line)
+    if not hits:
+        pytest.skip(
+            "expected tenant/model authorized_hits series not found "
+            "(maas-telemetry TelemetryPolicy not deployed)"
+        )
+    return sum(float(line.rsplit(" ", 1)[1]) for line in hits)
 
 
 class TestUnlimitedSubscription:
@@ -984,7 +1012,12 @@ class TestUnlimitedSubscription:
     @pytest.mark.serial
     def test_unlimited_usage_is_metered(self, mixed_model):
         _, keys = mixed_model
-        before = _limitador_authorized_hits(self.UNLIMITED_SUB)
+        expected_labels = {
+            "tenant_name": TENANT_NAME,
+            "tenant_namespace": TENANT_NAMESPACE,
+            "model": UNCONFIGURED_RESPONSE_MODEL,
+        }
+        before = _limitador_authorized_hits(expected_labels)
 
         r = _poll_status(keys[self.UNLIMITED_SUB], 200, path=UNCONFIGURED_MODEL_PATH, timeout=90)
         log.info("unlimited inference -> %s", r.status_code)
@@ -993,7 +1026,7 @@ class TestUnlimitedSubscription:
         after = before
         while after <= before and time.time() < deadline:
             time.sleep(3)
-            after = _limitador_authorized_hits(self.UNLIMITED_SUB)
+            after = _limitador_authorized_hits(expected_labels)
         assert after > before, f"authorized_hits for {self.UNLIMITED_SUB} did not grow: {before} -> {after}"
 
 
