@@ -435,9 +435,7 @@ func logConfigName(keysAndValues []any) string {
 // replaced authentication methods (OIDC, TokenReview) and is nil for API keys, which
 // authenticate as configured.
 type gatewayRequest struct {
-	path string
-	// method is the HTTP method, POST when empty.
-	method   string
+	path     string
 	headers  map[string]string
 	identity map[string]any
 	// authMethod is the authentication method that should authenticate the request. A
@@ -627,11 +625,7 @@ func (g *authorinoGateway) evaluateUnchecked(tb testing.TB, request gatewayReque
 	// Envoy's header map always carries the pseudo-headers, and the wasm-shim forwards the
 	// whole map; it refuses to build a CheckRequest from an empty one.
 	// https://github.com/Kuadrant/wasm-shim/blob/v0.12.1/src/kuadrant/resolver/wasm_host.rs#L32-L36
-	method := request.method
-	if method == "" {
-		method = http.MethodPost
-	}
-	headers := map[string]string{":authority": gatewayTestHost, ":method": method, ":path": request.path, ":scheme": "https"}
+	headers := map[string]string{":authority": gatewayTestHost, ":method": http.MethodPost, ":path": request.path, ":scheme": "https"}
 	maps.Copy(headers, request.headers)
 	if request.identity != nil {
 		if request.authMethod == "" {
@@ -643,7 +637,7 @@ func (g *authorinoGateway) evaluateUnchecked(tb testing.TB, request gatewayReque
 		Request: &envoyauth.AttributeContext_Request{Http: &envoyauth.AttributeContext_HttpRequest{
 			Host:    gatewayTestHost,
 			Path:    request.path,
-			Method:  method,
+			Method:  http.MethodPost,
 			Headers: headers,
 		}},
 	}}
