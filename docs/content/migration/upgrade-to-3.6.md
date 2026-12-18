@@ -51,6 +51,7 @@ Further costs while a cluster has both generations:
   dimensions remain, while user, subscription, organization, and cost-center
   attribution is retained in structured Loki access logs. For token requests
   where maas-api selects a subscription without an incoming
+  <a id="observability-subscription-header"></a>
   `X-MaaS-Subscription` header, the Loki `subscription` field is empty; this
   also applies to local `429` responses, whose fallback can only read the
   request header. Send the trusted header when Loki subscription attribution is
@@ -70,6 +71,17 @@ kubectl get telemetrypolicy maas-telemetry -n <gateway-namespace> -o json | \
   jq '(.spec.metrics.default.labels // {}) | with_entries(select(.key | IN("user", "subscription", "organization_id", "cost_center")))'
 # Expected: {}
 ```
+
+If reconciliation skips `maas-telemetry` because it has
+`opendatahub.io/managed=false` or a different controller owner, remove the
+legacy labels from both the live `TelemetryPolicy` and the managing source
+(such as an observability installer manifest, Helm value, or generated
+resource). Then, only if the policy is intended to be managed by
+maas-controller, remove the opt-out annotation or set it to
+`opendatahub.io/managed=true` and resolve the competing owner first. Otherwise,
+leave the policy under its existing owner after correcting that owner's source.
+Do not remove labels only from the live object if the managing source still
+renders them; the next reconciliation will restore them.
 
 If the cluster still uses per-subscription TRLP limit names from before rate grouping, those names still change to `tokens-{limit}-per-{window}` on upgrade. That rename is independent of short IDs and can still start fresh Limitador counters for the current window.
 

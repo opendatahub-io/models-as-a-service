@@ -123,8 +123,11 @@ own tenant, gateway and two subscriptions. Both use `spec.organization.id`; one
 also has a conflicting deprecated `tokenMetadata.organizationId`. Three measured
 requests per subscription follow separately recorded warm-up attempts. The test
 checks model-scoped source Limitador counters and verifies that identity labels
-are absent from Prometheus, then revokes keys and removes its resources on
-teardown. It does not require ACM or dashboards.
+are absent from Prometheus, then separately checks Loki identity and token
+records when the usage-log service is installed. A missing Loki service skips
+only that Loki-specific case; the Prometheus assertions still run. It then
+revokes keys and removes its resources on teardown. It does not require ACM or
+dashboards.
 JSON evidence is written to `ARTIFACT_DIR/observability-identity-<suffix>/evidence.json`,
 including expected IDs, resource specifications, deployed images, request statuses
 and filtered before/after metric samples. Credentials and response bodies are not

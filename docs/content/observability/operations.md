@@ -317,7 +317,7 @@ structured Loki access logs instead.
     attributed to a subscription in Loki access logs. They are therefore
     omitted from per-subscription token and request reports. See the
     [header guidance in the 3.6 upgrade
-    guide](../migration/upgrade-to-3.6.md#controller-only-observability-upgrade).
+    guide](../migration/upgrade-to-3.6.md#observability-subscription-header).
 
 ### Available Metrics
 

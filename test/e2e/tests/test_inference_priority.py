@@ -285,16 +285,37 @@ def _wait_for_identity_after_cache_ttl(api_key, model, priority_class):
     )
 
 
-def _usage_logs_monitoring_namespace() -> str:
+def _loki_remaining(deadline):
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    assert remaining > 0, "Loki usage-log deadline expired"
+    return remaining
+
+
+def _usage_logs_monitoring_namespace(*, deadline=None) -> str:
     if override := os.environ.get("MONITORING_NAMESPACE"):
         return override
     deployment_namespace = os.environ.get("DEPLOYMENT_NAMESPACE", "opendatahub")
-    configmap = get_json_or_none("configmap", "maas-parameters", deployment_namespace)
+    remaining = _loki_remaining(deadline)
+    configmap = get_json_or_none(
+        "configmap",
+        "maas-parameters",
+        deployment_namespace,
+        timeout=remaining,
+        retry_budget=remaining,
+    )
     return ((configmap or {}).get("data") or {}).get("monitoring-namespace") or "opendatahub"
 
 
-def _loki_service_name() -> str:
-    configs = list_json("configs.maas.opendatahub.io", all_namespaces=True)
+def _loki_service_name(*, deadline=None) -> str:
+    remaining = _loki_remaining(deadline)
+    configs = list_json(
+        "configs.maas.opendatahub.io",
+        all_namespaces=True,
+        timeout=remaining,
+        retry_budget=remaining,
+    )
     assert configs, "Config/default must exist to resolve the usage-log LokiStack"
     usage_logging = bool((configs[0].get("spec") or {}).get("usageLogging"))
     return "usage-gateway-http" if usage_logging else "data-science-usage-logs-lokistack-gateway-http"
@@ -308,10 +329,11 @@ def _usage_log_records(
     subscription=None,
     organization_id=None,
     not_before=None,
+    deadline=None,
 ):
     """Query the exported OTel access-log record by request ID or stable request fields."""
-    service_name = _loki_service_name()
-    namespace = _usage_logs_monitoring_namespace()
+    service_name = _loki_service_name(deadline=deadline)
+    namespace = _usage_logs_monitoring_namespace(deadline=deadline)
     filters = []
     if request_id is not None:
         filters.append(f'request_id="{request_id}"')
@@ -356,7 +378,12 @@ def _usage_log_records(
         "limit": 100,
         "direction": "forward",
     })
-    result = _oc_run(["get", "--raw", f"{path}?{params}"], timeout=120)
+    remaining = _loki_remaining(deadline)
+    result = _oc_run(
+        ["get", "--raw", f"{path}?{params}"],
+        timeout=remaining if remaining is not None else 120,
+        retry_budget=remaining,
+    )
     assert result.returncode == 0, f"Loki usage-log query failed: {result.stderr}"
     payload = json.loads(result.stdout)
     return (payload.get("data") or {}).get("result") or []
