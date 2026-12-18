@@ -72,6 +72,7 @@ paced. Tests on the shared fast simulators must leave both unset.
 | File | Focus |
 |------|--------|
 | `test_subscription.py` | Subscription / inference flows |
+| `test_guardrails.py` | AIGuardrail enforcement on a worker tenant: a fake NeMo Guardrails provider (ConfigMap + `E2E_PYTHON_IMAGE`) is bound through `NemoGuardrails`/`AIGuardrail` to a dedicated subscription; clean prompts pass, flagged prompts get 403 (`smoke`, `worker_tenant`; skips without the AIGuardrail CRD) |
 | `test_streaming_delivery.py` | SSE delivery timing: tokens must arrive as they are generated, not in one burst at completion (against the paced `slow-stream` fixture) |
 | `test_observability_identity.py` | Opt-in organization attribution reproduction on one gateway/model; requires `E2E_OBSERVABILITY_IDENTITY=true` and Limitador telemetry |
 | `test_trlp_rate_grouping.py` | TRLP limits grouped by rate: shared limits, per-subscription and per-user budgets, rate edits, gateway wasm config size guard |
