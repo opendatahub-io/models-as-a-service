@@ -446,12 +446,6 @@ class TestMaasSupportedRateLimitTypes:
 
         LOGGER.info(f"✓ Validated {len(multi_cap_models)} multi-capability models")
 
-@pytest.mark.usefixtures(
-    "maas_inference_service_tinyllama",
-    "maas_free_group",
-    "maas_premium_group",
-    "maas_unprivileged_model_namespace",
-)
 @pytest.mark.xdist_group("supported_rate_limits_integration")
 class TestMaasSupportedRateLimitTypesWithSubscriptions:
     """
