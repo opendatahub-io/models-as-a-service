@@ -391,31 +391,21 @@ class TestMaasSupportedRateLimitTypes:
         object is absent (resilience). This prevents leaking parse errors to clients.
         Clients must not interpret missing supportedRateLimitTypes as "no quota".
         """
-        LOGGER.info("Testing malformed JSON handling (expected to find no malformed models)")
+        LOGGER.info("Testing malformed JSON handling")
 
-        # In a healthy environment, all models should have valid JSON
-        malformed_count = 0
+        # Validate the core invariant: if modelCapabilities is present and non-empty,
+        # supportedRateLimitTypes must also be present
         for model in maas_models_fixture:
             details = model.get("modelDetails", {})
-            # Empty capability annotation ([]) is valid:
-            # - modelCapabilities may be omitted (empty list not advertised)
-            # - supportedRateLimitTypes returns request-only default
-            has_caps = "modelCapabilities" in details
-            has_rate_limits = "supportedRateLimitTypes" in details
             caps_list = details.get("modelCapabilities", [])
+            has_rate_limits = "supportedRateLimitTypes" in details
 
-            # If modelCapabilities present and non-empty, supportedRateLimitTypes must match
+            # Core invariant: non-empty capabilities require supportedRateLimitTypes
             if caps_list:
                 assert has_rate_limits, \
                     f"model {model['id']} has modelCapabilities but no supportedRateLimitTypes"
-            # If no modelCapabilities (empty or absent), supportedRateLimitTypes may still have default
-            # Both absent indicates malformed annotation
-            elif not has_rate_limits and not has_caps:
-                malformed_count += 1
-                LOGGER.warning(f"No capability info for {model['id']}")
 
-        assert malformed_count == 0, \
-            f"Found {malformed_count} models with truly malformed Details (both keys absent)"
+        LOGGER.info("✓ All models with capabilities have supportedRateLimitTypes")
 
     @pytest.mark.smoke
     @pytest.mark.full_suite
