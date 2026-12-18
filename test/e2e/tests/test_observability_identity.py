@@ -455,7 +455,8 @@ def test_prometheus_omits_identity_dimensions(organization_case):
         }
         if response.status_code == 200:
             body = response.json()
-            request["total_tokens"] = body.get("usage", {}).get("total_tokens")
+            request["usage"] = body.get("usage") or {}
+            request["request_id"] = response.headers.get("x-request-id")
         evidence["requests"].append(request)
         _write_evidence(evidence, directory)
         return response
@@ -490,13 +491,30 @@ def test_prometheus_omits_identity_dimensions(organization_case):
         if exported:
             exported["before"] = _export_snapshot(exported["sources"])
         _require_usage_logs()
+        capture_subscription, capture_organization = next(
+            iter(evidence["expected_organizations"].items())
+        )
+        capture_not_before = int(time.time())
+        _wait_for_loki_user_identity(
+            context,
+            capture_subscription,
+            capture_organization,
+            capture_not_before,
+            probe=lambda: inference(
+                keys[capture_subscription],
+                subscription=capture_subscription,
+                phase="capture",
+            ),
+        )
         loki_not_before = int(time.time())
+        measured_requests = {}
         for name, key in keys.items():
             for _ in range(REQUESTS_PER_SUBSCRIPTION):
                 response = inference(key, subscription=name, phase="measured")
                 assert response.status_code == 200, (
                     f"Inference for {name} returned HTTP {response.status_code}"
                 )
+                measured_requests.setdefault(name, []).append(evidence["requests"][-1])
         deadline = time.monotonic() + METRICS_TIMEOUT
         while True:
             evidence["after"] = _source_metrics(source)
@@ -561,6 +579,7 @@ def test_prometheus_omits_identity_dimensions(organization_case):
             context,
             evidence["expected_organizations"],
             loki_not_before,
+            measured_requests,
         )
         evidence["outcome"] = "passed"
     except Exception as exc:
@@ -571,55 +590,122 @@ def test_prometheus_omits_identity_dimensions(organization_case):
         _write_evidence(evidence, directory)
 
 
-def _wait_for_loki_identity_records(context, expected_organizations, not_before):
+def _wait_for_loki_user_identity(
+    context,
+    subscription,
+    organization_id,
+    not_before,
+    *,
+    probe,
+):
+    """Wait until the active usage-log configuration records user identity."""
+    deadline = time.monotonic() + METRICS_TIMEOUT
+    model_name = f"e2e/{context.model_ref}"
+    while True:
+        records = _usage_log_records(
+            model=model_name,
+            response_code=200,
+            subscription=subscription,
+            organization_id=organization_id,
+            not_before=not_before,
+        )
+        for item in reversed(records):
+            record = item.get("stream") or {}
+            if record.get("user_id") not in (None, "", "-"):
+                return record
+        assert time.monotonic() < deadline, (
+            "Usage logs did not include user_id after enabling logs.captureUser"
+        )
+        response = probe()
+        assert response.status_code == 200, (
+            f"Capture probe returned HTTP {response.status_code}"
+        )
+        time.sleep(2)
+
+
+def _wait_for_loki_identity_records(
+    context, expected_organizations, not_before, measured_requests
+):
     """Wait for measured records and verify identity and split token fields."""
     deadline = time.monotonic() + METRICS_TIMEOUT
     model_name = f"e2e/{context.model_ref}"
     while True:
-        observed = {}
+        observed = {subscription: [] for subscription in expected_organizations}
         missing = []
-        for subscription, organization_id in expected_organizations.items():
-            records = _usage_log_records(
-                response_code=200,
-                subscription=subscription,
-                organization_id=organization_id,
-                not_before=not_before,
-            )
-            if not records:
-                missing.append(subscription)
-                continue
-            observed[subscription] = records[-1].get("stream") or {}
+        for subscription, requests in measured_requests.items():
+            for request in requests:
+                request_id = request.get("request_id")
+                if not request_id:
+                    missing.append(f"{subscription} (no request ID)")
+                    continue
+                records = _usage_log_records(
+                    request_id=request_id,
+                    not_before=not_before,
+                )
+                if not records:
+                    missing.append(request_id)
+                    continue
+                observed[subscription].append(
+                    (records[-1].get("stream") or {}, request.get("usage") or {})
+                )
         if not missing:
             for subscription, organization_id in expected_organizations.items():
-                record = observed[subscription]
-                assert record.get("model") == model_name, (
-                    f"wrong model attribution for {subscription}: {record}"
+                assert observed[subscription], (
+                    f"no measured usage records for {subscription}"
                 )
-                assert record.get("subscription") == subscription, (
-                    f"wrong subscription attribution: {record}"
-                )
-                assert record.get("organization_id") == organization_id, (
-                    f"wrong organization attribution: {record}"
-                )
-                assert record.get("user_id") not in (None, "", "-"), (
-                    f"user identity was not preserved in Loki: {record}"
-                )
-                assert record.get("key_name") == subscription, (
-                    f"API key name was not preserved in Loki: {record}"
-                )
-                for field in (
-                    "tokens_total",
-                    "tokens_prompt",
-                    "tokens_completion",
-                    "tokens_cached",
-                ):
-                    value = record.get(field)
-                    assert value not in (None, "", "-"), (
-                        f"{field} was not preserved in Loki: {record}"
+                for record, usage in observed[subscription]:
+                    assert record.get("model") == model_name, (
+                        f"wrong model attribution for {subscription}: {record}"
                     )
-                    assert value.isdigit(), f"{field} is not numeric: {record}"
+                    assert record.get("subscription") == subscription, (
+                        f"wrong subscription attribution: {record}"
+                    )
+                    assert record.get("organization_id") == organization_id, (
+                        f"wrong organization attribution: {record}"
+                    )
+                    assert record.get("user_id") not in (None, "", "-"), (
+                        f"user identity was not preserved in Loki: {record}"
+                    )
+                    assert record.get("key_name") == subscription, (
+                        f"API key name was not preserved in Loki: {record}"
+                    )
+                    _assert_usage_log_tokens(record, usage)
             return observed
         assert time.monotonic() < deadline, (
             f"Loki usage records were not exported for subscriptions: {missing}"
         )
         time.sleep(2)
+
+
+def _assert_usage_log_tokens(record, usage):
+    """Require usage-log token fields to match the successful response usage."""
+    values = {}
+    for field in (
+        "tokens_total",
+        "tokens_prompt",
+        "tokens_completion",
+        "tokens_cached",
+    ):
+        value = record.get(field)
+        assert value not in (None, "", "-"), (
+            f"{field} was not preserved in Loki: {record}"
+        )
+        assert value.isdigit(), f"{field} is not numeric: {record}"
+        values[field] = int(value)
+
+    expected = {
+        "tokens_total": usage.get("total_tokens"),
+        "tokens_prompt": usage.get("prompt_tokens"),
+        "tokens_completion": usage.get("completion_tokens"),
+    }
+    for field, response_value in expected.items():
+        assert isinstance(response_value, int) and response_value > 0, (
+            f"successful response did not report consumed {field}: {usage}"
+        )
+        assert values[field] == response_value, (
+            f"{field} does not match successful response usage: "
+            f"log={values[field]}, response={response_value}, record={record}"
+        )
+    assert values["tokens_total"] == (
+        values["tokens_prompt"] + values["tokens_completion"]
+    ), f"usage-log total does not equal prompt plus completion: {record}"

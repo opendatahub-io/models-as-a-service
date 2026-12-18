@@ -66,7 +66,7 @@ labels from an observability installer, including `user`, `subscription`,
 policy. Verify the default-tenant policy after reconciliation:
 
 ```bash
-kubectl get telemetrypolicy maas-telemetry -n openshift-ingress -o json | \
+kubectl get telemetrypolicy maas-telemetry -n <gateway-namespace> -o json | \
   jq '(.spec.metrics.default.labels // {}) | with_entries(select(.key | IN("user", "subscription", "organization_id", "cost_center")))'
 # Expected: {}
 ```

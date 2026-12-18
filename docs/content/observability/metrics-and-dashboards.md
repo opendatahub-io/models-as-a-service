@@ -137,7 +137,8 @@ sum by (model) (authorized_hits_total)
 sum by (model) (rate(authorized_hits_total[5m]))
 
 # Total API request rate
-sum(rate(authorized_calls_total[5m]))
+(sum(rate(authorized_calls_total[5m])) OR vector(0)) +
+  (sum(rate(limited_calls_total[5m])) OR vector(0))
 ```
 
 **Request volume (capacity):**
@@ -159,7 +160,8 @@ sum(rate(vllm:request_success_total[5m])) /
 
 ```promql
 # Rate limit ratio (% rejected)
-(sum(limited_calls_total) / (sum(authorized_calls_total) + sum(limited_calls_total))) OR vector(0)
+(100 * sum(limited_calls_total) /
+  (sum(authorized_calls_total) + sum(limited_calls_total))) OR vector(0)
 
 # Rate limit violations per second by limitador namespace
 sum by (limitador_namespace) (rate(limited_calls_total[5m]))

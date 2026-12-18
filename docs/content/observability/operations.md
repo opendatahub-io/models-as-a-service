@@ -312,6 +312,13 @@ structured Loki access logs instead.
     dashboards cannot show requests that do not contain `user_id`; those
     requests are absent from per-user views.
 
+!!! note "Subscription attribution"
+    User-token requests without an `X-MaaS-Subscription` header are not
+    attributed to a subscription in Loki access logs. They are therefore
+    omitted from per-subscription token and request reports. See the
+    [header guidance in the 3.6 upgrade
+    guide](../migration/upgrade-to-3.6.md#controller-only-observability-upgrade).
+
 ### Available Metrics
 
 | Feature | Metric | Label |
