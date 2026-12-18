@@ -3502,6 +3502,71 @@ func TestAPIKeyCELPredicates(t *testing.T) {
 	})
 }
 
+// Startup only syncs the default gateway. A tenant gateway must drop the old
+// batch filter even when none of its other rules have changed.
+func TestMaaSAuthPolicyReconciler_TenantGateway_RemovesBatchIdentity(t *testing.T) {
+	ctx := context.Background()
+	gateway := newGatewayWithHostname("tenant-gateway", "tenant-gw-ns", "tenant.example.com")
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(testRESTMapper()).WithObjects(gateway).Build()
+	r := &MaaSAuthPolicyReconciler{
+		Client:           cl,
+		Scheme:           scheme,
+		GatewayNamespace: testTenantGatewayNamespace,
+		GatewayName:      testTenantGatewayName,
+	}
+	reconcile := func() bool {
+		t.Helper()
+		changed, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false,
+			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, []guardrailHeader{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	readPolicy := func() *unstructured.Unstructured {
+		t.Helper()
+		name := r.gatewayAuthPolicyName(gateway.Namespace, gateway.Name)
+		policy := tenantTestUnstructured(tenantreconcile.GVKAuthPolicy, gateway.Namespace, name)
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(policy), policy); err != nil {
+			t.Fatal(err)
+		}
+		return policy
+	}
+
+	reconcile()
+	live := readPolicy()
+	// Simulate a server-added default alongside the obsolete controller-owned filter.
+	if err := unstructured.SetNestedField(live.Object, "atomic", "spec", "defaults", "strategy"); err != nil {
+		t.Fatal(err)
+	}
+	path := []string{"spec", "defaults", "rules", "response", "success", "filters", "batch-identity"}
+	filter := map[string]any{
+		"key":      "identity",
+		"priority": int64(2),
+		"json": map[string]any{
+			"properties": map[string]any{"userid": map[string]any{"expression": celUsername}},
+		},
+	}
+	if err := unstructured.SetNestedField(live.Object, filter, path...); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcile()
+	updated := readPolicy()
+	if _, found, err := unstructured.NestedFieldNoCopy(updated.Object, path...); err != nil || found {
+		t.Fatalf("batch-identity after reconcile, found=%v, err=%v", found, err)
+	}
+	if got := nestedStringRequired(t, updated, "spec", "defaults", "strategy"); got != "atomic" {
+		t.Errorf("server-added strategy = %q, want atomic", got)
+	}
+	if reconcile() {
+		t.Fatal("unchanged tenant policy was rewritten")
+	}
+}
+
 // TestMaaSAuthPolicyReconciler_TenantGateway_OwnerReference verifies that the controller
 // sets an OwnerReference on gateway-scoped AuthPolicies created for tenant-specific gateways.
 // When the Gateway is deleted (e.g., via AITenant cascade deletion), Kubernetes garbage

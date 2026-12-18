@@ -404,8 +404,6 @@ const (
 	celGroups = `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
 		`? (has(auth.metadata.apiKeyValidation.groups) ? auth.metadata.apiKeyValidation.groups : []) : ` +
 		celNonAPIKeyGroups
-	// celGroupsString is celGroups as one comma-separated string, the form metrics labels read.
-	celGroupsString           = `(` + celGroups + `).join(",")`
 	celAPIKeyGroupsHeaderJSON = `(has(auth.metadata.apiKeyValidation.groupsJSON) ` +
 		`? auth.metadata.apiKeyValidation.groupsJSON ` +
 		`: (has(auth.metadata.apiKeyValidation.groups) ` +
@@ -1458,7 +1456,7 @@ allow {
 						"json": map[string]any{
 							"properties": map[string]any{
 								"groups":     map[string]any{"expression": celGroups},
-								"groups_str": map[string]any{"expression": celGroupsString},
+								"groups_str": map[string]any{"expression": fmt.Sprintf(`(%s).join(",")`, celGroups)},
 								"userid": map[string]any{
 									"expression": celUsername,
 								},
@@ -1512,38 +1510,6 @@ allow {
 							},
 						},
 						"metrics": true, "priority": int64(0),
-					},
-					// A Batch API request names no model, so the identity filter above is
-					// skipped and the batch creation limit (ensureBatchCreationLimits)
-					// would have no user to count. This entry publishes auth.identity on
-					// the requests that limit counts. The identity filter is not widened
-					// instead: it reads subscription-info, which these requests do not
-					// fetch. With a client-sent x-gateway-model-name the identity filter
-					// runs and this entry stays out of its way.
-					//
-					// userid is the counter. The other properties are the ones the tenant
-					// TelemetryPolicy labels read: Kuadrant evaluates those labels with
-					// every rate-limit request, and one that cannot be resolved drops the
-					// limit for that request. No subscription is selected on a batch path.
-					//
-					// It has a priority of its own because Authorino cancels the other
-					// response items of a priority when one of them fails.
-					"batch-identity": map[string]any{
-						"when": []any{
-							map[string]any{
-								"predicate": celBatchCreationRequest + ` && !` + celModelIdentityAvailable,
-							},
-						},
-						"key": "identity",
-						"json": map[string]any{
-							"properties": map[string]any{
-								"userid":                map[string]any{"expression": celUsername},
-								"groups_str":            map[string]any{"expression": celGroupsString},
-								"selected_subscription": map[string]any{"expression": `""`},
-								"subscription_info":     map[string]any{"expression": `{}`},
-							},
-						},
-						"metrics": false, "priority": int64(2),
 					},
 				},
 			},
@@ -2038,19 +2004,24 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 	}
 
 	currentSpec, _, _ := unstructured.NestedMap(existing.Object, "spec")
-	if err := unstructured.SetNestedMap(existing.Object, spec, "spec"); err != nil {
+	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) &&
+		(guardrailHeaders != nil || !basePolicyHasStaleGuardrailFields(currentSpec)) &&
+		!basePolicyHasStaleSubscriptionHeaderFields(currentSpec, subscriptionHeaders) {
+		// specMatchesDesired ignores extra fields. Remove only the obsolete batch
+		// filter when the rest matches so Kuadrant's defaults stay intact.
+		path := []string{"spec", "defaults", "rules", "response", "success", "filters", "batch-identity"}
+		if _, found, _ := unstructured.NestedFieldNoCopy(existing.Object, path...); !found {
+			log.Info("gateway AuthPolicy unchanged, skipping update", "name", authPolicyName)
+			return false, nil
+		}
+		unstructured.RemoveNestedField(existing.Object, path...)
+	} else if err := unstructured.SetNestedMap(existing.Object, spec, "spec"); err != nil {
 		return false, fmt.Errorf("failed to set gateway AuthPolicy spec for update: %w", err)
 	}
 	// Ensure OwnerReferences are set on existing gateway AuthPolicies when the
 	// Gateway exists (handles upgrade from pre-ownerref versions).
 	if gateway != nil {
 		setGatewayOwnerReference(gateway, existing)
-	}
-	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) &&
-		(guardrailHeaders != nil || !basePolicyHasStaleGuardrailFields(currentSpec)) &&
-		!basePolicyHasStaleSubscriptionHeaderFields(currentSpec, subscriptionHeaders) {
-		log.Info("gateway AuthPolicy unchanged, skipping update", "name", authPolicyName)
-		return false, nil
 	}
 	if err := r.Update(ctx, existing); err != nil {
 		return false, fmt.Errorf("failed to update gateway AuthPolicy: %w", err)
