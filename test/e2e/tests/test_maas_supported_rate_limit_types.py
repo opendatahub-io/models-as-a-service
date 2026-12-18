@@ -30,9 +30,11 @@ def maas_models_fixture(
 ) -> list:
     """Fixture for /v1/models endpoint using available test fixtures."""
     import requests
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     
     url = f"{gateway_url}/v1/models"
-    resp = requests.get(url, headers=headers, timeout=30)
+    resp = requests.get(url, headers=headers, timeout=30, verify=False)
     resp.raise_for_status()
     
     models = resp.json().get("data", [])
