@@ -19,25 +19,22 @@ Derivation rules (intersection semantics):
 """
 
 import pytest
-import requests
 import logging
 
 LOGGER = logging.getLogger(__name__)
 
 @pytest.fixture(scope="class")
 def maas_models_fixture(
-    request_session_http: requests.Session,
-    base_url: str,
-    maas_headers: dict,
+    gateway_url: str,
+    headers: dict,
 ) -> list:
-    """Minimal fixture for /v1/models endpoint - doesn't require cluster setup."""
-    from tests.ai_gateway.models_as_a_service.utils import get_maas_models_response
-
-    resp = get_maas_models_response(
-        session=request_session_http,
-        base_url=base_url,
-        headers=maas_headers,
-    )
+    """Fixture for /v1/models endpoint using available test fixtures."""
+    import requests
+    
+    url = f"{gateway_url}/v1/models"
+    resp = requests.get(url, headers=headers, timeout=30)
+    resp.raise_for_status()
+    
     models = resp.json().get("data", [])
     assert models, "no models returned from /v1/models"
     return models
