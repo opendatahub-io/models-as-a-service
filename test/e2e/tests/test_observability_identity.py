@@ -172,11 +172,15 @@ def _export_snapshot(sources):
     }
 
 
-def _hits(snapshot):
+def _hits(snapshot, expected_labels):
     return sum(
         sample["value"]
         for sample in snapshot["samples"]
         if sample["metric"] in {"authorized_hits", "authorized_hits_total"}
+        and all(
+            sample["labels"].get(key) == value
+            for key, value in expected_labels.items()
+        )
     )
 
 
@@ -430,6 +434,11 @@ def test_prometheus_omits_identity_dimensions(organization_case):
     """Prometheus keeps model metrics while identity attribution remains in Loki."""
     context, keys, evidence, directory = organization_case
     source = evidence["metrics_source"]
+    expected_metric_labels = {
+        "tenant_name": context.tenant_name,
+        "tenant_namespace": context.tenant_namespace,
+        "model": f"e2e/{context.model_ref}",
+    }
 
     def inference(api_key, *, subscription, phase):
         response = helper._inference(
@@ -469,7 +478,7 @@ def test_prometheus_omits_identity_dimensions(organization_case):
         deadline = time.monotonic() + 90
         while True:
             evidence["before"] = _source_metrics(source)
-            if _hits(evidence["before"]) > 0:
+            if _hits(evidence["before"], expected_metric_labels) > 0:
                 break
             assert time.monotonic() < deadline, (
                 "No metered warm-up requests were observed"
@@ -492,7 +501,9 @@ def test_prometheus_omits_identity_dimensions(organization_case):
         while True:
             evidence["after"] = _source_metrics(source)
             _write_evidence(evidence, directory)
-            if _hits(evidence["after"]) > _hits(evidence["before"]):
+            if _hits(evidence["after"], expected_metric_labels) > _hits(
+                evidence["before"], expected_metric_labels
+            ):
                 break
             assert time.monotonic() < deadline, (
                 "Limitador authorized_hits did not increase"
@@ -500,7 +511,11 @@ def test_prometheus_omits_identity_dimensions(organization_case):
             time.sleep(2)
         for sample in evidence["after"]["samples"]:
             labels = sample["labels"]
-            if sample["metric"] in {"authorized_hits", "authorized_hits_total"}:
+            if (
+                sample["metric"] in {"authorized_hits", "authorized_hits_total"}
+                and labels.get("tenant_name") == context.tenant_name
+                and labels.get("tenant_namespace") == context.tenant_namespace
+            ):
                 assert labels.get("model"), f"model label is missing: {labels}"
             for forbidden in ("user", "subscription", "organization_id", "cost_center"):
                 assert forbidden not in labels, (
@@ -512,7 +527,8 @@ def test_prometheus_omits_identity_dimensions(organization_case):
                 exported["after"] = _export_snapshot(exported["sources"])
                 _write_evidence(evidence, directory)
                 if all(
-                    _hits(exported["after"][stage]) > _hits(exported["before"][stage])
+                    _hits(exported["after"][stage], expected_metric_labels)
+                    > _hits(exported["before"][stage], expected_metric_labels)
                     for stage in ("collector", "scrape")
                 ):
                     break
@@ -523,7 +539,12 @@ def test_prometheus_omits_identity_dimensions(organization_case):
             for stage, snapshot in exported["after"].items():
                 for sample in snapshot["samples"]:
                     labels = sample["labels"]
-                    if sample["metric"] in {"authorized_hits", "authorized_hits_total"}:
+                    if (
+                        sample["metric"]
+                        in {"authorized_hits", "authorized_hits_total"}
+                        and labels.get("tenant_name") == context.tenant_name
+                        and labels.get("tenant_namespace") == context.tenant_namespace
+                    ):
                         assert labels.get("model"), (
                             f"{stage}: model label is missing: {labels}"
                         )

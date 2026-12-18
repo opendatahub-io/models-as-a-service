@@ -289,7 +289,7 @@ structured Loki access logs instead.
 | Feature | Blocker | Workaround |
 |---------|---------|------------|
 | **`model` label on `authorized_calls_total` / `limited_calls_total`** | Kuadrant wasm-shim doesn't pass `responseBodyJSON` context | Use `authorized_hits_total` for per-model breakdown |
-| **Input/output token split in Prometheus** | TokenRateLimitPolicy sends a single `hits_addend` | Use total tokens via `authorized_hits_total`; the OTel/Loki access-log path provides `tokens_prompt`, `tokens_completion`, and `tokens_total` |
+| **Input/output token split in Prometheus** | TokenRateLimitPolicy sends a single `hits_addend` | Use total tokens via `authorized_hits_total`; the OTel/Loki access-log path provides `tokens_prompt`, `tokens_completion`, and `tokens_total`, but streamed values can be zero or truncated when the usage object spans SSE chunks |
 | **Input/output per user in Prometheus** | User identity is intentionally not a Prometheus label | Use the Loki Usage dashboard; vLLM prompt/gen metrics remain per-model |
 | **Rate-limited in Istio metrics** | WASM plugin `sendLocalReply()` short-circuits filter chain | Use `limited_calls_total` from Limitador (has correct labels) |
 | **Policy health metrics** | `kuadrant_policies_enforced`, `kuadrant_policies_total` not in RHCL 1.x | `limitador_up` and `datastore_partitioned` available now |
@@ -301,14 +301,23 @@ structured Loki access logs instead.
     Prometheus provides model-level total token consumption via
     `authorized_hits_total`. The OTel/Loki access-log path provides
     per-user/organization detail and split `tokens_prompt`,
-    `tokens_completion`, and `tokens_total` fields.
+    `tokens_completion`, and `tokens_total` fields. For streamed responses,
+    these access-log fields can be zero or truncated when the provider splits
+    the usage values across SSE chunks.
+
+!!! warning "Per-user logs"
+    `logs.captureUser` defaults to `false`. Review the [privacy guidance in
+    Setup](setup.md#privacy) before opting in with
+    `logs.captureUser: true` and recommending per-user logs. User-scoped
+    dashboards cannot show requests that do not contain `user_id`; those
+    requests are absent from per-user views.
 
 ### Available Metrics
 
 | Feature | Metric | Label |
 |---------|--------|-------|
 | **Latency per tenant** | `istio_request_duration_milliseconds_bucket` | `tenant_namespace`, `tenant_name` |
-| **Tokens per user** | OTel/Loki access logs | `user_id`, `organization_id`, `subscription`, `model` |
+| **Tokens per user (when `logs.captureUser` is true)** | OTel/Loki access logs | `user_id`, `organization_id`, `subscription`, `model` |
 | **Tokens per subscription** | OTel/Loki access logs | `subscription`, `organization_id`, `tenant_name` |
 | **Tokens per model** | `authorized_hits_total` | `model`, `tenant_name`, `tenant_namespace` |
 | **Requests per user** | OTel/Loki access logs | `user_id`, `organization_id`, `subscription` |

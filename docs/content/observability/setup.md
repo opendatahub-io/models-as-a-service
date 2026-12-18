@@ -163,8 +163,11 @@ On a cluster with a local LokiStack, the Secret alone does not make the maas-api
 !!! warning "Privacy"
     Structured access logs record request attributes.
     User identity (`user_id`) is included only when `MaasTenantConfig.spec.telemetry.logs.captureUser` is `true`.
+    `metrics.captureUser: true` is a legacy compatibility setting and does not
+    enable log attribution. It defaults to `false`, so existing tenants must
+    separately opt in with `logs.captureUser: true`.
     Tenant attribution (`tenant_name` and `service.namespace`) is always included from controller-resolved values. Cluster attribution is owned by the telemetry collector.
-    Organization ID (`organization_id`) is included by default when the field is set on the `MaaSSubscription`. Set `MaasTenantConfig.spec.telemetry.logs.captureOrganization` to `false` to omit it. Independent of `metrics.captureOrganization`.
+    Organization ID (`organization_id`) is included by default when the field is set on the `MaaSSubscription`. Set `MaasTenantConfig.spec.telemetry.logs.captureOrganization` to `false` to omit it. Independent of `metrics.captureOrganization`; organization capture can therefore be disabled separately.
     Cost center is included when that field is set on the `MaaSSubscription`.
     Inference identity correlation is always included: `fairness_id`, `priority_class`, `identity_resolution_outcome`, and `request_id`. `fairness_id` is the AITenant fairness ID for subscription-attributed traffic and is `unattributed` on explicitly allowlisted unmapped routes.
     Review GDPR/privacy requirements, retention, and dashboard access before enabling either setting.

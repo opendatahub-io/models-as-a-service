@@ -268,7 +268,7 @@ Keep no other RateLimitPolicy on the batch route: with two on one route, Kuadran
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | captureOrganization | bool | No | `true` | Legacy compatibility field; organization identity is retained in usage logs, not Prometheus metrics |
-| captureUser | bool | No | `false` | Legacy compatibility field; user identity is retained in usage logs, not Prometheus metrics |
+| captureUser | bool | No | `false` | Legacy compatibility field; setting this does not enable `logs.captureUser`; user identity is retained in usage logs, not Prometheus metrics |
 | captureGroup | bool | No | `false` | Legacy compatibility field; group identity is not emitted as a Prometheus metric dimension |
 | captureModelUsage | bool | No | `true` | Capture per-model usage metrics |
 
@@ -276,8 +276,8 @@ Keep no other RateLimitPolicy on the batch route: with two on one route, Kuadran
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| captureUser | bool | No | `false` | Include the authenticated user ID as `user_id` on usage logs. Independent of `metrics.captureUser`. May have privacy implications; ensure compliance before enabling. |
-| captureOrganization | bool | No | `true` | Include the subscription organization ID as `organization_id` on usage logs. Independent of `metrics.captureOrganization`. |
+| captureUser | bool | No | `false` | Include the authenticated user ID as `user_id` on usage logs. Existing tenants must explicitly opt in here; this is independent of `metrics.captureUser`. May have privacy implications; review the observability Setup privacy guidance before enabling. |
+| captureOrganization | bool | No | `true` | Include the subscription organization ID as `organization_id` on usage logs. Independent of `metrics.captureOrganization`; set to `false` to disable organization capture. |
 
 ---
 

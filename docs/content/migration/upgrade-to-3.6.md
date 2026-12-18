@@ -49,7 +49,27 @@ Further costs while a cluster has both generations:
 - Historical quota counters remain keyed by subscription identity inside
   Limitador, but Prometheus usage labels are now bounded: model and tenant
   dimensions remain, while user, subscription, organization, and cost-center
-  attribution is retained in structured Loki access logs.
+  attribution is retained in structured Loki access logs. For token requests
+  where maas-api selects a subscription without an incoming
+  `X-MaaS-Subscription` header, the Loki `subscription` field is empty; this
+  also applies to local `429` responses, whose fallback can only read the
+  request header. Send the trusted header when Loki subscription attribution is
+  required. API-key requests bound to a subscription receive that header from
+  the gateway.
+
+### Controller-only observability upgrade
+
+After a controller-only upgrade, the first tenant reconciliation re-applies the
+current default-tenant `maas-telemetry` policy. This replaces stale metric
+labels from an observability installer, including `user`, `subscription`,
+`organization_id`, and `cost_center`; those labels must not remain in the live
+policy. Verify the default-tenant policy after reconciliation:
+
+```bash
+kubectl get telemetrypolicy maas-telemetry -n openshift-ingress -o json | \
+  jq '(.spec.metrics.default.labels // {}) | with_entries(select(.key | IN("user", "subscription", "organization_id", "cost_center")))'
+# Expected: {}
+```
 
 If the cluster still uses per-subscription TRLP limit names from before rate grouping, those names still change to `tokens-{limit}-per-{window}` on upgrade. That rename is independent of short IDs and can still start fresh Limitador counters for the current window.
 

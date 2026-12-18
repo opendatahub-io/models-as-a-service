@@ -511,8 +511,8 @@ def _limitador_source():
     return {"namespace": namespace, "service": service_name, "port": 8080}
 
 
-def _limitador_identity_samples(source):
-    """Read model-scoped authorized_hits with bounded identity labels."""
+def _limitador_identity_samples(source, expected_labels):
+    """Read the expected model/tenant authorized_hits with bounded identity labels."""
     path = (
         f"/api/v1/namespaces/{source['namespace']}/services/"
         f"{source['service']}:{source['port']}/proxy/metrics"
@@ -525,6 +525,8 @@ def _limitador_identity_samples(source):
             continue
         labels = dict(_METRIC_LABEL_RE.findall(line.split("}", 1)[0]))
         if "model" not in labels:
+            continue
+        if any(labels.get(key) != value for key, value in expected_labels.items()):
             continue
         assert not (
             {"user", "subscription", "organization_id", "cost_center"} & labels.keys()
@@ -802,6 +804,7 @@ def pool_model():
             "subscription": subscription,
             "api_key": api_key,
             "model": model,
+            "response_model": served_id,
             "objective": objective_name,
             "uid": uid,
         }
@@ -1059,8 +1062,12 @@ class TestInferencePriority:
         ]
         baseline_counter = _epp_fairness_counter(baseline_samples, DEFAULT_AITENANT_NAME)
         if limitador_enforced:
+            expected_limitador_labels = {
+                "tenant_name": DEFAULT_AITENANT_NAME,
+                "model": pool_model["response_model"],
+            }
             baseline_limitador_samples = _limitador_identity_samples(
-                limitador_source
+                limitador_source, expected_limitador_labels
             )
             baseline_limitador_matching = [
                 sample for sample in baseline_limitador_samples
@@ -1108,7 +1115,9 @@ class TestInferencePriority:
             )
 
         def limitador_metric_agrees():
-            samples = _limitador_identity_samples(limitador_source)
+            samples = _limitador_identity_samples(
+                limitador_source, expected_limitador_labels
+            )
             matching = [
                 sample for sample in samples
                 if sample.get("labels", {}).get("priority_class") == "critical"

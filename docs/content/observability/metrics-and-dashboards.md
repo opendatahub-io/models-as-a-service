@@ -6,12 +6,12 @@
 
 | Metric | Type | Labels | Use For |
 |--------|------|--------|---------|
-| `authorized_hits` | Counter | `tenant_name`, `tenant_namespace`, `priority_class`, `identity_resolution_outcome`, `model` | Model-level token consumption (input + output) |
-| `authorized_calls` | Counter | `tenant_name`, `tenant_namespace`, `priority_class`, `identity_resolution_outcome` | Model-independent API request volume |
-| `limited_calls` | Counter | `limitador_namespace` | **Rate Limiting** - Requests denied due to quotas |
+| `authorized_hits_total` | Counter | `tenant_name`, `tenant_namespace`, `priority_class`, `identity_resolution_outcome`, `model` | Model-level token consumption (input + output) |
+| `authorized_calls_total` | Counter | `tenant_name`, `tenant_namespace`, `priority_class`, `identity_resolution_outcome` | Model-independent API request volume |
+| `limited_calls_total` | Counter | `limitador_namespace` | **Rate Limiting** - Requests denied due to quotas |
 
 !!! note "`model` label availability"
-    `model` is only available on `authorized_hits`. Prometheus metrics intentionally do not contain user, subscription, organization, or cost-center labels. Use the structured access-log dashboards for identity, billing, and per-organization usage.
+    `model` is only available on `authorized_hits_total`. Prometheus metrics intentionally do not contain user, subscription, organization, or cost-center labels. Use the structured access-log dashboards for identity, billing, and per-organization usage.
 
 !!! note "Total tokens only"
     Token consumption is reported as total tokens (prompt + completion) per request. Input/output split requires upstream Kuadrant wasm-shim changes.
@@ -29,17 +29,34 @@
 
 Istio Telemetry adds only bounded tenant scope to gateway latency. Subscription
 and organization attribution is available from structured access logs, not from
-Prometheus series. See [Identity headers](../architecture-internals/authentication-internals.md#identity-headers-and-defense-in-depth).
+Prometheus series. The controller-rendered `REQUEST_DURATION` override supplies
+the tenant labels shown below; a standalone provider-only Telemetry without
+these overrides does not add them. See [Identity headers](../architecture-internals/authentication-internals.md#identity-headers-and-defense-in-depth).
 
 ```yaml
 apiVersion: telemetry.istio.io/v1
 kind: Telemetry
 metadata:
   name: latency-per-subscription
+  namespace: <gateway-namespace>
 spec:
+  selector:
+    matchLabels:
+      gateway.networking.k8s.io/gateway-name: <gateway-name>
   metrics:
-   - providers:
-     - name: prometheus
+    - providers:
+        - name: prometheus
+      overrides:
+        - match:
+            metric: REQUEST_DURATION
+            mode: CLIENT_AND_SERVER
+          tagOverrides:
+            tenant_name:
+              operation: UPSERT
+              value: '"<tenant-name>"'
+            tenant_namespace:
+              operation: UPSERT
+              value: '"<tenant-namespace>"'
 ```
 
 ### Limitador Metrics
@@ -114,20 +131,20 @@ See [vLLM metrics docs](https://docs.vllm.ai/en/stable/usage/metrics/).
 
 ```promql
 # Total tokens per model
-sum by (model) (authorized_hits)
+sum by (model) (authorized_hits_total)
 
 # Token rate per model (tokens/sec)
-sum by (model) (rate(authorized_hits[5m]))
+sum by (model) (rate(authorized_hits_total[5m]))
 
 # Total API request rate
-sum(rate(authorized_calls[5m]))
+sum(rate(authorized_calls_total[5m]))
 ```
 
 **Request volume (capacity):**
 
 ```promql
 # Request rate by tenant
-sum by (tenant_name, tenant_namespace) (rate(authorized_calls[5m]))
+sum by (tenant_name, tenant_namespace) (rate(authorized_calls_total[5m]))
 ```
 
 **Inference success rate:**
@@ -142,10 +159,10 @@ sum(rate(vllm:request_success_total[5m])) /
 
 ```promql
 # Rate limit ratio (% rejected)
-(sum(limited_calls) / (sum(authorized_calls) + sum(limited_calls))) OR vector(0)
+(sum(limited_calls_total) / (sum(authorized_calls_total) + sum(limited_calls_total))) OR vector(0)
 
 # Rate limit violations per second by limitador namespace
-sum by (limitador_namespace) (rate(limited_calls[5m]))
+sum by (limitador_namespace) (rate(limited_calls_total[5m]))
 ```
 
 **Latency (tenant scope):**
@@ -212,6 +229,6 @@ validate the Prometheus label boundary and the Loki query/schema contract.
     Dashboards use `rate()` on vLLM counters to handle pod restarts correctly. `NaN` (when no traffic) is filtered to default to 100%.
 
 !!! info "Tokens vs Requests"
-    **Model-level token consumption** (`authorized_hits`) is for operational
-    aggregates. **Request counts** (`authorized_calls`) are for capacity
+    **Model-level token consumption** (`authorized_hits_total`) is for operational
+    aggregates. **Request counts** (`authorized_calls_total`) are for capacity
     planning. Use OTel/Loki access logs for billing and identity attribution.
