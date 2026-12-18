@@ -314,13 +314,12 @@ spec:
       kind: Panel
       spec:
         display:
-          name: "Token consumption (rolling 2-hour window)"
-          # The fixed [2h] lookback was introduced to avoid gaps at Loki query-split boundaries.
-          # It is independent of the selected dashboard time range.
+          name: "Token consumption chart"
           description: >-
-            Each point includes total tokens from successful requests (2xx) during the
-            preceding two hours, which may include usage before your selected time
-            range. **Total tokens** shows consumption within the selected range.
+            Each point counts tokens from successful requests (2xx) during the
+            interval ending at that point. For points one minute apart, each point
+            counts one minute of usage. Intervals without requests have no point.
+            **Total tokens** covers the selected time range.
             **View by** groups the chart by model, subscription, or API key.
         plugin:
           kind: TimeSeriesChart
@@ -356,7 +355,7 @@ spec:
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
-                    | unwrap tokens_total [2h]))
+                    | unwrap tokens_total [$__interval]))
 
     tokenConsumptionTable:
       kind: Panel
