@@ -19,16 +19,29 @@ Derivation rules (intersection semantics):
 """
 
 import pytest
+import requests
 import logging
 
 LOGGER = logging.getLogger(__name__)
 
+@pytest.fixture(scope="class")
+def test_maas_models(
+    request_session_http: requests.Session,
+    base_url: str,
+    maas_headers: dict,
+) -> list:
+    """Minimal fixture for /v1/models endpoint - doesn't require cluster setup."""
+    from tests.ai_gateway.models_as_a_service.utils import get_maas_models_response
 
-@pytest.mark.usefixtures(
-    "maas_inference_service_tinyllama",
-    "maas_unprivileged_model_namespace",
-    "maas_controller_enabled_latest",
-)
+    resp = get_maas_models_response(
+        session=request_session_http,
+        base_url=base_url,
+        headers=maas_headers,
+    )
+    models = resp.json().get("data", [])
+    assert models, "no models returned from /v1/models"
+    return models
+
 @pytest.mark.xdist_group("supported_rate_limits_discovery")
 class TestMaasSupportedRateLimitTypes:
     """
@@ -42,7 +55,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_models_endpoint_returns_supported_rate_limit_types(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 1: /v1/models endpoint includes supportedRateLimitTypes field.
@@ -52,10 +65,10 @@ class TestMaasSupportedRateLimitTypes:
         """
         LOGGER.info("Testing /v1/models returns supportedRateLimitTypes field")
 
-        assert isinstance(maas_models, list), "maas_models should be a list"
-        assert len(maas_models) > 0, "no models returned from /v1/models"
+        assert isinstance(test_maas_models, list), "test_maas_models should be a list"
+        assert len(test_maas_models) > 0, "no models returned from /v1/models"
 
-        for model in maas_models:
+        for model in test_maas_models:
             assert "id" in model, f"model {model} missing 'id'"
 
             details = model.get("modelDetails", {})
@@ -74,7 +87,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_chat_completions_advertises_token_and_request(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 2: Chat-completions capability → ["token", "request"].
@@ -86,7 +99,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Find a model with chat-completions capability
         chat_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             caps = details.get("modelCapabilities", [])
             if "chat-completions" in caps and len(caps) == 1:
@@ -105,7 +118,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_rerank_advertises_request_only(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 3: Rerank capability → ["request"] (request-only).
@@ -117,7 +130,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Find a model with rerank capability
         rerank_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             caps = details.get("modelCapabilities", [])
             if "rerank" in caps and len(caps) == 1:
@@ -136,7 +149,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_embeddings_advertises_token_and_request(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 4: Embeddings capability → ["token", "request"].
@@ -147,7 +160,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Find a model with embeddings capability
         emb_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             caps = details.get("modelCapabilities", [])
             if "embeddings" in caps and len(caps) == 1:
@@ -166,7 +179,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_image_capability_advertises_request_only(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 5: Image capabilities (image-*) → ["request"].
@@ -177,7 +190,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Find a model with image-* capability
         image_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             caps = details.get("modelCapabilities", [])
             if any(c.startswith("image-") for c in caps) and len(caps) == 1:
@@ -196,7 +209,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_audio_capability_advertises_request_only(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 6: Audio capabilities (audio-*) → ["request"].
@@ -207,7 +220,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Find a model with audio-* capability
         audio_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             caps = details.get("modelCapabilities", [])
             if any(c.startswith("audio-") for c in caps) and len(caps) == 1:
@@ -226,7 +239,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_multi_capability_intersection_chat_plus_rerank(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 7: Intersection semantics for multi-capability models.
@@ -241,7 +254,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Find a model with both chat and rerank
         multi_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             caps = details.get("modelCapabilities", [])
             if "chat-completions" in caps and "rerank" in caps and len(caps) == 2:
@@ -260,7 +273,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_multi_capability_intersection_chat_plus_embeddings(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 8: Intersection for chat-completions + embeddings.
@@ -271,7 +284,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Find a model with both chat and embeddings
         multi_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             caps = details.get("modelCapabilities", [])
             if "chat-completions" in caps and "embeddings" in caps and len(caps) == 2:
@@ -290,7 +303,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_unknown_capability_defaults_to_request_only(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 9: Unknown/unrecognized capabilities default to ["request"].
@@ -302,7 +315,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Find a model with unknown capability
         unknown_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             caps = details.get("modelCapabilities", [])
             known = {"chat-completions", "embeddings", "rerank",
@@ -323,7 +336,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_consumer_discovers_quota_mechanisms_before_subscription(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 10: End-to-end consumer workflow.
@@ -336,7 +349,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Simulate consumer checking which models support token quotas
         token_capable_models = []
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             rate_limits = details.get("supportedRateLimitTypes", [])
             if "token" in rate_limits:
@@ -347,7 +360,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # Simulate consumer checking which models support request quotas
         request_capable_models = []
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             rate_limits = details.get("supportedRateLimitTypes", [])
             if "request" in rate_limits:
@@ -357,7 +370,7 @@ class TestMaasSupportedRateLimitTypes:
         # Request is supported by everything, so should find all models
         # Count models that explicitly advertise supportedRateLimitTypes
         models_with_rate_limit_info = [
-            m["id"] for m in maas_models
+            m["id"] for m in test_maas_models
             if m.get("modelDetails", {}).get("supportedRateLimitTypes")
         ]
         # When advertised, every model must include "request" (default for all capabilities)
@@ -368,7 +381,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_malformed_capabilities_json_leaves_field_absent(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 11: Malformed capabilities JSON → supportedRateLimitTypes absent.
@@ -381,7 +394,7 @@ class TestMaasSupportedRateLimitTypes:
 
         # In a healthy environment, all models should have valid JSON
         malformed_count = 0
-        for model in maas_models:
+        for model in test_maas_models:
             details = model.get("modelDetails", {})
             # Empty capability annotation ([]) is valid:
             # - modelCapabilities may be omitted (empty list not advertised)
@@ -407,7 +420,7 @@ class TestMaasSupportedRateLimitTypes:
     @pytest.mark.full_suite
     def test_order_independence_of_capabilities_array(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 12: Supported rate limit types are independent of capability order.
@@ -423,7 +436,7 @@ class TestMaasSupportedRateLimitTypes:
         # This is primarily tested at unit level in PR 1965's test_maas_model_ref.py
         # Here we just validate that all multi-capability models have consistent results
         multi_cap_models = [
-            m for m in maas_models
+            m for m in test_maas_models
             if len(m.get("modelDetails", {}).get("modelCapabilities", [])) > 1
         ]
 
@@ -435,7 +448,6 @@ class TestMaasSupportedRateLimitTypes:
                 f"{model['id']}: rate_limits should never be empty"
 
         LOGGER.info(f"✓ Validated {len(multi_cap_models)} multi-capability models")
-
 
 @pytest.mark.usefixtures(
     "maas_inference_service_tinyllama",
@@ -456,7 +468,7 @@ class TestMaasSupportedRateLimitTypesWithSubscriptions:
     @pytest.mark.full_suite
     def test_consumer_creates_token_subscription_for_token_capable_model(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 13: Consumer discovers token-capable model and creates token quota.
@@ -468,7 +480,7 @@ class TestMaasSupportedRateLimitTypesWithSubscriptions:
 
         # Find first token-capable model
         token_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             rate_limits = model.get("modelDetails", {}).get("supportedRateLimitTypes", [])
             if "token" in rate_limits:
                 token_model = model
@@ -489,7 +501,7 @@ class TestMaasSupportedRateLimitTypesWithSubscriptions:
     @pytest.mark.full_suite
     def test_consumer_creates_request_subscription_for_rerank_model(
         self,
-        maas_models: list,
+        test_maas_models: list,
     ) -> None:
         """
         Scenario 14: Consumer discovers request-only (rerank) model and creates request quota.
@@ -501,7 +513,7 @@ class TestMaasSupportedRateLimitTypesWithSubscriptions:
 
         # Find first request-only model (rerank)
         request_only_model = None
-        for model in maas_models:
+        for model in test_maas_models:
             rate_limits = model.get("modelDetails", {}).get("supportedRateLimitTypes", [])
             # Find models with request but not token
             if "request" in rate_limits and "token" not in rate_limits:
