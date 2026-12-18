@@ -123,11 +123,8 @@ func maasModelRefToModel(u *unstructured.Unstructured) *Model {
 				d.ModelCapabilities = caps
 				d.SupportedRateLimitTypes = GetSupportedRateLimitTypes(caps)
 			}
-		} else {
-			// Initialize SupportedRateLimitTypes with request-only default when no capabilities annotation
-			d.SupportedRateLimitTypes = GetSupportedRateLimitTypes(nil)
 		}
-		if d.DisplayName != "" || d.Description != "" || d.GenAIUseCase != "" || d.ContextWindow != "" || len(d.ModelCapabilities) > 0 || len(d.SupportedRateLimitTypes) > 0 {
+		if d.DisplayName != "" || d.Description != "" || d.GenAIUseCase != "" || d.ContextWindow != "" || len(d.ModelCapabilities) > 0 {
 			details = &d
 		}
 	}

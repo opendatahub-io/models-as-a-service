@@ -407,8 +407,7 @@ func TestListingModels(t *testing.T) { //nolint:maintidx // table-driven test wi
 			},
 			AssertDetails: func(t *testing.T, model models.Model) {
 				t.Helper()
-				require.NotNil(t, model.Details, "Expected modelDetails to be populated with default supportedRateLimitTypes")
-				assert.Equal(t, []string{"request"}, model.Details.SupportedRateLimitTypes, "Expected default supportedRateLimitTypes when annotations are empty")
+				assert.Nil(t, model.Details, "Expected modelDetails to be nil when annotation values are empty strings")
 			},
 		},
 	}
