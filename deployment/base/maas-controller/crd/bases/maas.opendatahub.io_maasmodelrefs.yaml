@@ -55,6 +55,29 @@ spec:
           spec:
             description: MaaSModelSpec defines the desired state of MaaSModelRef
             properties:
+              capabilities:
+                description: Capabilities declares the API protocols this model supports.
+                properties:
+                  responses:
+                    description: |-
+                      Responses selects how Responses requests reach this model.
+                      Omission is equivalent to mode ChatCompletions.
+                    properties:
+                      mode:
+                        default: ChatCompletions
+                        description: |-
+                          Mode selects the backend adapter. It does not enable Responses on a
+                          tenant that has Responses disabled.
+                          ChatCompletions: translate Responses requests to Chat Completions.
+                          Native: forward native Responses requests to the backend.
+                          Unsupported: reject Responses requests for this model.
+                        enum:
+                        - ChatCompletions
+                        - Native
+                        - Unsupported
+                        type: string
+                    type: object
+                type: object
               endpointOverride:
                 description: |-
                   EndpointOverride, when set, overrides the endpoint URL that the controller

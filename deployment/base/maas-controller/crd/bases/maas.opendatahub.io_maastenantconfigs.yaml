@@ -355,6 +355,49 @@ spec:
                         type: object
                     type: object
                 type: object
+              responses:
+                description: |-
+                  Responses selects the Responses tools available to this tenant. It has
+                  no effect unless AITenant.spec.responses.enabled is true.
+                properties:
+                  webSearch:
+                    description: |-
+                      WebSearch enables the hosted web_search tool. Omission rejects requests
+                      that select it.
+                    properties:
+                      credentialSecretRef:
+                        description: |-
+                          CredentialSecretRef names the Secret in this namespace that holds the
+                          provider API key.
+                        properties:
+                          key:
+                            description: Key in the Secret's data.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[-._a-zA-Z0-9]+$
+                            type: string
+                          name:
+                            description: Name of the Secret.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - key
+                        - name
+                        type: object
+                      provider:
+                        description: Provider is the search backend.
+                        enum:
+                        - Brave
+                        - Tavily
+                        - You
+                        type: string
+                    required:
+                    - credentialSecretRef
+                    - provider
+                    type: object
+                type: object
               telemetry:
                 description: Telemetry contains configuration for telemetry and metrics
                   collection.

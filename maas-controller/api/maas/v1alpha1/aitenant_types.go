@@ -101,6 +101,56 @@ type AITenantSpec struct {
 	// this field is unset the portal is enabled.
 	// +kubebuilder:validation:Optional
 	ConsumerPortal *AITenantConsumerPortalConfig `json:"consumerPortal,omitempty"`
+
+	// Responses configures Responses and Conversations support for this tenant.
+	// Omission disables both APIs.
+	// +kubebuilder:validation:Optional
+	Responses *AITenantResponsesConfig `json:"responses,omitempty"`
+}
+
+// AITenantResponsesConfig configures Responses and Conversations for this tenant.
+// +kubebuilder:validation:XValidation:rule="!has(self.enabled) || !self.enabled || (has(self.storage) && has(self.retention))",message="storage and retention are required when enabled"
+type AITenantResponsesConfig struct {
+	// Enabled enables Responses and Conversations together. Requires Praxis.
+	// +optional
+	// +kubebuilder:default=false
+	Enabled bool `json:"enabled,omitempty"`
+
+	// Storage selects the Responses database binding. It never reuses the
+	// MaaS API-key database or provisions a database.
+	// +optional
+	Storage *AITenantResponsesStorage `json:"storage,omitempty"`
+
+	// Retention limits the lifetime of persisted responses, conversation items
+	// and continuation state.
+	// +optional
+	Retention *AITenantResponsesRetention `json:"retention,omitempty"`
+}
+
+// AITenantResponsesStorage selects the Responses storage contract.
+type AITenantResponsesStorage struct {
+	// Mode selects the platform-provisioned Responses database binding.
+	// +optional
+	// +kubebuilder:default=PlatformDefault
+	// +kubebuilder:validation:Enum=PlatformDefault
+	Mode string `json:"mode,omitempty"`
+
+	// DeletionPolicy retains stored content when Responses is disabled or the
+	// tenant is deleted.
+	// +optional
+	// +kubebuilder:default=Retain
+	// +kubebuilder:validation:Enum=Retain
+	DeletionPolicy string `json:"deletionPolicy,omitempty"`
+}
+
+// AITenantResponsesRetention sets the lifetime of persisted content.
+type AITenantResponsesRetention struct {
+	// MaxAge is a positive duration, for example "168h".
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="maxAge must be a positive duration"
+	MaxAge string `json:"maxAge"`
 }
 
 // AITenantConsumerPortalConfig toggles the consumer portal for this tenant.
