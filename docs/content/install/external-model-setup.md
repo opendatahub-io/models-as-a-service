@@ -17,7 +17,7 @@ ai-gateway-controller turns them into routes and Praxis configuration on the ten
 
 ## Tenants
 
-An ExternalModel without `spec.gatewayRefs` is served by the tenant whose `MaasTenantConfig` is in the model's namespace. In a namespace that belongs to no tenant, the default tenant's Gateway serves it.
+An ExternalModel without `spec.gatewayRefs` is served by the tenant whose `MaasTenantConfig` is in the model's namespace. In a namespace that belongs to no tenant, the default tenant's Gateway serves it, as in this guide. To serve a model in such a namespace through another tenant's Gateway, or through several, set `spec.gatewayRefs`: see [Multi-Tenant Setup](multi-tenant-setup.md#external-models).
 
 A tenant that still runs the RHOAI 3.5 payload processor after an upgrade behaves differently; see [Tenants still on the legacy payload processor](#tenants-still-on-the-legacy-payload-processor).
 
@@ -115,13 +115,7 @@ spec:
 EOF
 ```
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `spec.provider` | Yes | Provider type, such as `openai`, `anthropic`, `azure-openai`, or `bedrock-openai`. See [Providers](#providers). |
-| `spec.endpoint` | Yes | Provider FQDN, without scheme or path (e.g., `api.openai.com`) |
-| `spec.auth.type` | Yes | `apikey` |
-| `spec.auth.secretRef.name` | Yes | Secret with the `api-key` data key, in the ExternalProvider namespace |
-| `spec.config` | No | Provider-specific key-value settings |
+`spec.provider` and the binding in Step 4 must be one of the combinations in [Providers](#providers). For every field, see the [ExternalProvider reference](../reference/crds/external-model.md#externalproviderspec).
 
 Verify the provider is ready:
 
@@ -162,16 +156,7 @@ EOF
 
 Clients send the model's client-facing name in the `model` field of their requests: `spec.modelName` when it is set, otherwise `metadata.name`. Set `spec.modelName` when that name is not a valid resource name, for example `meta-llama/Llama-3.1-8B-Instruct`.
 
-Each entry in `spec.externalProviderRefs` binds the model to one provider:
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `ref.name` | Yes | ExternalProvider name. Leave out `ref.namespace` to use a provider in the model's namespace; a provider in another namespace needs a ReferenceGrant there. |
-| `targetModel` | Yes | Model identifier the provider expects. If it differs from the client-facing name, the tenant needs [API translation](#api-translation). |
-| `apiFormat` | Yes | `openai-chat` (OpenAI Chat Completions) or `messages` (Anthropic Messages) |
-| `path` | Yes | Request path sent to the provider, e.g. `/v1/chat/completions`. `{key}` placeholders are filled from the merged provider and binding `config`, and `{model}` from `targetModel`. Applied only with [API translation](#api-translation): without it the provider receives the path the client called, without the `/<namespace>/<model>` prefix of a path-based URL, and the model still reports `Ready`. |
-| `config` | No | Overrides the provider's `spec.config` for this binding |
-| `auth` | No | Overrides the provider's credential; its Secret is in the ExternalModel namespace |
+Each entry in `spec.externalProviderRefs` binds the model to one provider. If its `targetModel` differs from the client-facing name, the tenant needs [API translation](#api-translation). For every field, see the [ExternalProviderRef reference](../reference/crds/external-model.md#externalproviderref).
 
 Verify the model is ready. Both API groups define an `ExternalModel` kind, so use the full resource name:
 
@@ -183,8 +168,8 @@ kubectl get maasmodelref -n llm
 Expected output for the MaaSModelRef:
 
 ```text
-NAME     PHASE   ENDPOINT                                   HTTPROUTE                      GATEWAY                AGE
-gpt-4o   Ready   https://maas.<cluster-domain>/llm/gpt-4o   external-model-gpt-4o-<hash>   maas-default-gateway   1m
+NAME     PHASE   ENDPOINT                        HTTPROUTE                      GATEWAY                AGE
+gpt-4o   Ready   https://maas.<cluster-domain>   external-model-gpt-4o-<hash>   maas-default-gateway   1m
 ```
 
 `llm` belongs to no tenant, so the route name ends in a hash. A model in a tenant's own namespace gets `external-model-<name>`.
@@ -196,6 +181,10 @@ ai-gateway-controller connects to the provider over HTTPS on port `443`.
 | Setting | Where | Description |
 |---------|-------|-------------|
 | `inference.opendatahub.io/port` annotation | ExternalProvider | Another HTTPS port (1–65535) |
+| `tls.credentialName` | ExternalProvider `spec.config` | Trusts a private CA: the name of a Secret in the Gateway's namespace whose `cacert` key holds the PEM CA chain |
+| `tls.caCertificates` | ExternalProvider `spec.config` | Trusts a private CA: the absolute path of a CA file already mounted in the Gateway pod |
+
+A provider certificate signed by a private CA needs one of the two CA settings. Set only one, and set it on the ExternalProvider: a binding's `config` cannot override it.
 
 Plain HTTP is not supported: `inference.opendatahub.io/tls: "false"` is rejected, because the provider credential would travel in cleartext. Serve internal endpoints, such as a self-hosted vLLM, over TLS.
 
@@ -416,6 +405,7 @@ kubectl delete secret openai-api-key -n llm
 
 ## Related
 
+- [ExternalModel and ExternalProvider CRDs](../reference/crds/external-model.md)
 - [MaaSModelRef CRD](../reference/crds/maas-model-ref.md)
 - [MaasTenantConfig CRD](../reference/crds/tenant.md)
 - [Quota and Access Configuration](../configuration-and-management/quota-and-access-configuration.md)
