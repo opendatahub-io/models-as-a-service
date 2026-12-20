@@ -3281,7 +3281,7 @@
   <span class="md-ellipsis">
     
   
-    ExternalModel
+    ExternalModel and ExternalProvider
   
 
     
@@ -3672,7 +3672,7 @@
 <p>This guide explains how to configure models for the MaaS platform. MaaS supports two model kinds:</p>
 <ul>
 <li><strong>On-cluster models</strong> (<code>LLMInferenceService</code>) - vLLM/KServe models running in your cluster</li>
-<li><strong>External models</strong> (<code>ExternalModel</code>) - Hosted providers like OpenAI, Anthropic, Azure OpenAI <strong>(Tech Preview)</strong></li>
+<li><strong>External models</strong> (<code>ExternalProvider</code> and <code>ExternalModel</code>) - Hosted providers like OpenAI, Anthropic, Azure OpenAI <strong>(Tech Preview)</strong></li>
 </ul>
 <div class="admonition warning">
 <p class="admonition-title">Legacy tier annotations removed</p>
@@ -3753,15 +3753,16 @@
 <p>External models route traffic to providers outside the cluster (OpenAI, Anthropic, Azure OpenAI, etc.). MaaS handles authentication, rate limiting, and request proxying.</p>
 <h3 id="how-it-works">How It Works</h3>
 <ol>
-<li><strong>Define ExternalProvider + ExternalModel CRs</strong> - Specify provider type, endpoint, credentials, and target model</li>
+<li><strong>Define an ExternalProvider</strong> - Specify the provider type, endpoint, and credential Secret</li>
+<li><strong>Define an ExternalModel</strong> - Specify the client-facing model name and its provider bindings</li>
 <li><strong>Register with MaaSModelRef</strong> - Reference the ExternalModel by name</li>
-<li><strong>ai-gateway-controller creates routing</strong> - HTTPRoute, Service, ServiceEntry, and DestinationRule</li>
+<li><strong>ai-gateway-controller creates routing</strong> - Service, ServiceEntry, DestinationRule, HTTPRoute</li>
 <li><strong>Apply policies</strong> - MaaSAuthPolicy and MaaSSubscription work the same as on-cluster models</li>
-<li><strong>Traffic flows</strong> - Requests route through the gateway → Praxis selects the provider, injects credentials, and rewrites the request → external provider</li>
+<li><strong>Traffic flows</strong> - Requests route through the gateway → Praxis selects the provider, injects its API key, and rewrites the request → external provider</li>
 </ol>
-<p><strong>Praxis</strong> handles provider-specific authentication and request/response translation.</p>
+<p>Both resources are in the <code>inference.opendatahub.io</code> API group. The <code>maas.opendatahub.io</code> ExternalModel is deprecated: see the <a href="../../reference/crds/external-model/#deprecated-maasopendatahubio-externalmodel">ExternalModel reference</a>.</p>
 <h3 id="setup">Setup</h3>
-<p>For complete setup including provider credentials and examples, see <a href="../../install/external-model-setup/">External Model Setup (Tech Preview)</a>.</p>
+<p>For complete setup including provider credentials, API translation, and examples, see <a href="../../install/external-model-setup/">External Model Setup (Tech Preview)</a>. To serve an external model through a tenant Gateway other than the default one, see <a href="../../install/multi-tenant-setup/#external-models">Multi-Tenant Setup</a>.</p>
 <hr />
 <h2 id="examples">Examples</h2>
 <h3 id="example-1-on-cluster-model">Example 1: On-Cluster Model</h3>
@@ -3813,8 +3814,8 @@
 <h3 id="example-2-external-model">Example 2: External Model</h3>
 <p>See <a href="../../install/external-model-setup/">External Model Setup (Tech Preview)</a> for complete examples including:</p>
 <ul>
-<li>ExternalModel CR configuration</li>
-<li>Provider-specific settings (OpenAI, Anthropic, Azure, Vertex AI, Bedrock)</li>
+<li>ExternalProvider and ExternalModel configuration</li>
+<li>Provider-specific settings (OpenAI, Anthropic, Azure OpenAI, AWS Bedrock)</li>
 <li>Credential management</li>
 <li>MaaSModelRef registration</li>
 </ul>
@@ -3836,8 +3837,8 @@
 </code></pre></div>
 <p><strong>2. Verify the model status:</strong></p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># Check the backend resource</span>
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>kubectl<span class="w"> </span>get<span class="w"> </span>llminferenceservice<span class="w"> </span>&lt;llmisvc-name&gt;<span class="w"> </span>-n<span class="w"> </span>&lt;namespace&gt;<span class="w">  </span><span class="c1"># On-cluster</span>
-<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>kubectl<span class="w"> </span>get<span class="w"> </span>externalmodel<span class="w"> </span>&lt;external-name&gt;<span class="w"> </span>-n<span class="w"> </span>&lt;namespace&gt;<span class="w">       </span><span class="c1"># External</span>
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>kubectl<span class="w"> </span>get<span class="w"> </span>llminferenceservice<span class="w"> </span>&lt;llmisvc-name&gt;<span class="w"> </span>-n<span class="w"> </span>&lt;namespace&gt;<span class="w">                        </span><span class="c1"># On-cluster</span>
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>kubectl<span class="w"> </span>get<span class="w"> </span>externalmodels.inference.opendatahub.io<span class="w"> </span>&lt;external-name&gt;<span class="w"> </span>-n<span class="w"> </span>&lt;namespace&gt;<span class="w">   </span><span class="c1"># External</span>
 <a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>
 <a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="c1"># Check MaaSModelRef (both kinds)</span>
 <a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>kubectl<span class="w"> </span>get<span class="w"> </span>maasmodelref<span class="w"> </span>&lt;modelref-name&gt;<span class="w"> </span>-n<span class="w"> </span>&lt;namespace&gt;
@@ -3882,6 +3883,7 @@
 <li><a href="../model-listing-flow/">Model Listing Flow</a> - How models appear in the catalog</li>
 <li><a href="../../install/external-model-setup/">External Model Setup</a> - Complete guide for external models</li>
 <li><a href="../../reference/crds/maas-model-ref/">MaaSModelRef CRD</a> - CRD reference and field details</li>
+<li><a href="../../reference/crds/external-model/">ExternalModel and ExternalProvider CRDs</a> - CRD reference and field details</li>
 </ul>
 
 
@@ -3905,7 +3907,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 16, 2026 10:23:19 UTC">December 16, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 20, 2026 20:08:39 UTC">December 20, 2026</span>
   </span>
 
     

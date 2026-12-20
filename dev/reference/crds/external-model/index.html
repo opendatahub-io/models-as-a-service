@@ -25,7 +25,7 @@
     
     
       
-        <title>ExternalModel - ODH Models-as-a-Service Documentation</title>
+        <title>ExternalModel and ExternalProvider - ODH Models-as-a-Service Documentation</title>
       
     
     
@@ -76,7 +76,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#externalmodel" class="md-skip">
+        <a href="#externalmodel-and-externalprovider" class="md-skip">
           Skip to content
         </a>
       
@@ -113,7 +113,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              ExternalModel
+              ExternalModel and ExternalProvider
             
           </span>
         </div>
@@ -3035,7 +3035,7 @@
   <span class="md-ellipsis">
     
   
-    ExternalModel
+    ExternalModel and ExternalProvider
   
 
     
@@ -3053,7 +3053,7 @@
   <span class="md-ellipsis">
     
   
-    ExternalModel
+    ExternalModel and ExternalProvider
   
 
     
@@ -3079,6 +3079,18 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#externalmodel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ExternalModel
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="ExternalModel">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
   <a href="#externalmodelspec" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3088,19 +3100,41 @@
   </a>
   
 </li>
-      
-        <li class="md-nav__item">
-  <a href="#credentialreference" class="md-nav__link">
+        
+          <li class="md-nav__item">
+  <a href="#externalproviderref" class="md-nav__link">
     <span class="md-ellipsis">
       
-        CredentialReference
+        ExternalProviderRef
       
     </span>
   </a>
   
 </li>
+        
+          <li class="md-nav__item">
+  <a href="#gateway-attachment" class="md-nav__link">
+    <span class="md-ellipsis">
       
-        <li class="md-nav__item">
+        Gateway attachment
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#providers-in-another-namespace" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Providers in another namespace
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#externalmodelstatus" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3110,35 +3144,23 @@
   </a>
   
 </li>
-      
-        <li class="md-nav__item">
-  <a href="#annotations" class="md-nav__link">
+        
+          <li class="md-nav__item">
+  <a href="#externalmodelgatewaystatus" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Annotations
+        ExternalModelGatewayStatus
       
     </span>
   </a>
   
 </li>
-      
-        <li class="md-nav__item">
-  <a href="#example" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Example
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Example">
-      <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#non-tls-internal-endpoint" class="md-nav__link">
+  <a href="#use-with-maas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Non-TLS Internal Endpoint
+        Use with MaaS
       
     </span>
   </a>
@@ -3151,10 +3173,60 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#relationship-with-maasmodelref" class="md-nav__link">
+  <a href="#externalprovider" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Relationship with MaaSModelRef
+        ExternalProvider
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="ExternalProvider">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#externalproviderspec" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ExternalProviderSpec
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#externalproviderstatus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ExternalProviderStatus
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#deprecated-maasopendatahubio-externalmodel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Deprecated: maas.opendatahub.io ExternalModel
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#related-documentation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Related Documentation
       
     </span>
   </a>
@@ -3324,6 +3396,18 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#externalmodel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ExternalModel
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="ExternalModel">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
   <a href="#externalmodelspec" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3333,19 +3417,41 @@
   </a>
   
 </li>
-      
-        <li class="md-nav__item">
-  <a href="#credentialreference" class="md-nav__link">
+        
+          <li class="md-nav__item">
+  <a href="#externalproviderref" class="md-nav__link">
     <span class="md-ellipsis">
       
-        CredentialReference
+        ExternalProviderRef
       
     </span>
   </a>
   
 </li>
+        
+          <li class="md-nav__item">
+  <a href="#gateway-attachment" class="md-nav__link">
+    <span class="md-ellipsis">
       
-        <li class="md-nav__item">
+        Gateway attachment
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#providers-in-another-namespace" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Providers in another namespace
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#externalmodelstatus" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3355,35 +3461,23 @@
   </a>
   
 </li>
-      
-        <li class="md-nav__item">
-  <a href="#annotations" class="md-nav__link">
+        
+          <li class="md-nav__item">
+  <a href="#externalmodelgatewaystatus" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Annotations
+        ExternalModelGatewayStatus
       
     </span>
   </a>
   
 </li>
-      
-        <li class="md-nav__item">
-  <a href="#example" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Example
-      
-    </span>
-  </a>
-  
-    <nav class="md-nav" aria-label="Example">
-      <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#non-tls-internal-endpoint" class="md-nav__link">
+  <a href="#use-with-maas" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Non-TLS Internal Endpoint
+        Use with MaaS
       
     </span>
   </a>
@@ -3396,10 +3490,60 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#relationship-with-maasmodelref" class="md-nav__link">
+  <a href="#externalprovider" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Relationship with MaaSModelRef
+        ExternalProvider
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="ExternalProvider">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#externalproviderspec" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ExternalProviderSpec
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#externalproviderstatus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ExternalProviderStatus
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#deprecated-maasopendatahubio-externalmodel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Deprecated: maas.opendatahub.io ExternalModel
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#related-documentation" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Related Documentation
       
     </span>
   </a>
@@ -3426,13 +3570,306 @@
   
 
 
-<h1 id="externalmodel">ExternalModel</h1>
+<h1 id="externalmodel-and-externalprovider">ExternalModel and ExternalProvider</h1>
+<p>Two <code>inference.opendatahub.io/v1alpha1</code> resources describe a model hosted outside the cluster by a provider such as OpenAI, Anthropic or Azure OpenAI:</p>
+<ul>
+<li>An <a href="#externalprovider">ExternalProvider</a> holds the provider type, its endpoint and the credential.</li>
+<li>An ExternalModel gives the model its client-facing name, binds it to one or more providers and selects the Gateways that serve it.</li>
+</ul>
+<p>ai-gateway-controller reconciles both. For a walk-through, see <a href="../../../install/external-model-setup/">External Model Setup</a>.</p>
 <div class="admonition warning">
-<p class="admonition-title">Deprecated API</p>
-<p>The <code>maas.opendatahub.io/v1alpha1</code> ExternalModel documented here is deprecated; RHOAI 3.6 rejects new instances. Use the <code>inference.opendatahub.io/v1alpha1</code> <a href="../../../install/external-model-setup/">ExternalModel + ExternalProvider</a> instead. For migrating existing objects, see <a href="../../../migration/upgrade-to-3.6/#legacy-maasopendatahubio-externalmodels">Upgrade to 3.6</a>.</p>
+<p class="admonition-title">Two kinds are named ExternalModel</p>
+<p>The <code>maas.opendatahub.io/v1alpha1</code> ExternalModel is <a href="#deprecated-maasopendatahubio-externalmodel">deprecated</a>. With <code>kubectl</code>, use the full resource name <code>externalmodels.inference.opendatahub.io</code>.</p>
 </div>
-<p>Defines an external AI/ML model hosted outside the cluster (e.g., OpenAI, Anthropic, Azure OpenAI). The ExternalModel CRD contains provider details, endpoint URL, and credential references that were previously inlined in MaaSModelRef.</p>
-<h2 id="externalmodelspec">ExternalModelSpec</h2>
+<hr />
+<h2 id="externalmodel">ExternalModel</h2>
+<h3 id="externalmodelspec">ExternalModelSpec</h3>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Required</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>externalProviderRefs</td>
+<td>[]ExternalProviderRef</td>
+<td>Yes</td>
+<td>Provider bindings, 1 to 64</td>
+</tr>
+<tr>
+<td>modelName</td>
+<td>string</td>
+<td>No</td>
+<td>Client-facing model name, which clients send in the <code>model</code> field of requests. Defaults to <code>metadata.name</code>. Set it when the name is not a valid resource name, for example <code>meta-llama/Llama-3.1-8B-Instruct</code>. Max length: 253 characters.</td>
+</tr>
+<tr>
+<td>gatewayRefs</td>
+<td>[]NamespacedObjectReference</td>
+<td>No</td>
+<td>Gateways that serve the model: 1 to 16 entries, each with a <code>name</code> and a <code>namespace</code>. An empty list is rejected: omit the field instead. See <a href="#gateway-attachment">Gateway attachment</a>.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="externalproviderref">ExternalProviderRef</h3>
+<p>Each entry in <code>spec.externalProviderRefs</code> binds the model to one provider. <a href="../../../install/external-model-setup/#providers">Providers</a> lists the provider and format combinations that are served.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Required</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ref.name</td>
+<td>string</td>
+<td>Yes</td>
+<td>ExternalProvider name</td>
+</tr>
+<tr>
+<td>ref.namespace</td>
+<td>string</td>
+<td>No</td>
+<td>ExternalProvider namespace. Defaults to the model's namespace. See <a href="#providers-in-another-namespace">Providers in another namespace</a>.</td>
+</tr>
+<tr>
+<td>targetModel</td>
+<td>string</td>
+<td>Yes</td>
+<td>Model identifier the provider expects. If it differs from the client-facing name, the tenant needs <a href="../../../install/external-model-setup/#api-translation">API translation</a>. Max length: 253 characters.</td>
+</tr>
+<tr>
+<td>apiFormat</td>
+<td>string</td>
+<td>Yes</td>
+<td><code>openai-chat</code> (OpenAI Chat Completions) or <code>messages</code> (Anthropic Messages)</td>
+</tr>
+<tr>
+<td>path</td>
+<td>string</td>
+<td>Yes</td>
+<td>Request path sent to the provider, e.g. <code>/v1/chat/completions</code>. <code>{key}</code> placeholders are filled from the merged provider and binding <code>config</code>, and <code>{model}</code> from <code>targetModel</code>. Applied only with <a href="../../../install/external-model-setup/#api-translation">API translation</a>: without it the provider receives the path the client called, without the <code>/&lt;namespace&gt;/&lt;model&gt;</code> prefix of a path-based URL, and the model still reports <code>Ready</code>. Max length: 512 characters.</td>
+</tr>
+<tr>
+<td>weight</td>
+<td>integer</td>
+<td>No</td>
+<td>Relative share of traffic for this binding among the model's bindings, 0 to 100. <code>0</code> sends it no traffic. Default: <code>1</code>.</td>
+</tr>
+<tr>
+<td>config</td>
+<td>map[string]string</td>
+<td>No</td>
+<td>Overrides the provider's <code>spec.config</code> for this binding, except the <a href="../../../install/external-model-setup/#provider-endpoint-options">private CA settings</a>, which are set on the provider only</td>
+</tr>
+<tr>
+<td>auth</td>
+<td>AuthConfig</td>
+<td>No</td>
+<td>Overrides the provider's credential for this binding. It has the fields of the provider's <a href="#externalproviderspec"><code>auth</code></a>, and its Secret is in the ExternalModel namespace.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="gateway-attachment">Gateway attachment</h3>
+<p><code>spec.gatewayRefs</code> selects the tenant Gateways that serve the model. Each entry names the Gateway of an <a href="../ai-tenant/">AITenant</a>, as reported in its <code>status.gatewayRef</code>.</p>
+<table>
+<thead>
+<tr>
+<th><code>spec.gatewayRefs</code></th>
+<th>Model namespace</th>
+<th>Served by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Omitted</td>
+<td>A tenant namespace (it has a <code>MaasTenantConfig</code>)</td>
+<td>That tenant's Gateway</td>
+</tr>
+<tr>
+<td>Omitted</td>
+<td>Any other namespace</td>
+<td>The default tenant's Gateway</td>
+</tr>
+<tr>
+<td>Set</td>
+<td>Any namespace</td>
+<td>Only the listed Gateways</td>
+</tr>
+</tbody>
+</table>
+<p>A model with <code>spec.gatewayRefs</code> never falls back to another Gateway. Set the field to serve a model in a project namespace through a tenant other than the default one, or through several tenants. For the steps, see <a href="../../../install/multi-tenant-setup/#external-models">Multi-Tenant Setup</a>.</p>
+<p>For each Gateway that serves the model:</p>
+<ul>
+<li>ai-gateway-controller creates the model's HTTPRoute in the model's namespace, so the Gateway listener's <code>allowedRoutes</code> must admit that namespace. Tenant namespaces are labeled automatically. Label any other namespace as described in <a href="../../../configuration-and-management/gateway-patterns/#automatic-infrastructure-and-tenant-namespace-labeling">Gateway Patterns</a>.</li>
+<li>A Gateway in <code>spec.gatewayRefs</code> needs a tenant on Praxis. For a tenant that still runs the RHOAI 3.5 payload processor, the attachment reports <code>TenantNotPraxis</code>; see <a href="../../../install/external-model-setup/#tenants-still-on-the-legacy-payload-processor">Tenants still on the legacy payload processor</a>.</li>
+<li>A binding that needs <a href="../../../install/external-model-setup/#api-translation">API translation</a> is served only if the tenant that owns the Gateway enables it.</li>
+<li>Models in different namespaces cannot use the same client-facing name on one Gateway. The tenant's own model wins, then the oldest, and the others report <code>ModelNameConflict</code>.</li>
+<li>A credential Secret outside the tenant namespace is copied into it once the Gateway accepts the route. Anyone who can read Secrets or create pods in the tenant namespace can read the copy.</li>
+</ul>
+<h3 id="providers-in-another-namespace">Providers in another namespace</h3>
+<p>A binding can reference an ExternalProvider in another namespace when a ReferenceGrant in the provider's namespace allows it. Without the grant, the binding is not served and reports <code>RefNotPermitted</code>.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gateway.networking.k8s.io/v1beta1</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ReferenceGrant</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nt">metadata</span><span class="p">:</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">allow-team-a-models</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">shared-providers</span><span class="w">   </span><span class="c1"># ExternalProvider namespace</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="nt">spec</span><span class="p">:</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">  </span><span class="nt">from</span><span class="p">:</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">inference.opendatahub.io</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ExternalModel</span>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="w">    </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">team-a</span><span class="w">           </span><span class="c1"># ExternalModel namespace</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="w">  </span><span class="nt">to</span><span class="p">:</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">group</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">inference.opendatahub.io</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ExternalProvider</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai</span><span class="w">                </span><span class="c1"># omit to allow every provider in the namespace</span>
+</code></pre></div>
+<h3 id="externalmodelstatus">ExternalModelStatus</h3>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>phase</td>
+<td>string</td>
+<td><code>Pending</code>, <code>Ready</code> or <code>Failed</code>. It reports reconciliation, not whether requests succeed.</td>
+</tr>
+<tr>
+<td>conditions</td>
+<td>[]Condition</td>
+<td>Latest observations of the model's state. <code>Ready</code> is <code>True</code> only when every Gateway attachment is ready; otherwise it carries the reason of the first one that is not.</td>
+</tr>
+<tr>
+<td>gateways</td>
+<td>[]ExternalModelGatewayStatus</td>
+<td>One result per <code>spec.gatewayRefs</code> entry, or one for a model that the default tenant serves from a namespace of no tenant. Empty for a model in a tenant namespace without <code>spec.gatewayRefs</code>: read <code>phase</code> and <code>httpRouteName</code>.</td>
+</tr>
+<tr>
+<td>httpRouteName</td>
+<td>string</td>
+<td>HTTPRoute of a model with one attachment whose route is in the model's namespace. Empty for a model with several attachments: read <code>gateways[].httpRouteRef</code> instead.</td>
+</tr>
+<tr>
+<td>observedGeneration</td>
+<td>integer</td>
+<td>Latest <code>metadata.generation</code> the controller processed</td>
+</tr>
+<tr>
+<td>overlayGeneration</td>
+<td>integer</td>
+<td>Generation of the configuration distributed to Praxis. Set only for a model that the tenant of its own namespace serves.</td>
+</tr>
+<tr>
+<td>overlayDigest</td>
+<td>string</td>
+<td>Digest of the configuration distributed to Praxis. It reports distribution, not serving. Set only for a model that the tenant of its own namespace serves.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="externalmodelgatewaystatus">ExternalModelGatewayStatus</h3>
+<p>Each entry in <code>status.gateways</code> is the result for one Gateway. An attachment that is ready keeps serving while another one fails.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>name</td>
+<td>string</td>
+<td>Gateway name</td>
+</tr>
+<tr>
+<td>namespace</td>
+<td>string</td>
+<td>Gateway namespace</td>
+</tr>
+<tr>
+<td>conditions</td>
+<td>[]Condition</td>
+<td><code>Ready</code> for this attachment, with its own reason</td>
+</tr>
+<tr>
+<td>httpRouteRef</td>
+<td>NamespacedObjectReference</td>
+<td><code>name</code> and <code>namespace</code> of the attachment's HTTPRoute. Set only while the attachment is ready.</td>
+</tr>
+</tbody>
+</table>
+<p>Reasons a model or an attachment reports when it is not ready include the following. New reasons may be added.</p>
+<table>
+<thead>
+<tr>
+<th>Reason</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>TenantNotResolved</code></td>
+<td>The model has no <code>spec.gatewayRefs</code> and no tenant serves its namespace</td>
+</tr>
+<tr>
+<td><code>GatewayNotManaged</code></td>
+<td>No AITenant manages a Gateway in <code>spec.gatewayRefs</code></td>
+</tr>
+<tr>
+<td><code>AmbiguousTenant</code></td>
+<td>Several AITenants reference the Gateway</td>
+</tr>
+<tr>
+<td><code>TenantNotPraxis</code></td>
+<td>The tenant that owns the Gateway does not run Praxis</td>
+</tr>
+<tr>
+<td><code>ModelNameConflict</code></td>
+<td>A model in another namespace uses the same client-facing name on the Gateway</td>
+</tr>
+<tr>
+<td><code>APITranslationDisabled</code></td>
+<td>A binding needs API translation, which the tenant has not enabled</td>
+</tr>
+<tr>
+<td><code>RefNotPermitted</code></td>
+<td>A provider in another namespace has no ReferenceGrant for the model's namespace</td>
+</tr>
+<tr>
+<td><code>ProviderNotReady</code></td>
+<td>No binding has an ExternalProvider that is <code>Ready</code> and a credential Secret with the <code>api-key</code> key</td>
+</tr>
+<tr>
+<td><code>AttachmentPending</code></td>
+<td>The attachment is still being set up or withdrawn, and <code>phase</code> is <code>Pending</code>. A model that loses its name to another one stays in this state for several minutes while requests drain.</td>
+</tr>
+<tr>
+<td>A Gateway reason, such as <code>NotAllowedByListeners</code></td>
+<td>The Gateway does not accept the HTTPRoute, for example because <code>allowedRoutes</code> does not admit the model's namespace</td>
+</tr>
+</tbody>
+</table>
+<h3 id="use-with-maas">Use with MaaS</h3>
+<ul>
+<li>Create the MaaSModelRef in the ExternalModel's namespace. <a href="../maas-model-ref/#externalmodel">MaaSModelRef</a> describes how it finds the model's HTTPRoute and tenant.</li>
+<li>Request priority (<code>inferencePriority</code>) does not apply to ExternalModels: MaaSSubscription reports them as <code>NotApplicable</code> in <a href="../maas-subscription/#status-flowcontrolstatuses"><code>flowControlStatuses</code></a>.</li>
+</ul>
+<hr />
+<h2 id="externalprovider">ExternalProvider</h2>
+<p>Several ExternalModels can use the same ExternalProvider.</p>
+<h3 id="externalproviderspec">ExternalProviderSpec</h3>
 <table>
 <thead>
 <tr>
@@ -3447,48 +3884,36 @@
 <td>provider</td>
 <td>string</td>
 <td>Yes</td>
-<td>Provider identifier. Allowed values: <code>openai</code>, <code>anthropic</code>, <code>azure-openai</code>, <code>vertex</code>, <code>bedrock-openai</code>. Max length: 63 characters.</td>
+<td>Provider type, such as <code>openai</code>, <code>anthropic</code>, <code>azure-openai</code>, or <code>bedrock-openai</code>. See <a href="../../../install/external-model-setup/#providers">Providers</a>. Max length: 63 characters.</td>
 </tr>
 <tr>
 <td>endpoint</td>
 <td>string</td>
 <td>Yes</td>
-<td>FQDN of the external provider (no scheme or path), e.g., <code>api.openai.com</code>. This is metadata for downstream consumers. Max length: 253 characters.</td>
+<td>Provider FQDN, without scheme or path (e.g., <code>api.openai.com</code>). Max length: 253 characters.</td>
 </tr>
 <tr>
-<td>credentialRef</td>
-<td>CredentialReference</td>
-<td>Yes</td>
-<td>Reference to the Secret containing API credentials. Must exist in the same namespace as the ExternalModel.</td>
-</tr>
-<tr>
-<td>targetModel</td>
+<td>auth.type</td>
 <td>string</td>
 <td>Yes</td>
-<td>Upstream model name at the external provider (e.g., <code>gpt-4o</code>, <code>claude-sonnet-4-5-20241022</code>). Max length: 253 characters.</td>
+<td><code>apikey</code>. <code>simple</code> is accepted and served as <code>apikey</code>. The schema also lists <code>sigv4</code> and <code>oauth2</code>, which are not served.</td>
+</tr>
+<tr>
+<td>auth.secretRef.name</td>
+<td>string</td>
+<td>Yes</td>
+<td>Secret with the <code>api-key</code> data key, in the ExternalProvider namespace</td>
+</tr>
+<tr>
+<td>config</td>
+<td>map[string]string</td>
+<td>No</td>
+<td>Provider-specific key-value settings, and the <a href="../../../install/external-model-setup/#provider-endpoint-options">private CA settings</a></td>
 </tr>
 </tbody>
 </table>
-<h2 id="credentialreference">CredentialReference</h2>
-<table>
-<thead>
-<tr>
-<th>Field</th>
-<th>Type</th>
-<th>Required</th>
-<th>Description</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>name</td>
-<td>string</td>
-<td>Yes</td>
-<td>Name of the Secret containing the credentials. Must be in the same namespace as the ExternalModel. Max length: 253 characters.</td>
-</tr>
-</tbody>
-</table>
-<h2 id="externalmodelstatus">ExternalModelStatus</h2>
+<p>ai-gateway-controller connects to the endpoint over HTTPS on port <code>443</code>. For another port or a private CA, see <a href="../../../install/external-model-setup/#provider-endpoint-options">Provider endpoint options</a>.</p>
+<h3 id="externalproviderstatus">ExternalProviderStatus</h3>
 <table>
 <thead>
 <tr>
@@ -3501,107 +3926,65 @@
 <tr>
 <td>phase</td>
 <td>string</td>
-<td>One of: <code>Pending</code>, <code>Ready</code>, <code>Failed</code></td>
+<td><code>Pending</code>, <code>Ready</code> or <code>Failed</code>. It reports reconciliation, not whether requests succeed.</td>
 </tr>
 <tr>
 <td>conditions</td>
 <td>[]Condition</td>
-<td>Latest observations of the external model's state</td>
+<td>Latest observations of the provider's state</td>
+</tr>
+<tr>
+<td>observedGeneration</td>
+<td>integer</td>
+<td>Latest <code>metadata.generation</code> the controller processed</td>
 </tr>
 </tbody>
 </table>
-<p>Request priority (<code>inferencePriority</code>) does not apply to ExternalModels: MaaSSubscription reports them as <code>NotApplicable</code> in <a href="../maas-subscription/#status-flowcontrolstatuses"><code>flowControlStatuses</code></a>.</p>
-<h2 id="annotations">Annotations</h2>
-<p>Optional metadata annotations that control networking behavior for the external model.</p>
+<hr />
+<h2 id="deprecated-maasopendatahubio-externalmodel">Deprecated: <code>maas.opendatahub.io</code> ExternalModel</h2>
+<p>The <code>maas.opendatahub.io/v1alpha1</code> ExternalModel described the provider, the credential and the model in one resource. RHOAI 3.6 rejects new ones at admission. For existing objects, see <a href="../../../migration/upgrade-to-3.6/#legacy-maasopendatahubio-externalmodels">Upgrade to 3.6</a>.</p>
+<p>Its fields map to the current kinds as follows:</p>
 <table>
 <thead>
 <tr>
-<th>Annotation</th>
-<th>Required</th>
-<th>Default</th>
-<th>Description</th>
+<th>Deprecated ExternalModel</th>
+<th>Current location</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>maas.opendatahub.io/tls</code></td>
-<td>No</td>
-<td><code>true</code></td>
-<td>Controls TLS origination to the external endpoint. When <code>true</code>, the Istio sidecar performs TLS handshake with the provider and a DestinationRule is created. Set to <code>false</code> for internal or non-TLS endpoints (e.g., a vLLM instance on an internal network). TLS should remain enabled when <code>credentialRef</code> is set, unless the network path is trusted and isolated, to avoid sending API keys in cleartext.</td>
+<td><code>spec.provider</code></td>
+<td>ExternalProvider <code>spec.provider</code></td>
 </tr>
 <tr>
-<td><code>maas.opendatahub.io/port</code></td>
-<td>No</td>
-<td><code>443</code></td>
-<td>Overrides the default port used for the external endpoint. Valid range: 1–65535; values outside this range are rejected during reconciliation.</td>
+<td><code>spec.endpoint</code></td>
+<td>ExternalProvider <code>spec.endpoint</code></td>
+</tr>
+<tr>
+<td><code>spec.credentialRef.name</code></td>
+<td>ExternalProvider <code>spec.auth.secretRef.name</code></td>
+</tr>
+<tr>
+<td><code>spec.targetModel</code></td>
+<td>ExternalModel <code>spec.externalProviderRefs[].targetModel</code></td>
+</tr>
+<tr>
+<td><code>maas.opendatahub.io/port</code> annotation</td>
+<td><code>inference.opendatahub.io/port</code> annotation on the ExternalProvider</td>
+</tr>
+<tr>
+<td><code>maas.opendatahub.io/tls: "false"</code> annotation</td>
+<td>None: plain HTTP is not supported</td>
 </tr>
 </tbody>
 </table>
-<p>When <code>maas.opendatahub.io/tls</code> is set to <code>false</code>:</p>
+<hr />
+<h2 id="related-documentation">Related Documentation</h2>
 <ul>
-<li>The ServiceEntry protocol changes from HTTPS to HTTP</li>
-<li>The DestinationRule for TLS origination is not created. Any existing controller-managed DestinationRule is deleted; DestinationRules annotated with <code>opendatahub.io/managed: "false"</code> are preserved.</li>
-<li>The default port remains 443 but can be overridden with <code>maas.opendatahub.io/port</code></li>
+<li><a href="../../../install/external-model-setup/">External Model Setup</a> - Deploy an external model through the default tenant</li>
+<li><a href="../../../install/multi-tenant-setup/#external-models">Multi-Tenant Setup</a> - Serve an external model through a tenant Gateway</li>
+<li><a href="../maas-model-ref/">MaaSModelRef CRD</a> - Register the model in MaaS</li>
 </ul>
-<h2 id="example">Example</h2>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">maas.opendatahub.io/v1alpha1</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ExternalModel</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="nt">metadata</span><span class="p">:</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gpt4</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">models</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="nt">spec</span><span class="p">:</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">  </span><span class="nt">provider</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">  </span><span class="nt">endpoint</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">api.openai.com</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="w">  </span><span class="nt">targetModel</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gpt-4o</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="w">  </span><span class="nt">credentialRef</span><span class="p">:</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai-credentials</span>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="nn">---</span>
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">v1</span>
-<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Secret</span>
-<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="nt">metadata</span><span class="p">:</span>
-<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai-credentials</span>
-<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">models</span>
-<a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Opaque</span>
-<a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a><span class="nt">stringData</span><span class="p">:</span>
-<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="w">  </span><span class="nt">api-key</span><span class="p">:</span><span class="w"> </span><span class="s">"sk-..."</span>
-<a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="nn">---</span>
-<a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a><span class="c1"># MaaSModelRef referencing the ExternalModel</span>
-<a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">maas.opendatahub.io/v1alpha1</span>
-<a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">MaaSModelRef</span>
-<a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a><span class="nt">metadata</span><span class="p">:</span>
-<a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gpt4-model</span>
-<a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">models</span>
-<a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a><span class="nt">spec</span><span class="p">:</span>
-<a id="__codelineno-0-29" name="__codelineno-0-29" href="#__codelineno-0-29"></a><span class="w">  </span><span class="nt">modelRef</span><span class="p">:</span>
-<a id="__codelineno-0-30" name="__codelineno-0-30" href="#__codelineno-0-30"></a><span class="w">    </span><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ExternalModel</span>
-<a id="__codelineno-0-31" name="__codelineno-0-31" href="#__codelineno-0-31"></a><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gpt4</span>
-</code></pre></div>
-<h3 id="non-tls-internal-endpoint">Non-TLS Internal Endpoint</h3>
-<div class="admonition warning">
-<p class="admonition-title">Cleartext credential traffic</p>
-<p>Disabling TLS while <code>credentialRef</code> is set means the provider API key is sent in cleartext. Only use non-TLS mode on a trusted, isolated network.</p>
-</div>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">maas.opendatahub.io/v1alpha1</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ExternalModel</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="nt">metadata</span><span class="p">:</span>
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">internal-vllm</span>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">models</span>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">  </span><span class="nt">annotations</span><span class="p">:</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">    </span><span class="nt">maas.opendatahub.io/tls</span><span class="p">:</span><span class="w"> </span><span class="s">"false"</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">    </span><span class="nt">maas.opendatahub.io/port</span><span class="p">:</span><span class="w"> </span><span class="s">"8000"</span>
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="nt">spec</span><span class="p">:</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">  </span><span class="nt">provider</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">openai</span>
-<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">  </span><span class="nt">endpoint</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">vllm.internal.example.com</span>
-<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">  </span><span class="nt">targetModel</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">my-model</span>
-<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">  </span><span class="nt">credentialRef</span><span class="p">:</span>
-<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">vllm-credentials</span>
-</code></pre></div>
-<h2 id="relationship-with-maasmodelref">Relationship with MaaSModelRef</h2>
-<p>ExternalModel is a dedicated CRD for external model configuration. MaaSModelRef references ExternalModel by name using <code>spec.modelRef.kind: ExternalModel</code> and <code>spec.modelRef.name: &lt;external-model-name&gt;</code>.</p>
-<p>This separation allows:
-- <strong>Reusability</strong>: One ExternalModel can be referenced by multiple MaaSModelRefs
-- <strong>Clean separation</strong>: Provider-specific configuration lives in ExternalModel; MaaSModelRef handles listing and access control
-- <strong>Extensibility</strong>: Adding new external providers requires no MaaSModelRef schema changes</p>
 
 
 
@@ -3624,7 +4007,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 16, 2026 10:23:19 UTC">December 16, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 20, 2026 20:08:39 UTC">December 20, 2026</span>
   </span>
 
     

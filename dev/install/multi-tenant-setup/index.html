@@ -1578,6 +1578,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="5. Configure Models">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#external-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        External models
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3264,7 +3281,7 @@
   <span class="md-ellipsis">
     
   
-    ExternalModel
+    ExternalModel and ExternalProvider
   
 
     
@@ -3522,6 +3539,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="5. Configure Models">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#external-models" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        External models
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -3919,8 +3953,53 @@ Label any other model namespaces manually:
 </div>
 <div class="admonition tip">
 <p class="admonition-title">Explicit tenantRef override</p>
-<p>Setting <code>spec.tenantRef</code> explicitly is an advanced override that bypasses auto-resolution. Use it only when the HTTPRoute's gateway does not match the intended tenant. See <a href="../../reference/crds/maas-model-ref/#multi-tenant-models">MaaSModelRef CRD Reference</a> for details.</p>
+<p>Setting <code>spec.tenantRef</code> explicitly is an advanced override that bypasses auto-resolution. Use it only when the HTTPRoute's gateway does not match the intended tenant, or for a model on several tenant Gateways, such as a <a href="#external-models">shared external model</a>. See <a href="../../reference/crds/maas-model-ref/#multi-tenant-models">MaaSModelRef CRD Reference</a> for details.</p>
 </div>
+<h3 id="external-models">External models</h3>
+<p>An ExternalModel reaches a tenant Gateway in one of two ways:</p>
+<ul>
+<li><strong>In the tenant namespace</strong>, the tenant's Gateway serves it. No extra field is needed.</li>
+<li><strong>In any other namespace</strong>, set <code>spec.gatewayRefs</code> to the tenant's Gateway and label the namespace as above. Without <code>spec.gatewayRefs</code>, a model in a namespace that belongs to no tenant is served by the default tenant instead.</li>
+</ul>
+<p>In both cases, create the ExternalProvider and its Secret in the ExternalModel's namespace: <a href="../external-model-setup/">External Model Setup</a> shows the steps with <code>llm</code>. To use a provider from another namespace instead, see <a href="../../reference/crds/external-model/#providers-in-another-namespace">Providers in another namespace</a>. Then create the MaaSModelRef, also in the ExternalModel's namespace, and the MaaSAuthPolicy and MaaSSubscription as above, with <code>kind: ExternalModel</code> and the ExternalModel's name in <code>spec.modelRef</code>.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>cat<span class="w"> </span><span class="s">&lt;&lt;EOF | oc apply -f -</span>
+<a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a><span class="s">apiVersion: inference.opendatahub.io/v1alpha1</span>
+<a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="s">kind: ExternalModel</span>
+<a id="__codelineno-13-4" name="__codelineno-13-4" href="#__codelineno-13-4"></a><span class="s">metadata:</span>
+<a id="__codelineno-13-5" name="__codelineno-13-5" href="#__codelineno-13-5"></a><span class="s">  name: gpt-4o</span>
+<a id="__codelineno-13-6" name="__codelineno-13-6" href="#__codelineno-13-6"></a><span class="s">  namespace: ${MODEL_NS}</span>
+<a id="__codelineno-13-7" name="__codelineno-13-7" href="#__codelineno-13-7"></a><span class="s">spec:</span>
+<a id="__codelineno-13-8" name="__codelineno-13-8" href="#__codelineno-13-8"></a><span class="s">  gatewayRefs:</span>
+<a id="__codelineno-13-9" name="__codelineno-13-9" href="#__codelineno-13-9"></a><span class="s">  - name: ${TENANT_NAME}</span>
+<a id="__codelineno-13-10" name="__codelineno-13-10" href="#__codelineno-13-10"></a><span class="s">    namespace: ${GATEWAY_NAMESPACE}</span>
+<a id="__codelineno-13-11" name="__codelineno-13-11" href="#__codelineno-13-11"></a><span class="s">  externalProviderRefs:</span>
+<a id="__codelineno-13-12" name="__codelineno-13-12" href="#__codelineno-13-12"></a><span class="s">  - ref:</span>
+<a id="__codelineno-13-13" name="__codelineno-13-13" href="#__codelineno-13-13"></a><span class="s">      name: openai</span>
+<a id="__codelineno-13-14" name="__codelineno-13-14" href="#__codelineno-13-14"></a><span class="s">    targetModel: gpt-4o</span>
+<a id="__codelineno-13-15" name="__codelineno-13-15" href="#__codelineno-13-15"></a><span class="s">    apiFormat: openai-chat</span>
+<a id="__codelineno-13-16" name="__codelineno-13-16" href="#__codelineno-13-16"></a><span class="s">    path: /v1/chat/completions</span>
+<a id="__codelineno-13-17" name="__codelineno-13-17" href="#__codelineno-13-17"></a><span class="s">EOF</span>
+<a id="__codelineno-13-18" name="__codelineno-13-18" href="#__codelineno-13-18"></a>
+<a id="__codelineno-13-19" name="__codelineno-13-19" href="#__codelineno-13-19"></a><span class="c1"># One line per spec.gatewayRefs entry: Gateway, Ready status and reason</span>
+<a id="__codelineno-13-20" name="__codelineno-13-20" href="#__codelineno-13-20"></a>oc<span class="w"> </span>get<span class="w"> </span>externalmodels.inference.opendatahub.io<span class="w"> </span>gpt-4o<span class="w"> </span>-n<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">MODEL_NS</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-13-21" name="__codelineno-13-21" href="#__codelineno-13-21"></a><span class="w">  </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{range .status.gateways[*]}{.namespace}/{.name}{"\t"}{.conditions[?(@.type=="Ready")].status}{"\t"}{.conditions[?(@.type=="Ready")].reason}{"\n"}{end}'</span>
+</code></pre></div>
+<p>To share one model between tenants, list each tenant's Gateway in <code>spec.gatewayRefs</code> and label the namespace for each of them. Then create one MaaSModelRef per tenant with <code>spec.tenantRef</code>, each in the ExternalModel's namespace; without <code>spec.tenantRef</code>, a MaaSModelRef for a model on several Gateways fails as ambiguous.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>cat<span class="w"> </span><span class="s">&lt;&lt;EOF | oc apply -f -</span>
+<a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="s">apiVersion: maas.opendatahub.io/v1alpha1</span>
+<a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="s">kind: MaaSModelRef</span>
+<a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a><span class="s">metadata:</span>
+<a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a><span class="s">  name: gpt-4o-${TENANT_NAME}</span>
+<a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a><span class="s">  namespace: ${MODEL_NS}</span>
+<a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a><span class="s">spec:</span>
+<a id="__codelineno-14-8" name="__codelineno-14-8" href="#__codelineno-14-8"></a><span class="s">  modelRef:</span>
+<a id="__codelineno-14-9" name="__codelineno-14-9" href="#__codelineno-14-9"></a><span class="s">    kind: ExternalModel</span>
+<a id="__codelineno-14-10" name="__codelineno-14-10" href="#__codelineno-14-10"></a><span class="s">    name: gpt-4o</span>
+<a id="__codelineno-14-11" name="__codelineno-14-11" href="#__codelineno-14-11"></a><span class="s">  tenantRef: ${TENANT_NAME}</span>
+<a id="__codelineno-14-12" name="__codelineno-14-12" href="#__codelineno-14-12"></a><span class="s">EOF</span>
+</code></pre></div>
+<p>In each tenant namespace, point the MaaSAuthPolicy and MaaSSubscription at that tenant's MaaSModelRef.</p>
+<p>A binding that needs <a href="../external-model-setup/#api-translation">API translation</a>, such as Anthropic, is served only on the tenants that enable it. For the attachment rules and the status fields, see the <a href="../../reference/crds/external-model/#gateway-attachment">ExternalModel CRD Reference</a>.</p>
 <h2 id="webhook-validation">Webhook Validation</h2>
 <p>The AITenant admission webhook enforces two rules:</p>
 <ol>
@@ -3975,7 +4054,7 @@ Label any other model namespaces manually:
 </table>
 <h2 id="delete-a-tenant">Delete a Tenant</h2>
 <p>To remove a tenant:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>oc<span class="w"> </span>delete<span class="w"> </span>aitenant<span class="w"> </span><span class="si">${</span><span class="nv">TENANT_NAME</span><span class="si">}</span><span class="w"> </span>-n<span class="w"> </span>ai-tenants
+<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>oc<span class="w"> </span>delete<span class="w"> </span>aitenant<span class="w"> </span><span class="si">${</span><span class="nv">TENANT_NAME</span><span class="si">}</span><span class="w"> </span>-n<span class="w"> </span>ai-tenants
 </code></pre></div>
 <p>The controller finalizer cleans up:</p>
 <ul>
@@ -3990,18 +4069,19 @@ Label any other model namespaces manually:
 <div class="admonition warning">
 <p class="admonition-title">Full cleanup deletes the Gateway and tenant namespace</p>
 <p>The cleanup script deletes the Gateway named after the tenant and the <code>ai-tenant-${TENANT_NAME}</code> namespace, including its contents. If another AITenant references that Gateway or you need to keep the namespace, use only the <code>oc delete aitenant</code> command above.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>./scripts/delete-ai-tenant.sh<span class="w"> </span>red-team
+<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>./scripts/delete-ai-tenant.sh<span class="w"> </span>red-team
 </code></pre></div>
 </div>
 <h2 id="known-limitations">Known Limitations</h2>
 <div class="admonition warning">
 <p class="admonition-title">External models on tenants still on the legacy payload processor</p>
-<p>A tenant on Praxis serves the external models in its own namespace. For a tenant that still runs the RHOAI 3.5 payload processor (IPP) after an upgrade, see <a href="../external-model-setup/#tenants-still-on-the-legacy-payload-processor">External Model Setup — Tenants still on the legacy payload processor</a>.</p>
+<p>A tenant on Praxis serves the external models in its own namespace and those attached to its Gateway with <code>spec.gatewayRefs</code>. For a tenant that still runs the RHOAI 3.5 payload processor (IPP) after an upgrade, see <a href="../external-model-setup/#tenants-still-on-the-legacy-payload-processor">External Model Setup — Tenants still on the legacy payload processor</a>.</p>
 </div>
 <h2 id="see-also">See Also</h2>
 <ul>
 <li><a href="../../reference/crds/ai-tenant/">AITenant CRD Reference</a></li>
 <li><a href="../../reference/crds/tenant/">MaasTenantConfig CRD Reference</a></li>
+<li><a href="../../reference/crds/external-model/">ExternalModel CRD Reference</a></li>
 <li><a href="../../configuration-and-management/tenant-rbac/">Tenant RBAC</a></li>
 <li><a href="../multi-tenant-validation/">Multi-Tenant Validation</a></li>
 <li><a href="../../reference/api-reference/">API Reference</a></li>
@@ -4028,7 +4108,7 @@ Label any other model namespaces manually:
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 14, 2026 22:18:34 UTC">December 14, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 20, 2026 20:08:39 UTC">December 20, 2026</span>
   </span>
 
     
