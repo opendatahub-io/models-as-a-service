@@ -15,14 +15,17 @@ This allows namespace admins and contributors to create and manage MaaS resource
 
 | User Role | Resources | Permissions |
 |-----------|-----------|-------------|
-| **admin** | `MaaSModelRef`, `ExternalModel` | `create`, `delete`, `get`, `list`, `patch`, `update`, `watch` |
-| **edit** | `MaaSModelRef`, `ExternalModel` | `create`, `delete`, `get`, `list`, `patch`, `update`, `watch` |
-| **view** | `MaaSModelRef`, `ExternalModel` | `get`, `list`, `watch` |
+| **admin** | `MaaSModelRef`, `ExternalModel`, `ExternalProvider` | `create`, `delete`, `get`, `list`, `patch`, `update`, `watch` |
+| **edit** | `MaaSModelRef`, `ExternalModel`, `ExternalProvider` | `create`, `delete`, `get`, `list`, `patch`, `update`, `watch` |
+| **view** | `MaaSModelRef`, `ExternalModel`, `ExternalProvider` | `get`, `list`, `watch` |
 
 ### Included Resources
 
 - **MaaSModelRef** - References to model backends (LLMInferenceService or ExternalModel backend)
-- **ExternalModel** - External LLM provider definitions (OpenAI, Anthropic, etc.)
+- **ExternalModel** - Client-facing model names and their provider bindings
+- **ExternalProvider** - External LLM provider definitions (OpenAI, Anthropic, etc.)
+
+ExternalModel and ExternalProvider are the `inference.opendatahub.io` resources in the [ExternalModel reference](../reference/crds/external-model.md). The roles also cover the deprecated `maas.opendatahub.io` ExternalModel.
 
 ### Excluded Resources
 
