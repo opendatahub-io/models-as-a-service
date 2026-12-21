@@ -14,6 +14,8 @@ provider contract):
     POST /v1/checks {"model": "...", "messages": [{"role": "user", "content": "..."}]}
 
 The answer follows the NeMo checks API: HTTP 200 with the verdict in the body.
+A POST to any other path is a 404, so a misconfigured provider endpoint fails
+the tests instead of silently answering verdicts.
 
 - Any message containing ``BLOCK_SENTINEL`` is answered
   ``{"status": "blocked", "rails_status": {"pii": {"status": "blocked"}}}``.
@@ -57,9 +59,9 @@ class FakeNemo(BaseHTTPRequestHandler):
             body += self.rfile.read(size)
             self.rfile.readline()  # CRLF after the chunk
 
-    def _reply(self, payload: dict) -> None:
+    def _reply(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -69,6 +71,12 @@ class FakeNemo(BaseHTTPRequestHandler):
         self._reply({"status": "ok"})
 
     def do_POST(self) -> None:  # noqa: N802 - http.server handler name
+        if self.path not in CHECKS_PATHS:
+            # Consume the body so a keep-alive connection stays in sync
+            # before the early return.
+            self._request_body()
+            self._reply({"error": f"unknown checks path: {self.path}"}, status=404)
+            return
         try:
             request = json.loads(self._request_body() or b"{}")
         except ValueError:
