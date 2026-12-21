@@ -124,40 +124,12 @@ Client → Gateway (TLS termination) → [DestinationRule] → maas-api:8443 (TL
 
 ## ExternalModel TLS Origination
 
-!!! note "Legacy API"
-    This section applies to the deprecated `maas.opendatahub.io/v1alpha1` ExternalModel. For the current `inference.opendatahub.io/v1alpha1` ExternalModel, ai-gateway-controller always uses TLS; see [External Model Setup — Provider endpoint options](../install/external-model-setup.md#provider-endpoint-options).
+For an `inference.opendatahub.io` ExternalModel, the gateway always connects to the provider over TLS, because every request carries the provider credential. ai-gateway-controller creates the Service, ServiceEntry and DestinationRule for the provider endpoint. A provider with a publicly trusted certificate needs no configuration.
 
-By default, the ExternalModel reconciler enables TLS origination for external provider endpoints. The Istio sidecar performs the TLS handshake with the provider, and a DestinationRule with `tls.mode: SIMPLE` is created.
+Plain HTTP endpoints are not supported for these models: serve an internal endpoint, such as a self-hosted vLLM, over TLS. To trust a private CA or use a port other than `443`, see [Provider endpoint options](../install/external-model-setup.md#provider-endpoint-options).
 
-To disable TLS origination for an ExternalModel (e.g., for internal non-TLS endpoints), set the `maas.opendatahub.io/tls` annotation to `"false"`:
-
-!!! warning "Cleartext credential traffic"
-    Disabling TLS while `credentialRef` is set means the provider API key is sent in cleartext between the gateway and the endpoint. Only disable TLS on a trusted, isolated network where credential exposure is not a concern.
-
-```yaml
-apiVersion: maas.opendatahub.io/v1alpha1
-kind: ExternalModel
-metadata:
-  name: internal-vllm
-  namespace: llm
-  annotations:
-    maas.opendatahub.io/tls: "false"
-    maas.opendatahub.io/port: "8000"
-spec:
-  provider: openai
-  endpoint: vllm.internal.example.com
-  targetModel: my-model
-  credentialRef:
-    name: vllm-api-key
-```
-
-When TLS is disabled:
-
-- The ServiceEntry protocol changes from HTTPS to HTTP
-- No DestinationRule is created; any existing controller-managed DestinationRule is deleted. DestinationRules annotated with `opendatahub.io/managed: "false"` are preserved.
-- The default port remains 443 unless overridden with `maas.opendatahub.io/port` (valid range: 1–65535)
-
-For full annotation details, see the [ExternalModel CRD Reference](../reference/crds/external-model.md#annotations).
+!!! warning "Existing deprecated ExternalModels can still use plain HTTP"
+    The `maas.opendatahub.io/tls` and `maas.opendatahub.io/port` annotations belong to the deprecated `maas.opendatahub.io` ExternalModel. An existing one that sets `maas.opendatahub.io/tls: "false"` and has not been migrated still sends the provider credential over plain HTTP. Replace it with an `inference.opendatahub.io` ExternalModel whose endpoint uses TLS: the [ExternalModel CRD Reference](../reference/crds/external-model.md#deprecated-maasopendatahubio-externalmodel) lists what replaces each field.
 
 ## Custom maas-api TLS Configuration
 
