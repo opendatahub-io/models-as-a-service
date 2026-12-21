@@ -20,16 +20,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
+	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-
-	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 )
 
 func TestRateGroupKey(t *testing.T) {
@@ -479,7 +481,7 @@ func TestBuildGroupedLimits_UnlimitedNextToGroups(t *testing.T) {
 
 	limits, names := buildGroupedLimits([]subInfo{
 		sub("b-rated", false), sub("z-free", true), sub("a-rated", false), sub("y-free", true),
-	})
+	}, nil)
 
 	if got := getKeys(limits); len(got) != 2 {
 		t.Fatalf("expected one rate group and one unlimited limit, got %v", got)
@@ -540,7 +542,7 @@ func TestBuildGroupedLimits_LegacyKeepsKeyCounters(t *testing.T) {
 		modelScoped: "ns/old-b@models/llm", legacy: true,
 	}
 
-	limits, _ := buildGroupedLimits([]subInfo{legacyA, legacyB})
+	limits, _ := buildGroupedLimits([]subInfo{legacyA, legacyB}, nil)
 	if got := getKeys(limits); len(got) != 1 {
 		t.Fatalf("legacy-only group must stay one limit, got %v", got)
 	}
@@ -572,7 +574,7 @@ func TestBuildGroupedLimits_MixedRateGroupSplitsLimits(t *testing.T) {
 		modelScoped: "ns/new@models/llm",
 	}
 
-	limits, _ := buildGroupedLimits([]subInfo{legacy, fresh})
+	limits, _ := buildGroupedLimits([]subInfo{legacy, fresh}, nil)
 	if got := getKeys(limits); len(got) != 2 {
 		t.Fatalf("mixed group must split into two limits, got %v", got)
 	}
@@ -625,11 +627,11 @@ func TestBuildGroupLimit_RatesRenderedCanonically(t *testing.T) {
 		t.Fatalf("members must share a group: %q vs %q", rateGroupKey(a.rates), rateGroupKey(b.rates))
 	}
 
-	ab, err := json.Marshal(buildGroupLimit([]subInfo{a, b}))
+	ab, err := json.Marshal(buildGroupLimit([]subInfo{a, b}, nil))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	ba, err := json.Marshal(buildGroupLimit([]subInfo{b, a}))
+	ba, err := json.Marshal(buildGroupLimit([]subInfo{b, a}, nil))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -637,7 +639,7 @@ func TestBuildGroupLimit_RatesRenderedCanonically(t *testing.T) {
 		t.Errorf("limit depends on member order:\n%s\n%s", ab, ba)
 	}
 
-	rates, _, _ := unstructured.NestedSlice(buildGroupLimit([]subInfo{b, a}), "rates")
+	rates, _, _ := unstructured.NestedSlice(buildGroupLimit([]subInfo{b, a}, nil), "rates")
 	want := []map[string]any{hour, sec}
 	if len(rates) != len(want) {
 		t.Fatalf("rates = %v, want %v (deduped, sorted)", rates, want)
@@ -649,4 +651,270 @@ func TestBuildGroupLimit_RatesRenderedCanonically(t *testing.T) {
 			break
 		}
 	}
+}
+
+// TestBuildGroupLimit_E2E_RequestOnlyInclusion tests that request-only subscriptions
+// are properly included in TRLP predicates alongside token-limited subscriptions.
+func TestBuildGroupLimit_E2E_RequestOnlyInclusion(t *testing.T) {
+	t.Log("Test: Request-only subscriptions included in TRLP predicates")
+
+	tokenLimited := subInfo{
+		subNamespace: "default",
+		subName:      "token-tier",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-tier@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	requestOnlyNames := []string{"default/request-tier@models/llm"}
+	limit := buildGroupLimit([]subInfo{tokenLimited}, requestOnlyNames)
+
+	if limit == nil {
+		t.Fatal("limit should not be nil")
+	}
+
+	whenClauses, ok := limit["when"].([]any)
+
+
+	require.True(t, ok)
+
+
+	whenSpec, ok := whenClauses[0].(map[string]any)
+
+
+	require.True(t, ok)
+
+
+	predicate, ok := whenSpec["predicate"].(string)
+
+
+	require.True(t, ok)
+
+	if !strings.Contains(predicate, "||") {
+		t.Error("predicate should use OR operator to combine subscriptions")
+	}
+
+	if !strings.Contains(predicate, "auth.identity.selected_subscription_id") {
+		t.Error("predicate should use selected_subscription_id")
+	}
+
+	if !strings.Contains(predicate, "request.method") {
+		t.Error("predicate should include model discovery exemption")
+	}
+
+	t.Log("✓ Request-only subscriptions properly included in predicates")
+}
+
+// TestBuildGroupLimit_E2E_DeterministicOrdering verifies predicates are deterministic.
+func TestBuildGroupLimit_E2E_DeterministicOrdering(t *testing.T) {
+	t.Log("Test: Deterministic predicate ordering with mixed subscriptions")
+
+	tokenA := subInfo{
+		subNamespace: "default",
+		subName:      "token-a",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-a@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	tokenB := subInfo{
+		subNamespace: "default",
+		subName:      "token-b",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-b@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	requestOnly := []string{"default/request@models/llm"}
+
+	limit1 := buildGroupLimit([]subInfo{tokenA, tokenB}, requestOnly)
+	limit2 := buildGroupLimit([]subInfo{tokenB, tokenA}, requestOnly)
+
+	w1, ok := limit1["when"].([]any)
+
+
+	require.True(t, ok)
+
+
+	s1, ok := w1[0].(map[string]any)
+
+
+	require.True(t, ok)
+
+
+	predicate1, ok := s1["predicate"].(string)
+
+
+	require.True(t, ok)
+	w2, ok := limit2["when"].([]any)
+
+	require.True(t, ok)
+
+	s2, ok := w2[0].(map[string]any)
+
+	require.True(t, ok)
+
+	predicate2, ok := s2["predicate"].(string)
+
+	require.True(t, ok)
+
+	if predicate1 != predicate2 {
+		t.Errorf("predicates should be deterministic:\nOrder1: %s\nOrder2: %s", predicate1, predicate2)
+	}
+
+	t.Log("✓ Predicates are deterministically ordered")
+}
+
+// TestBuildGroupedLimits_E2E_NoRegression tests backward compatibility.
+func TestBuildGroupedLimits_E2E_NoRegression(t *testing.T) {
+	t.Log("Test: No regression - token-limited only scenarios")
+
+	tokenA := subInfo{
+		subNamespace: "default",
+		subName:      "token-a",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-a@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	tokenB := subInfo{
+		subNamespace: "default",
+		subName:      "token-b",
+		rates:        []any{map[string]any{"limit": 100, "window": "1m"}},
+		modelScoped:  "default/token-b@models/llm",
+		groupKey:     "100-1m",
+		legacy:       false,
+	}
+
+	var requestOnlyNames []string
+	limitsMap, subNames := buildGroupedLimits([]subInfo{tokenA, tokenB}, requestOnlyNames)
+
+	if len(limitsMap) == 0 {
+		t.Fatal("should have at least one limit group")
+	}
+
+	if len(subNames) != 2 {
+		t.Errorf("should have 2 subscription names, got %d", len(subNames))
+	}
+
+	var limitFound bool
+	for _, limit := range limitsMap {
+		limitMap, ok := limit.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, hasRates := limitMap["rates"]; hasRates {
+			if _, hasWhen := limitMap["when"]; hasWhen {
+				limitFound = true
+				break
+			}
+		}
+	}
+
+	if !limitFound {
+		t.Fatal("should have created at least one valid limit")
+	}
+
+	t.Log("✓ Token-limited only scenarios work correctly (backward compatible)")
+}
+
+// TestModelRefTokenRates_RequestOnly verifies that request-only subscriptions
+// (RequestRateLimits > 0, TokenRateLimits == 0) are allowed and get unlimited tokens.
+func TestModelRefTokenRates_RequestOnly(t *testing.T) {
+	t.Log("Test: Request-only subscriptions with RequestRateLimits but no TokenRateLimits")
+
+	// Request-only subscription
+	mRef := maasv1alpha1.ModelSubscriptionRef{
+		Namespace: "default",
+		Name:      "request-only-model",
+		RequestRateLimits: []maasv1alpha1.RequestRateLimit{
+			{Limit: 10, Window: "1m"},
+		},
+		TokenRateLimits: []maasv1alpha1.TokenRateLimit{},
+	}
+
+	// Should succeed with unlimited=true (allowing gateway-default-deny to pass)
+	rates, unlimited, err := modelRefTokenRates(mRef, true)
+
+	require.NoError(t, err, "Request-only subscription should not error")
+	require.True(t, unlimited, "Request-only subscription should have unlimited=true")
+	require.Nil(t, rates, "Request-only subscription should have nil rates")
+
+	t.Log("✓ Request-only subscriptions are allowed with unlimited tokens")
+}
+
+// TestModelRefTokenRates_RequestOnlyFlagFalse verifies that the requestOnly flag
+// controls whether a subscription without TokenRateLimits is allowed.
+func TestModelRefTokenRates_FlagControls(t *testing.T) {
+	t.Log("Test: requestOnly flag controls subscription acceptance")
+
+	mRef := maasv1alpha1.ModelSubscriptionRef{
+		Namespace: "default",
+		Name:      "model",
+		TokenRateLimits: []maasv1alpha1.TokenRateLimit{},
+	}
+
+	// With flag=false, should error
+	_, _, err := modelRefTokenRates(mRef, false)
+	require.Error(t, err, "Should error when requestOnly=false and no TokenRateLimits")
+
+	// With flag=true, should succeed
+	_, unlimited, err := modelRefTokenRates(mRef, true)
+	require.NoError(t, err, "Should succeed when requestOnly=true even without TokenRateLimits")
+	require.True(t, unlimited, "Should have unlimited=true")
+
+	t.Log("✓ requestOnly flag correctly controls subscription acceptance")
+}
+
+// TestBuildGroupLimit_E2E_RequestOnlyGetsUnlimitedTokens verifies that request-only
+// subscriptions are included in TRLP predicates and get unlimited tokens for gateway pass-through.
+func TestBuildGroupLimit_E2E_RequestOnlyGetsUnlimitedTokens(t *testing.T) {
+	t.Log("Test: Request-only subscriptions get unlimited tokens for gateway pass-through")
+
+	requestOnlySub := subInfo{
+		subNamespace: "default",
+		subName:      "request-only",
+		rates:        nil,
+		unlimited:    true,
+		modelScoped:  "default/request-only@models/llm",
+		groupKey:     "tokens-unlimited",
+		legacy:       false,
+	}
+
+	tokenLimitedSub := subInfo{
+		subNamespace: "default",
+		subName:      "token-limited",
+		rates:        []any{map[string]any{"limit": 1000, "window": "1h"}},
+		unlimited:    false,
+		modelScoped:  "default/token-limited@models/llm",
+		groupKey:     "1000-1h",
+		legacy:       false,
+	}
+
+	members := []subInfo{tokenLimitedSub, requestOnlySub}
+	limitsMap, subNames := buildGroupedLimits(members, nil)
+
+	require.NotEmpty(t, limitsMap, "Should have created grouped limits")
+	require.NotEmpty(t, subNames, "Should have subscription names")
+
+	require.Contains(t, subNames, "default/request-only", "Request-only should be in names")
+	require.Contains(t, limitsMap, "tokens-unlimited", "Should have unlimited tokens limit")
+
+	unlimitedLimit := limitsMap["tokens-unlimited"].(map[string]any)
+	require.Contains(t, unlimitedLimit, "when", "Unlimited limit should have when")
+
+	whenClauses := unlimitedLimit["when"].([]any)
+	require.NotEmpty(t, whenClauses, "Should have when clause")
+
+	whenSpec := whenClauses[0].(map[string]any)
+	predicate, ok := whenSpec["predicate"].(string)
+	require.True(t, ok, "Should have predicate string")
+	require.NotEmpty(t, predicate, "Predicate should not be empty")
+	require.Contains(t, predicate, "selected_subscription_id", "Predicate should check subscription ID")
+
+	t.Log("✓ Request-only subscriptions correctly get unlimited tokens")
 }

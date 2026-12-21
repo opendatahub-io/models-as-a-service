@@ -21,11 +21,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
-	pkgtest "github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/testing"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
+	pkgtest "github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/testing"
 )
 
 var _ = Describe("MaasTenantConfig batch creation rate limit", func() {
