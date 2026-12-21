@@ -154,7 +154,7 @@ spec:
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
-                    | unwrap tokens_total [$__range]))
+                    | unwrap tokens_total | __error__="" [$__range]))
                     or vector(0)
 
     tokenSplit:
@@ -212,7 +212,7 @@ spec:
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
                     | label_format type="prompt"
-                    | unwrap tokens_prompt [$__range]))
+                    | unwrap tokens_prompt | __error__="" [$__range]))
                     or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
                     subscription=~"$subscription", subscription!="-", model=~"$model", response_type="hit"}
@@ -222,7 +222,7 @@ spec:
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
                     | label_format type="completion"
-                    | unwrap tokens_completion [$__range]))
+                    | unwrap tokens_completion | __error__="" [$__range]))
                     or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
                     subscription=~"$subscription", subscription!="-", model=~"$model", response_type="hit"}
@@ -232,7 +232,7 @@ spec:
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
                     | label_format type="cached"
-                    | unwrap tokens_cached [$__range]))
+                    | unwrap tokens_cached | __error__="" [$__range]))
                     or
                     label_replace(vector(0), "type", "cached", "", "")
 
@@ -428,7 +428,7 @@ spec:
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
-                    | unwrap tokens_total [2h]))
+                    | unwrap tokens_total | __error__="" [2h]))
 
     tokenConsumptionTable:
       kind: Panel
@@ -540,7 +540,7 @@ spec:
                     | __ak_keep="true"
                     | label_format user_id="{{.user_id}}{{if eq \"${view_by:raw}\" \"api_key\"}} ({{.key_name}}){{end}}"
                     | label_format target_tokens=`{{ if eq .response_type "hit" }}{{ .tokens_total }}{{ else }}0{{ end }}`
-                    | unwrap target_tokens [$__range]))
+                    | unwrap target_tokens | __error__="" [$__range]))
           - kind: TimeSeriesQuery
             spec:
               plugin:
@@ -560,7 +560,7 @@ spec:
                     | __ak_keep="true"
                     | label_format user_id="{{.user_id}}{{if eq \"${view_by:raw}\" \"api_key\"}} ({{.key_name}}){{end}}"
                     | label_format is_hit=`{{ if eq .response_type "hit" }}1{{ else }}0{{ end }}`
-                    | unwrap is_hit [$__range]))
+                    | unwrap is_hit | __error__="" [$__range]))
           - kind: TimeSeriesQuery
             spec:
               plugin:
@@ -579,7 +579,7 @@ spec:
                     | __ak_keep="true"
                     | label_format user_id="{{.user_id}}{{if eq \"${view_by:raw}\" \"api_key\"}} ({{.key_name}}){{end}}"
                     | label_format is_rate_limit=`{{ if eq .response_type "rate_limit" }}1{{ else }}0{{ end }}`
-                    | unwrap is_rate_limit [$__range]))
+                    | unwrap is_rate_limit | __error__="" [$__range]))
           - kind: TimeSeriesQuery
             spec:
               plugin:
@@ -598,7 +598,7 @@ spec:
                     | __ak_keep="true"
                     | label_format user_id="{{.user_id}}{{if eq \"${view_by:raw}\" \"api_key\"}} ({{.key_name}}){{end}}"
                     | label_format is_error=`{{ if eq .response_type "error" }}1{{ else }}0{{ end }}`
-                    | unwrap is_error [$__range]))
+                    | unwrap is_error | __error__="" [$__range]))
           # value #5 — prompt tokens (hit-only, mirrors the total-tokens query).
           - kind: TimeSeriesQuery
             spec:
@@ -618,7 +618,7 @@ spec:
                     | __ak_keep="true"
                     | label_format user_id="{{.user_id}}{{if eq \"${view_by:raw}\" \"api_key\"}} ({{.key_name}}){{end}}"
                     | label_format prompt_tokens=`{{ if eq .response_type "hit" }}{{ .tokens_prompt }}{{ else }}0{{ end }}`
-                    | unwrap prompt_tokens [$__range]))
+                    | unwrap prompt_tokens | __error__="" [$__range]))
           # value #6 — completion tokens (hit-only, mirrors the total-tokens query).
           - kind: TimeSeriesQuery
             spec:
@@ -638,7 +638,7 @@ spec:
                     | __ak_keep="true"
                     | label_format user_id="{{.user_id}}{{if eq \"${view_by:raw}\" \"api_key\"}} ({{.key_name}}){{end}}"
                     | label_format completion_tokens=`{{ if eq .response_type "hit" }}{{ .tokens_completion }}{{ else }}0{{ end }}`
-                    | unwrap completion_tokens [$__range]))
+                    | unwrap completion_tokens | __error__="" [$__range]))
           # value #7 — cached tokens (hit-only, mirrors the total-tokens query).
           - kind: TimeSeriesQuery
             spec:
@@ -658,7 +658,7 @@ spec:
                     | __ak_keep="true"
                     | label_format user_id="{{.user_id}}{{if eq \"${view_by:raw}\" \"api_key\"}} ({{.key_name}}){{end}}"
                     | label_format cached_tokens=`{{ if and (eq .response_type "hit") .tokens_cached }}{{ .tokens_cached }}{{ else }}0{{ end }}`
-                    | unwrap cached_tokens [$__range]))
+                    | unwrap cached_tokens | __error__="" [$__range]))
 
     accessLogs:
       kind: Panel
