@@ -339,7 +339,8 @@ func TestGatewayClaimKeptAfterForbiddenDelete(t *testing.T) {
 func TestPolicyDeletionWithoutAuthPolicyCRD(t *testing.T) {
 	noMatch := &apimeta.NoKindMatchError{GroupKind: authPolicyGVK.GroupKind(), SearchedVersions: []string{authPolicyGVK.Version}}
 	notFound := apierrors.NewNotFound(schema.GroupResource{Group: authPolicyGVK.Group, Resource: "authpolicies"}, "")
-	for name, apiErr := range map[string]error{"kind is unknown": noMatch, "resource is gone": notFound} {
+	noNamespace := apierrors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, ownGateway.Namespace)
+	for name, apiErr := range map[string]error{"kind is unknown": noMatch, "resource is gone": notFound, "Gateway namespace is gone": noNamespace} {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
@@ -360,33 +361,164 @@ func TestPolicyDeletionWithoutAuthPolicyCRD(t *testing.T) {
 	}
 }
 
-// Nothing else starts another pass of an Active policy after the check failed.
+// Nothing else starts another pass soon after the check failed.
 func TestFailedConflictCheckIsRetried(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reported  reportedStatus
+		phase     maasv1alpha1.Phase
+		recovered time.Duration
+	}{
+		"Active":  {reported: reportedEnforced, phase: maasv1alpha1.PhaseActive},
+		"Pending": {reported: reportedStatus{accepted: "True", enforced: "False", reason: "Overridden"}, phase: maasv1alpha1.PhasePending, recovered: settledPollInterval},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			policy := newActiveAccessPolicy(t, ownTenantNS)
+			policy.report(tc.reported, nil)
+			live, ok := policy.Client.(client.WithWatch)
+			g.Expect(ok).To(BeTrue())
+			policy.Client = interceptor.NewClient(live, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
+					selector := (&client.ListOptions{}).ApplyOptions(opts).LabelSelector
+					if objs.GetObjectKind().GroupVersionKind().Kind == "AuthPolicyList" && selector == nil {
+						return errors.New("list failed")
+					}
+					return c.List(ctx, objs, opts...)
+				},
+			})
+
+			result, err := policy.Reconcile(ctx, policy.req)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(policy.status().Phase).To(Equal(tc.phase))
+			assertCondition(t, policy.status().Conditions, ConditionConflictingAuthPolicy, metav1.ConditionUnknown, "ConflictCheckFailed")
+			g.Expect(result.RequeueAfter).To(Equal(pendingPollInterval))
+
+			policy.Client = live
+			result, err = policy.Reconcile(ctx, policy.req)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(Equal(tc.recovered))
+		})
+	}
+}
+
+// holdPolicyList keeps the cached list of MaaSAuthPolicies as it is now, while live reads move on.
+func holdPolicyList(t *testing.T, policy *accessPolicy) {
+	t.Helper()
+	g := NewWithT(t)
+	live, ok := policy.Client.(client.WithWatch)
+	g.Expect(ok).To(BeTrue())
+	held := &maasv1alpha1.MaaSAuthPolicyList{}
+	g.Expect(live.List(t.Context(), held, client.InNamespace(policy.req.Namespace))).To(Succeed())
+	policy.apiReader = live
+	policy.Client = interceptor.NewClient(live, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
+			policies, ok := objs.(*maasv1alpha1.MaaSAuthPolicyList)
+			if !ok {
+				return c.List(ctx, objs, opts...)
+			}
+			held.DeepCopyInto(policies)
+			return nil
+		},
+	})
+}
+
+func TestLegacyPolicyKeptWhenCachedListMissesNewModel(t *testing.T) {
 	g := NewWithT(t)
 	ctx := t.Context()
 	policy := newActiveAccessPolicy(t, ownTenantNS)
-	live, ok := policy.Client.(client.WithWatch)
-	g.Expect(ok).To(BeTrue())
-	policy.Client = interceptor.NewClient(live, interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
-			selector := (&client.ListOptions{}).ApplyOptions(opts).LabelSelector
-			if objs.GetObjectKind().GroupVersionKind().Kind == "AuthPolicyList" && selector == nil {
-				return errors.New("list failed")
-			}
-			return c.List(ctx, objs, opts...)
-		},
+	g.Expect(policy.Create(ctx, gatewayClaim(tenantreconcile.DefaultAITenantNamespace, ownGateway, "own"))).To(Succeed())
+	g.Expect(policy.Create(ctx, newMaaSModelRef("added", "models", "ExternalModel", "added"))).To(Succeed())
+	g.Expect(policy.Create(ctx, newHTTPRoute("maas-added", "models"))).To(Succeed())
+	legacy := newPreexistingAuthPolicy("maas-auth-added", "models", "added", nil)
+	legacy.SetUID("added")
+	g.Expect(policy.Create(ctx, legacy)).To(Succeed())
+	holdPolicyList(t, policy)
+	parent := &maasv1alpha1.MaaSAuthPolicy{}
+	g.Expect(policy.Get(ctx, policy.req.NamespacedName, parent)).To(Succeed())
+	parent.Spec.ModelRefs = append(parent.Spec.ModelRefs, maasv1alpha1.ModelRef{Name: "added", Namespace: "models"})
+	g.Expect(policy.Update(ctx, parent)).To(Succeed())
+
+	// The replacement maas-api has no ready endpoint.
+	_, err := policy.Reconcile(ctx, policy.req)
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(policy.Get(ctx, client.ObjectKeyFromObject(legacy), legacy)).To(Succeed())
+	g.Expect(policy.status().Phase).To(Equal(maasv1alpha1.PhasePending))
+}
+
+// Both ways to skip the reset leave the guardrail rules of deleted policies on the Gateway.
+func TestLastPolicyDeletionResetsGatewayPolicy(t *testing.T) {
+	setup := func(t *testing.T) (*accessPolicy, func() map[string]any) {
+		t.Helper()
+		g := NewWithT(t)
+		policy := newActiveAccessPolicy(t, ownTenantNS)
+		g.Expect(policy.Create(t.Context(), gatewayClaim(tenantreconcile.DefaultAITenantNamespace, ownGateway, "own"))).To(Succeed())
+		_, err := policy.reconcileGatewayAuthPolicyWithHeaders(t.Context(), ctrl.Log, nil, false, ownTenantNS, "own",
+			ownGateway.Namespace, ownGateway.Name, []guardrailHeader{{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}})
+		g.Expect(err).NotTo(HaveOccurred())
+		rules := func() map[string]any {
+			current, err := getGatewayPolicy(t.Context(), policy.Client, ownGatewayPolicy)
+			g.Expect(err).NotTo(HaveOccurred())
+			return nestedMapRequired(t, current, "spec", "defaults", "rules", "authorization")
+		}
+		g.Expect(rules()).To(HaveKey("guardrail-checks-known"))
+		return policy, rules
+	}
+	sibling := client.ObjectKey{Namespace: ownTenantNS, Name: "two"}
+
+	t.Run("cached list still has both policies", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		policy, rules := setup(t)
+		_, err := policy.Reconcile(ctx, ctrl.Request{NamespacedName: sibling})
+		g.Expect(err).NotTo(HaveOccurred())
+		holdPolicyList(t, policy)
+		keys := []client.ObjectKey{policy.req.NamespacedName, sibling}
+		for _, key := range keys {
+			parent := &maasv1alpha1.MaaSAuthPolicy{}
+			g.Expect(policy.Get(ctx, key, parent)).To(Succeed())
+			g.Expect(parent.Finalizers).To(ContainElement(maasAuthPolicyFinalizer))
+			g.Expect(policy.Delete(ctx, parent)).To(Succeed())
+		}
+
+		for _, key := range keys {
+			_, err := policy.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(apierrors.IsNotFound(policy.Get(ctx, key, &maasv1alpha1.MaaSAuthPolicy{}))).To(BeTrue())
+		}
+
+		g.Expect(rules()).NotTo(HaveKey("guardrail-checks-known"))
 	})
 
-	result, err := policy.Reconcile(ctx, policy.req)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(policy.status().Phase).To(Equal(maasv1alpha1.PhaseActive))
-	assertCondition(t, policy.status().Conditions, ConditionConflictingAuthPolicy, metav1.ConditionUnknown, "ConflictCheckFailed")
-	g.Expect(result.RequeueAfter).To(Equal(pendingPollInterval))
+	t.Run("another kind is missing", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		policy, rules := setup(t)
+		for _, key := range []client.ObjectKey{sibling, policy.req.NamespacedName} {
+			g.Expect(policy.Delete(ctx, &maasv1alpha1.MaaSAuthPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}})).To(Succeed())
+		}
+		live, ok := policy.Client.(client.WithWatch)
+		g.Expect(ok).To(BeTrue())
+		policy.Client = interceptor.NewClient(live, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := objs.(*maasv1alpha1.MaaSSubscriptionList); ok {
+					return &apimeta.NoKindMatchError{GroupKind: maasv1alpha1.GroupVersion.WithKind("MaaSSubscription").GroupKind()}
+				}
+				return c.List(ctx, objs, opts...)
+			},
+		})
 
-	policy.Client = live
-	result, err = policy.Reconcile(ctx, policy.req)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(result.RequeueAfter).To(BeZero())
+		_, err := policy.Reconcile(ctx, policy.req)
+		g.Expect(apimeta.IsNoMatchError(err)).To(BeTrue(), "got %v", err)
+		g.Expect(rules()).To(HaveKey("guardrail-checks-known"))
+
+		policy.Client = live
+		_, err = policy.Reconcile(ctx, policy.req)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(rules()).NotTo(HaveKey("guardrail-checks-known"))
+		g.Expect(apierrors.IsNotFound(policy.Get(ctx, policy.req.NamespacedName, &maasv1alpha1.MaaSAuthPolicy{}))).To(BeTrue())
+	})
 }
 
 // Each write wakes the policies of both tenants, so without a claim neither may write.
@@ -479,6 +611,43 @@ func TestLegacyPolicyKeptBehindListenerRestriction(t *testing.T) {
 	_, err = policy.Reconcile(ctx, policy.req)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(apierrors.IsNotFound(policy.Get(ctx, client.ObjectKeyFromObject(stale), stale))).To(BeTrue())
+}
+
+// AccessEnforced can come from another source, which says nothing about the listeners of the
+// gateway policy.
+func TestLegacyCleanupIgnoresAccessEnforcedSource(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	policy := newActiveAccessPolicy(t, ownTenantNS)
+	g.Expect(policy.Create(ctx, gatewayClaim(tenantreconcile.DefaultAITenantNamespace, ownGateway, "own"))).To(Succeed())
+	g.Expect(policy.Create(ctx, newMaaSAPIEndpointSlice(policy.InfraNamespace, tenantreconcile.MaaSAPIServiceName("own"), true))).To(Succeed())
+	legacy := newPreexistingAuthPolicy("maas-auth-llm", "models", "llm", nil)
+	legacy.SetUID("model")
+	g.Expect(policy.Create(ctx, legacy)).To(Succeed())
+	current, err := getGatewayPolicy(ctx, policy.Client, ownGatewayPolicy)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(unstructured.SetNestedField(current.Object, "https", "spec", "targetRef", "sectionName")).To(Succeed())
+	g.Expect(policy.Update(ctx, current)).To(Succeed())
+	source := enforcement{Status: metav1.ConditionTrue, Reason: "FromSource"}
+	policy.accessEnforced = func(context.Context, maasv1alpha1.TenantGatewayRef) (enforcement, error) { return source, nil }
+
+	_, err = policy.Reconcile(ctx, policy.req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(policy.Get(ctx, client.ObjectKeyFromObject(legacy), legacy)).To(Succeed())
+	g.Expect(policy.status().Phase).To(Equal(maasv1alpha1.PhasePending))
+	assertCondition(t, policy.status().Conditions, "AccessEnforced", metav1.ConditionTrue, "FromSource")
+
+	current, err = getGatewayPolicy(ctx, policy.Client, ownGatewayPolicy)
+	g.Expect(err).NotTo(HaveOccurred())
+	unstructured.RemoveNestedField(current.Object, "spec", "targetRef", "sectionName")
+	g.Expect(policy.Update(ctx, current)).To(Succeed())
+	source.Status = metav1.ConditionFalse
+
+	_, err = policy.Reconcile(ctx, policy.req)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(policy.Get(ctx, client.ObjectKeyFromObject(legacy), legacy))).To(BeTrue())
+	g.Expect(policy.status().Phase).To(Equal(maasv1alpha1.PhaseActive))
+	assertCondition(t, policy.status().Conditions, "AccessEnforced", metav1.ConditionFalse, "FromSource")
 }
 
 func TestGatewayClaimRejectsUnrelatedCleanup(t *testing.T) {

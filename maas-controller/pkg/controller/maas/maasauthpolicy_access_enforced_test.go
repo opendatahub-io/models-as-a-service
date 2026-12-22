@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -964,7 +965,7 @@ func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksReferencedNamesOnly(t *test
 		},
 	}).Build()
 
-	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS)
+	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS, nil)
 
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(found).To(BeFalse())
@@ -998,7 +999,7 @@ func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksNextPage(t *testing.T) {
 		},
 	}).Build()
 
-	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS)
+	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS, nil)
 
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(found).To(BeTrue())
@@ -1026,7 +1027,7 @@ func TestMaaSAuthPolicyReconciler_LegacyCutoverBoundsPages(t *testing.T) {
 		},
 	}).Build()
 
-	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS)
+	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS, nil)
 
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(found).To(BeTrue())
@@ -1212,6 +1213,55 @@ func TestMaaSAuthPolicyReconciler_ConflictCheckedWhilePending(t *testing.T) {
 	status := policy.status()
 	g.Expect(status.Phase).To(Equal(maasv1alpha1.PhasePending))
 	assertCondition(t, status.Conditions, ConditionConflictingAuthPolicy, metav1.ConditionTrue, "ConflictDetected")
+}
+
+// TestMaaSAuthPolicyReconciler_AccessEnforcedSource shows that AccessEnforced follows the
+// injected source, and that Ready does not.
+func TestMaaSAuthPolicyReconciler_AccessEnforcedSource(t *testing.T) {
+	g := NewWithT(t)
+
+	// given
+	policy := newActiveAccessPolicy(t, sharedTenantNS)
+	want := enforcement{Status: metav1.ConditionFalse, Reason: "FromSource", Message: "said the source", RetryAfter: time.Minute}
+	var asked maasv1alpha1.TenantGatewayRef
+	policy.accessEnforced = func(_ context.Context, gateway maasv1alpha1.TenantGatewayRef) (enforcement, error) {
+		asked = gateway
+		return want, nil
+	}
+
+	// when
+	result, err := policy.Reconcile(t.Context(), policy.req)
+
+	// then
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(asked).To(Equal(maasv1alpha1.TenantGatewayRef{Namespace: accessGatewayNS, Name: "maas-default-gateway"}))
+	g.Expect(result.RequeueAfter).To(Equal(want.RetryAfter))
+	status := policy.status()
+	g.Expect(status.Phase).To(Equal(maasv1alpha1.PhaseActive))
+	assertCondition(t, status.Conditions, "AccessEnforced", want.Status, want.Reason)
+	access := apimeta.FindStatusCondition(status.Conditions, "AccessEnforced")
+	g.Expect(access.Message).To(Equal(want.Message))
+	g.Expect(access.ObservedGeneration).To(Equal(int64(7)))
+}
+
+// An informer that lost its watch reports a policy that was deleted and created again as an update.
+func TestMaaSAuthPolicyChanged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate func(*maasv1alpha1.MaaSAuthPolicy)
+		want   bool
+	}{
+		"status write":                 {mutate: func(p *maasv1alpha1.MaaSAuthPolicy) { p.Status.Phase = maasv1alpha1.PhaseActive }},
+		"spec change":                  {mutate: func(p *maasv1alpha1.MaaSAuthPolicy) { p.Generation++ }, want: true},
+		"deletion":                     {mutate: func(p *maasv1alpha1.MaaSAuthPolicy) { p.DeletionTimestamp = new(metav1.Now()) }, want: true},
+		"replacement, same generation": {mutate: func(p *maasv1alpha1.MaaSAuthPolicy) { p.UID = "recreated" }, want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := &maasv1alpha1.MaaSAuthPolicy{ObjectMeta: metav1.ObjectMeta{Name: "one", UID: "original", Generation: 1}}
+			after := before.DeepCopy()
+			tc.mutate(after)
+			NewWithT(t).Expect(maasAuthPolicyChanged(event.UpdateEvent{ObjectOld: before, ObjectNew: after})).To(Equal(tc.want))
+		})
+	}
 }
 
 // TestMaaSAuthPolicyReconciler_MapGatewayAuthPolicy limits an event to the tenants on the Gateway.

@@ -52,8 +52,9 @@ const (
 // ReasonEnforcementUnconfirmed is the reason of an enforcement condition with status Unknown.
 // The policy engine has not reported on the current generation of the policy, which has no time
 // limit, or it has reported "not enforced yet" for less than two minutes. The controller also
-// sets it while the claim on the Gateway changes or is missing. It is not a ConditionReason:
-// the per-item statuses do not accept it.
+// sets it while the claim on the Gateway changes hands, while several tenants request a Gateway
+// that none of them has claimed, and while a deletion waits for the claim. It is not a
+// ConditionReason: the per-item statuses do not accept it.
 const ReasonEnforcementUnconfirmed = "EnforcementUnconfirmed"
 
 // ConditionReason represents a machine-readable reason for a status condition.
