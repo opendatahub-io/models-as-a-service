@@ -80,7 +80,7 @@ paced. Tests on the shared fast simulators must leave both unset.
 | `test_negative_security.py` | Security / negative paths on the **default** gateway (`GATEWAY_HOST`) |
 | `test_namespace_scoping.py` | Namespace wiring |
 | `test_external_models.py` | External model refs; deterministic ExternalModel token-rate exhaustion runs in the serial pass against the dedicated, MaaS-unbound `external-token-limit` simulator Service, using the OpenShift service CA mounted in the gateway proxy |
-| `test_inference_priority.py` | Subscription `inferencePriority` (llm-d flow control): InferenceObjective lifecycle, status, gateway headers; skips without the `inferenceobjectives.llm-d.ai` CRD |
+| `test_inference_priority.py` | Subscription `inferencePriority` and `inferencePriorityClass` (llm-d flow control): InferenceObjective lifecycle, status, gateway identity stamping and header sanitization, EPP fairness/request-ID correlation, and billing warning; skips without the `inferenceobjectives.llm-d.ai` CRD |
 | `test_pool_payload_fidelity.py` | Responses from a pool-backed (EPP) echo model reach the client byte for byte: 2 KB non-streaming and 470 KB SSE, body-routed, judged by payload and the EPP response header (`serial`, `full_suite`) |
 | `test_tenant_ipp_payload_fidelity.py` | On a tenant served by the IPP, the `payload-processing` EnvoyFilter and the `IPPResponseModesApplied` condition follow the plugins ConfigMap, and a pool-backed echo model returns 470 KB completions and 2 KB streams whole (`serial`, `full_suite`, `legacy_ipp_pass2b`) |
 | `test_tenant.py` | `default-tenant` (subscription namespace): Ready/phase, optional payload-processing (gateway namespace), user CRs not owned by Tenant |

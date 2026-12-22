@@ -39,7 +39,6 @@ See [AITenant CRD](ai-tenant.md) for creating additional tenants.
 | maasApi | MaasAPIConfig | No | Replica count and resource configuration for the maas-api Deployment |
 | payloadProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-processing Deployment |
 | payloadPreProcessing | PayloadProcessingConfig | No | Replica count, autoscaling, and resource configuration for the payload-pre-processing Deployment |
-| batch | TenantBatchConfig | No | Settings for the Batch API paths served through the tenant Gateway; see [TenantBatchConfig](#tenantbatchconfig) |
 
 ---
 
@@ -208,51 +207,6 @@ spec:
 
 ---
 
-## TenantBatchConfig
-
-`spec.batch` holds settings for the Batch API paths, `/v1/batches` and `/v1/files`, that batch-gateway serves through the tenant Gateway.
-
-| Field | Type | Required | Default | Description |
-|-------|------|----------|---------|-------------|
-| creationRateLimit | BatchCreationRateLimit | No | 20 per `1m` | How many batch jobs and files one user may create within a time window |
-
-### BatchCreationRateLimit
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| limit | int32 | Yes | Number of creation requests one user may send within the window. Valid range: 1–1000000. |
-| window | string | Yes | Time window of the limit, as a number from 1 to 9999 and a unit: `s`, `m` or `h` (for example `1m`, `24h`). Days are not supported. |
-
-The limit works as follows:
-
-- `POST /v1/batches` and `POST /v1/files` count against one limit, so a user who uploads a file and creates a job has used two.
-- Listing, polling, downloads, file deletion and `POST /v1/batches/{id}/cancel` are not counted.
-- The limit is counted per user. One user reaching it does not limit another.
-- A request over the limit gets `429 Too Many Requests`. The response does not name the limit or the window; this page does.
-- Each tenant has its own limit, taken from the `MaasTenantConfig` in its namespace.
-
-The controller attaches the limit to every HTTPRoute that the tenant Gateway accepted and that has a path match for `/v1/batches` (`PathPrefix` or `Exact`) with no method or with method `POST`. The route batch-gateway creates is one. The limit is a RateLimitPolicy named `maas-batch-limit-<route name>-<suffix>` in the route's namespace; the suffix is derived from the tenant namespace, so all policies of one tenant end with the same one. A Gateway without such a route gets no policy. A route that serves only `/v1/files`, or whose `/v1/batches` match is for another method such as `GET`, is not limited. If a policy cannot be applied, the `MaasTenantConfig` reports `Degraded` with reason `BatchCreationLimitNotApplied`, or `MultipleWarnings` when it has another warning at the same time. In both cases the condition message contains `batch creation limit not applied` and the cause. The condition reports a policy the controller could not apply. It does not report a policy that Kuadrant accepted but does not enforce: for that, check the `ENFORCED` column below.
-
-To change the limit, set `spec.batch.creationRateLimit`. Do not edit the policy: the controller overwrites it.
-
-```yaml
-spec:
-  batch:
-    creationRateLimit:
-      limit: 100
-      window: 1h
-```
-
-Remove the block to return to the default. To list the policies with the route each one targets and whether it is enforced (the `ENFORCED` column, which only `-o wide` shows):
-
-```bash
-kubectl get ratelimitpolicy -A -l app.kubernetes.io/component=batch-creation-limit -o wide
-```
-
-Keep no other RateLimitPolicy on the batch route: with two on one route, Kuadrant enforces only one of them. For the same reason, tenants that need different limits need a batch route each: a route attached to the Gateways of two tenants gets one of the two limits. While the two limits differ, both tenants report `Degraded` as described above, and the message names the route and the other tenant.
-
----
-
 ## TenantTelemetryConfig
 
 `spec.telemetry` controls what telemetry data the platform collects.
@@ -288,7 +242,11 @@ Keep no other RateLimitPolicy on the batch route: with two on one route, Kuadran
 | Field | Type | Description |
 |-------|------|-------------|
 | phase | string | High-level lifecycle phase. One of: `Pending`, `Active`, `Degraded`, `Failed` |
-| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `Degraded`, `IPPResponseModesApplied` |
+| conditions | []Condition | Latest observations. Types: `Ready`, `DependenciesAvailable`, `MaaSPrerequisitesAvailable`, `DeploymentsAvailable`, `UsageLogsAvailable`, `Degraded`, `IPPResponseModesApplied` |
+
+### UsageLogsAvailable
+
+Reports the tenant's controller-owned usage-logs EnvoyFilter. `True` means the filter was applied. `False` can mean telemetry is intentionally disabled, the monitoring namespace is not configured, the manifest or EnvoyFilter CRD is unavailable, or reconciliation/cleanup failed. The message identifies the specific outcome; `Ready` and `Degraded` still aggregate the overall tenant state.
 
 ### IPPResponseModesApplied
 

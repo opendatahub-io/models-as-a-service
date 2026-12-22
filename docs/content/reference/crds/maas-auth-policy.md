@@ -56,7 +56,7 @@ At least one of `groups` or `users` must be specified.
 
 A non-default tenant using the default Gateway keeps its `Active` phase and reports the shared policy in `AccessEnforced`.
 
-If `spec.targetRef.sectionName` restricts the Gateway's `AuthPolicy` to one listener, the `MaaSAuthPolicy` can stay `Active` while reporting `AccessEnforced=False` with reason `NotFound`. The policy covers only part of the Gateway. The controller leaves the restriction in place until it needs to update the managed policy. An update replaces the spec and can remove a manually added `sectionName`.
+If `spec.targetRef.sectionName` restricts the Gateway's `AuthPolicy` to one listener, the `MaaSAuthPolicy` can stay `Active` while reporting `AccessEnforced=False` with reason `NotFound`. The policy covers only part of the Gateway. Reconciliation leaves the restriction in place when the managed fields already match. If those fields change, the controller can replace the entire spec and remove a manually added `sectionName`.
 
 ### AccessEnforced condition
 

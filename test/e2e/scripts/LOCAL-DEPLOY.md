@@ -34,10 +34,17 @@ One-click local deployment of the full MaaS + IPP platform on Kind (macOS + Linu
 
 - **macOS** (Apple Silicon or Intel)
 - **Docker Desktop** (6+ CPUs, 8+ GB RAM recommended)
-- **Tools**: `kind`, `kubectl`, `kustomize`, `helm`, `jq` (install via `brew install`)
+- **Tools**: `kind`, `kubectl`, `kustomize`, `helm`, `jq`, `python3`, `curl`, `git` (install via `brew install`)
 - `istioctl` is installed automatically if missing
 
-No other repos need to be cloned. The script auto-clones what it needs.
+The script fetches the KServe revision pinned in `maas-controller/go.mod` for the
+LLMInferenceService controller, templates and CRDs. A fresh install builds the
+controller locally with Docker Buildx on both amd64 and arm64. If you reuse a kind cluster,
+both the LLMInferenceService and LLMInferenceServiceConfig CRDs must serve
+`serving.kserve.io/v1alpha2` and the installed controller image must match the
+pinned revision. If the revision changes, choose a fresh `KIND_CLUSTER_NAME`.
+After an interrupted controller rollout or template install, rerun the script.
+It waits for the rollout and reapplies the templates without rebuilding the controller.
 
 > **How IPP works**: The IPP (payload-processing) **deployment manifests** (Deployment, Service,
 > EnvoyFilter) live inside this repo at `deployment/base/payload-processing/`. This is the same
@@ -100,7 +107,7 @@ Kind cluster (maas-local)
 | Gateway namespace | openshift-ingress | istio-system |
 | GatewayClass | openshift-default | istio |
 | Kuadrant | OLM operator | Helm chart |
-| KServe | ODH operator + DataScienceCluster | Vanilla KServe + opendatahub fork images |
+| KServe | ODH operator + DataScienceCluster | Vanilla KServe + locally built LLMInferenceService controller |
 | MaaS deploy mode | `deploy.sh --deployment-mode kustomize` (odh overlay) | Custom kustomize overlay (TLS backend) |
 | maas-api TLS | OpenShift service-ca auto-cert | cert-manager CA chain |
 | Authorino CA trust | service-ca bundle in system trust store | Init container injects CA into SSL_CERT_FILE |

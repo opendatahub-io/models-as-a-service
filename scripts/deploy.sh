@@ -187,7 +187,7 @@ OPTIONS:
 
   --policy-engine <rhcl|kuadrant>
       Rate-limiting policy engine (default: auto-selected)
-      - rhcl: Red Hat Connectivity Link from redhat-operators (stable channel head)
+      - rhcl: Red Hat Connectivity Link from redhat-operators (stable-1.5 channel head)
       - kuadrant: upstream community catalog (v1.4.2)
       Overrides auto-selection.
 
@@ -279,7 +279,7 @@ ENVIRONMENT VARIABLES:
   OPERATOR_IMAGE            Custom operator image
   OPERATOR_TYPE             Operator type (rhoai/odh)
   POLICY_ENGINE             Policy engine override (rhcl|kuadrant)
-  RHCL_STARTING_CSV         Pin RHCL operator CSV (default: channel head on redhat-operators)
+  RHCL_STARTING_CSV         Pin RHCL operator CSV from the stable-1.5 channel (default: channel head on redhat-operators)
   RHCL_NAMESPACE            RHCL operator/Kuadrant workload namespace (default: kuadrant-system)
   EXTERNAL_OIDC             Enable external OIDC on maas-api (true/false)
   OIDC_ISSUER_URL           External OIDC issuer URL for maas-api AuthPolicy patching

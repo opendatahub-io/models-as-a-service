@@ -366,7 +366,9 @@ Now install the Gateway API controller for your platform:
 === "Red Hat OpenShift AI"
 
     Install Red Hat Connectivity Link (RHCL) Operator from OpenShift's built-in OperatorHub.
-    MaaS requires RHCL v1.3 or later:
+    RHOAI 3.6 requires RHCL v1.5.1 or later from the `stable-1.5` channel; the default
+    `stable` channel installs RHCL 1.4.x. On RHCL 1.5.0, gateway requests longer than
+    about 45 s are cut; see [Version Compatibility](prerequisites.md#version-compatibility).
 
     ```yaml
     kubectl apply -f - <<EOF
@@ -387,7 +389,7 @@ Now install the Gateway API controller for your platform:
       name: kuadrant-operator
       namespace: kuadrant-system
     spec:
-      channel: stable
+      channel: stable-1.5
       installPlanApproval: Automatic
       name: rhcl-operator
       source: redhat-operators
