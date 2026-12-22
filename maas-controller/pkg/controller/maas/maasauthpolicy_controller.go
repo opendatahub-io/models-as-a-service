@@ -38,6 +38,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
@@ -343,32 +345,49 @@ func (r *MaaSAuthPolicyReconciler) hasLegacyModelAuthPolicy(ctx context.Context,
 	if err := r.List(ctx, policies, client.InNamespace(policyNamespace)); err != nil {
 		return false, fmt.Errorf("list MaaSAuthPolicies for upgrade cutover: %w", err)
 	}
-	referenced := make(map[client.ObjectKey]bool)
+	referenced := make(map[string]sets.Set[string])
 	for i := range policies.Items {
 		policy := &policies.Items[i]
 		if !policy.GetDeletionTimestamp().IsZero() {
 			continue
 		}
 		for _, ref := range policy.Spec.ModelRefs {
-			referenced[modelAuthPolicyKey(ref.Namespace, ref.Name)] = true
+			key := modelAuthPolicyKey(ref.Namespace, ref.Name)
+			// Model references are only length-checked. An invalid key cannot
+			// match an existing policy and must not become an API request.
+			if len(validation.IsDNS1123Label(key.Namespace)) > 0 || len(validation.IsDNS1123Subdomain(key.Name)) > 0 {
+				continue
+			}
+			if referenced[key.Namespace] == nil {
+				referenced[key.Namespace] = sets.New[string]()
+			}
+			referenced[key.Namespace].Insert(key.Name)
 		}
 	}
-	if len(referenced) == 0 {
-		return false, nil
-	}
 
-	// A legacy policy still gates cutover if its labels were removed. Match by
-	// namespace and name. Bound each response on clusters with many policies.
+	// A legacy policy still gates cutover if its labels were removed.
 	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
-	opts := &client.ListOptions{Limit: 500}
-	for {
+	for namespace, names := range referenced {
+		found, err := hasLegacyPolicyInNamespace(ctx, reader, namespace, names)
+		if err != nil || found {
+			return found, err
+		}
+	}
+	return false, nil
+}
+
+func hasLegacyPolicyInNamespace(ctx context.Context, reader client.Reader, namespace string, names sets.Set[string]) (bool, error) {
+	// Batch lookups for models in the same namespace. If unrelated policies
+	// fill as many pages as we have names, finish with exact reads.
+	opts := &client.ListOptions{Namespace: namespace, Limit: 500}
+	for page := 0; len(names) > 1 && page < len(names); page++ {
 		existing := &metav1.PartialObjectMetadataList{}
 		existing.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
 		if err := reader.List(ctx, existing, opts); err != nil {
 			return false, fmt.Errorf("list AuthPolicies for upgrade cutover: %w", err)
 		}
 		for i := range existing.Items {
-			if referenced[client.ObjectKeyFromObject(&existing.Items[i])] {
+			if names.Has(existing.Items[i].Name) {
 				return true, nil
 			}
 		}
@@ -377,6 +396,19 @@ func (r *MaaSAuthPolicyReconciler) hasLegacyModelAuthPolicy(ctx context.Context,
 			return false, nil
 		}
 	}
+	for name := range names {
+		policy := &metav1.PartialObjectMetadata{}
+		policy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
+		key := client.ObjectKey{Namespace: namespace, Name: name}
+		if err := reader.Get(ctx, key, policy); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, fmt.Errorf("get AuthPolicy %s for upgrade cutover: %w", key, err)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // CEL sub-expressions reused across Authorino cache-key expressions.

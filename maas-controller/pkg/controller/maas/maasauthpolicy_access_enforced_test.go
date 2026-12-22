@@ -742,7 +742,10 @@ func TestMaaSAuthPolicyReconciler_GatewayClaimTransferDuringWrite(t *testing.T) 
 		List: func(ctx context.Context, _ client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
 			return policy.List(ctx, objs, opts...)
 		},
-		Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, metadata := obj.(*metav1.PartialObjectMetadata); metadata {
+				return policy.Get(ctx, key, obj, opts...)
+			}
 			g.Expect(key.Name).To(Equal(gatewayClaimName(ownGateway)))
 			holder := "shared"
 			if len(policy.reads) == 0 || (regainClaim && len(policy.reads) >= 2) {
@@ -811,14 +814,49 @@ func TestMaaSAuthPolicyReconciler_ForeignClaimProtectsGateway(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 }
 
-func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksEveryPage(t *testing.T) {
+func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksReferencedNamesOnly(t *testing.T) {
 	g := NewWithT(t)
 	policy := newActiveAccessPolicy(t, ownTenantNS)
+	// Both existing policies reference the same model. Only one of the
+	// sibling's references can name a legacy policy.
+	g.Expect(policy.Create(t.Context(), newMaaSAuthPolicy("other", ownTenantNS, "team",
+		maasv1alpha1.ModelRef{Name: "second", Namespace: "other-models"},
+		maasv1alpha1.ModelRef{Name: "bad/name", Namespace: "models"},
+		maasv1alpha1.ModelRef{Name: "third", Namespace: "bad/namespace"}))).To(Succeed())
+	var reads []client.ObjectKey
+	policy.apiReader = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			g.Expect(obj).To(BeAssignableToTypeOf(&metav1.PartialObjectMetadata{}))
+			g.Expect(obj.GetObjectKind().GroupVersionKind()).To(Equal(authPolicyGVK))
+			reads = append(reads, key)
+			return apierrors.NewNotFound(schema.GroupResource{Group: authPolicyGVK.Group, Resource: "authpolicies"}, key.Name)
+		},
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("unexpected list for a single model in each namespace")
+		},
+	}).Build()
+
+	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS)
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(found).To(BeFalse())
+	g.Expect(reads).To(ConsistOf(
+		client.ObjectKey{Namespace: "models", Name: "maas-auth-llm"},
+		client.ObjectKey{Namespace: "other-models", Name: "maas-auth-second"},
+	))
+}
+
+func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksNextPage(t *testing.T) {
+	g := NewWithT(t)
+	policy := newActiveAccessPolicy(t, ownTenantNS)
+	g.Expect(policy.Create(t.Context(), newMaaSAuthPolicy("other", ownTenantNS, "team",
+		maasv1alpha1.ModelRef{Name: "second", Namespace: "models"}))).To(Succeed())
 	pages := 0
 	policy.apiReader = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 		List: func(_ context.Context, _ client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
 			pages++
 			options := (&client.ListOptions{}).ApplyOptions(opts)
+			g.Expect(options.Namespace).To(Equal("models"))
 			g.Expect(options.Limit).To(BeNumerically(">", 0))
 			page, ok := objs.(*metav1.PartialObjectMetadataList)
 			g.Expect(ok).To(BeTrue())
@@ -827,7 +865,7 @@ func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksEveryPage(t *testing.T) {
 				return nil
 			}
 			g.Expect(options.Continue).To(Equal("next"))
-			page.Items = []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Namespace: "models", Name: "maas-auth-llm"}}}
+			page.Items = []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Namespace: "models", Name: "maas-auth-second"}}}
 			return nil
 		},
 	}).Build()
@@ -837,6 +875,35 @@ func TestMaaSAuthPolicyReconciler_LegacyCutoverChecksEveryPage(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(found).To(BeTrue())
 	g.Expect(pages).To(Equal(2))
+}
+
+func TestMaaSAuthPolicyReconciler_LegacyCutoverBoundsPages(t *testing.T) {
+	g := NewWithT(t)
+	policy := newActiveAccessPolicy(t, ownTenantNS)
+	g.Expect(policy.Create(t.Context(), newMaaSAuthPolicy("other", ownTenantNS, "team",
+		maasv1alpha1.ModelRef{Name: "second", Namespace: "models"}))).To(Succeed())
+	legacy := newPreexistingAuthPolicy("maas-auth-second", "models", "second", nil)
+	g.Expect(policy.Create(t.Context(), legacy)).To(Succeed())
+	pages := 0
+	policy.metadataReads = nil
+	policy.apiReader = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(_ context.Context, _ client.WithWatch, objs client.ObjectList, _ ...client.ListOption) error {
+			pages++
+			g.Expect(pages).To(BeNumerically("<=", 2))
+			objs.SetContinue("more")
+			return nil
+		},
+		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			return policy.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+
+	found, err := policy.hasLegacyModelAuthPolicy(t.Context(), ownTenantNS)
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(found).To(BeTrue())
+	g.Expect(pages).To(Equal(2))
+	g.Expect(policy.metadataReads).To(ContainElement(client.ObjectKeyFromObject(legacy)))
 }
 
 func TestMaaSAuthPolicyReconciler_LegacyCutoverRequiresClaim(t *testing.T) {
@@ -931,7 +998,7 @@ func TestMaaSAuthPolicyReconciler_FailureDuringEnforcementWindow(t *testing.T) {
 	g := NewWithT(t)
 	policy := newActiveAccessPolicy(t, ownTenantNS)
 	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: 115 * time.Second}, nil)
-	policy.listErr = errors.New("cannot list legacy policies")
+	policy.legacyErr = errors.New("cannot read legacy policy")
 
 	result, err := policy.Reconcile(t.Context(), policy.req)
 
@@ -945,12 +1012,12 @@ func TestMaaSAuthPolicyReconciler_FailureDuringEnforcementWindow(t *testing.T) {
 	// Once the deadline passes the original error can drive the retry again.
 	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: 121 * time.Second}, nil)
 	_, err = policy.Reconcile(t.Context(), policy.req)
-	g.Expect(err).To(MatchError(policy.listErr))
+	g.Expect(err).To(MatchError(policy.legacyErr))
 	assertCondition(t, policy.status().Conditions, "AccessEnforced", metav1.ConditionFalse, "NotEnforced")
 }
 
-// TestMaaSAuthPolicyReconciler_WaitingPassReads keeps the AuthPolicy reads of a waiting pass
-// independent of the number of models.
+// TestMaaSAuthPolicyReconciler_WaitingPassReads checks that a waiting pass batches
+// legacy policy reads for models in the same namespace.
 func TestMaaSAuthPolicyReconciler_WaitingPassReads(t *testing.T) {
 	g := NewWithT(t)
 
@@ -965,6 +1032,7 @@ func TestMaaSAuthPolicyReconciler_WaitingPassReads(t *testing.T) {
 	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown"}, nil)
 	policy.reads = nil
 	policy.lists = nil
+	policy.metadataReads = nil
 
 	// when
 	_, err := policy.Reconcile(t.Context(), policy.req)
@@ -974,7 +1042,8 @@ func TestMaaSAuthPolicyReconciler_WaitingPassReads(t *testing.T) {
 	g.Expect(policy.status().Phase).To(Equal(maasv1alpha1.PhasePending))
 	g.Expect(policy.reads).To(HaveEach(ownGatewayPolicy))
 	g.Expect(len(policy.reads)).To(BeNumerically("<=", 2))
-	g.Expect(policy.lists).To(ConsistOf("", "models"))
+	g.Expect(policy.lists).To(ConsistOf("models", "models"))
+	g.Expect(policy.metadataReads).To(BeEmpty())
 }
 
 // TestMaaSAuthPolicyReconciler_AccessEnforcedRemoved covers a namespace that is no tenant any
@@ -1140,14 +1209,15 @@ func TestAuthPolicyStatusChanged_IgnoresMessages(t *testing.T) {
 type accessPolicy struct {
 	*MaaSAuthPolicyReconciler
 
-	t        *testing.T
-	req      ctrl.Request
-	reads    []client.ObjectKey // of AuthPolicies
-	lists    []string           // namespaces of AuthPolicy lists
-	listErr  error
-	claimErr error
-	readErr  error // returned for every read of an AuthPolicy when set
-	writeErr error // returned for every create and update of one when set
+	t             *testing.T
+	req           ctrl.Request
+	reads         []client.ObjectKey // full AuthPolicy reads
+	metadataReads []client.ObjectKey
+	lists         []string // namespaces of AuthPolicy lists
+	legacyErr     error
+	claimErr      error
+	readErr       error // returned for every read of an AuthPolicy when set
+	writeErr      error // returned for every create and update of one when set
 }
 
 func isAuthPolicy(obj client.Object) bool {
@@ -1170,15 +1240,19 @@ func newActiveAccessPolicy(t *testing.T, namespace string) *accessPolicy {
 			List: func(ctx context.Context, c client.WithWatch, objs client.ObjectList, opts ...client.ListOption) error {
 				if objs.GetObjectKind().GroupVersionKind().Kind == "AuthPolicyList" {
 					policy.lists = append(policy.lists, (&client.ListOptions{}).ApplyOptions(opts).Namespace)
-					if policy.listErr != nil {
-						return policy.listErr
-					}
 				}
 				return c.List(ctx, objs, opts...)
 			},
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if key.Name == gatewayClaimName(ownGateway) && policy.claimErr != nil {
 					return policy.claimErr
+				}
+				if _, metadata := obj.(*metav1.PartialObjectMetadata); metadata {
+					policy.metadataReads = append(policy.metadataReads, key)
+					if policy.legacyErr != nil {
+						return policy.legacyErr
+					}
+					return c.Get(ctx, key, obj, opts...)
 				}
 				if isAuthPolicy(obj) {
 					policy.reads = append(policy.reads, key)
