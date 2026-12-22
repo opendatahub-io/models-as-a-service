@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,9 +25,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	k8swatch "k8s.io/apimachinery/pkg/watch"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
+	clocktesting "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -149,6 +152,7 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 		t.Skip("KUBEBUILDER_ASSETS is not set; run through make test")
 	}
 
+	clock := clocktesting.NewFakeClock(time.Now().Truncate(time.Second))
 	report := func(status reportedStatus) func(context.Context, client.Client, client.ObjectKey) error {
 		return func(ctx context.Context, c client.Client, key client.ObjectKey) error {
 			return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -156,7 +160,7 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				status.applyTo(policy, time.Now())
+				status.applyTo(policy, clock.Now())
 				return c.Status().Update(ctx, policy)
 			})
 		}
@@ -207,7 +211,7 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 			ctx := t.Context()
 
 			// given
-			c, watch := startAccessManager(t, crdAtStart)
+			c, watch := startAccessManager(t, crdAtStart, clock)
 			tenants := map[string]client.ObjectKey{sharedTenantNS: sharedGatewayPolicy, ownTenantNS: ownGatewayPolicy}
 			for _, policy := range []*unstructured.Unstructured{sharedGatewayAuthPolicy(), newReadyGatewayAuthPolicy(ownGatewayPolicy.Namespace, ownGatewayPolicy.Name)} {
 				g.Expect(client.IgnoreAlreadyExists(c.Create(ctx, policy))).To(Succeed())
@@ -219,7 +223,8 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 				g.Expect(policy.Object["spec"]).To(HaveKey("defaults"))
 			}).WithTimeout(20 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
 
-			expect := func(g Gomega, ns string, status metav1.ConditionStatus, reason string, ownPhase maasv1alpha1.Phase) {
+			expect := func(g Gomega, ns string, status metav1.ConditionStatus, reason string, ownPhase maasv1alpha1.Phase) map[client.ObjectKey]string {
+				versions := make(map[client.ObjectKey]string)
 				for _, name := range []string{"one", "two"} {
 					// A watch that starts before its CRD is established tries again after 10 s.
 					g.Eventually(func(g Gomega) {
@@ -235,8 +240,10 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 							wantPhase = ownPhase
 						}
 						g.Expect(policy.Status.Phase).To(Equal(wantPhase), "%s/%s", ns, name)
+						versions[client.ObjectKeyFromObject(policy)] = policy.ResourceVersion
 					}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
 				}
+				return versions
 			}
 
 			for _, step := range steps {
@@ -275,9 +282,10 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 				g := NewWithT(t)
 				// A shared tenant stays Active and has no readiness poll. Only the
 				// enforcement deadline can turn this observation into False.
-				waiting := reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: 115 * time.Second}
+				waiting := reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: enforcementConfirmTimeout - time.Second}
 				g.Expect(report(waiting)(ctx, c, sharedGatewayPolicy)).To(Succeed())
 				expect(g, sharedTenantNS, metav1.ConditionUnknown, "EnforcementUnconfirmed", "")
+				clock.Step(time.Second)
 				expect(g, sharedTenantNS, metav1.ConditionFalse, "NotEnforced", "")
 				g.Expect(report(reportedEnforced)(ctx, c, sharedGatewayPolicy)).To(Succeed())
 				expect(g, sharedTenantNS, metav1.ConditionTrue, "Enforced", "")
@@ -314,7 +322,8 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 
 			t.Run("deleted", func(t *testing.T) {
 				g := NewWithT(t)
-				failed := watchFailedPolicies(ctx, t, c)
+				checkWatch := watchForFailedPolicies(ctx, t, c)
+				versions := make(map[client.ObjectKey]string)
 				for ns, key := range tenants {
 					// when
 					policy, err := getGatewayPolicy(ctx, c, key)
@@ -324,15 +333,15 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 					// then
 					if ns == ownTenantNS {
 						// The controller writes the policy again, the engine has not seen it yet.
-						expect(g, ns, metav1.ConditionUnknown, "EnforcementUnconfirmed", maasv1alpha1.PhasePending)
+						maps.Copy(versions, expect(g, ns, metav1.ConditionUnknown, "EnforcementUnconfirmed", maasv1alpha1.PhasePending))
 						replacement, err := getGatewayPolicy(ctx, c, key)
 						g.Expect(err).NotTo(HaveOccurred())
 						g.Expect(replacement.GetUID()).NotTo(Equal(policy.GetUID()))
 						continue
 					}
-					expect(g, ns, metav1.ConditionFalse, "NotFound", "")
+					maps.Copy(versions, expect(g, ns, metav1.ConditionFalse, "NotFound", ""))
 				}
-				g.Expect(failed()).To(BeEmpty())
+				checkWatch(versions)
 			})
 
 			t.Run("recreated and enforced again", func(t *testing.T) {
@@ -367,26 +376,43 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 	}
 }
 
-// watchFailedPolicies returns the names of the policies that were Failed at any time until the
-// returned function is called.
-func watchFailedPolicies(ctx context.Context, t *testing.T, c client.WithWatch) func() []string {
+// watchForFailedPolicies checks every update through the versions seen by the final GETs.
+func watchForFailedPolicies(ctx context.Context, t *testing.T, c client.WithWatch) func(map[client.ObjectKey]string) {
 	t.Helper()
-	watcher, err := c.Watch(ctx, &maasv1alpha1.MaaSAuthPolicyList{})
-	NewWithT(t).Expect(err).NotTo(HaveOccurred())
+	g := NewWithT(t)
+	before := &maasv1alpha1.MaaSAuthPolicyList{}
+	g.Expect(c.List(ctx, before)).To(Succeed())
+	watcher, err := c.Watch(ctx, &maasv1alpha1.MaaSAuthPolicyList{}, &client.ListOptions{
+		Raw: &metav1.ListOptions{ResourceVersion: before.ResourceVersion},
+	})
+	g.Expect(err).NotTo(HaveOccurred())
+	t.Cleanup(watcher.Stop)
 
-	var failed []string
-	var done sync.WaitGroup
-	done.Go(func() {
-		for e := range watcher.ResultChan() {
-			if policy, ok := e.Object.(*maasv1alpha1.MaaSAuthPolicy); ok && policy.Status.Phase == maasv1alpha1.PhaseFailed {
-				failed = append(failed, policy.Namespace+"/"+policy.Name)
+	return func(versions map[client.ObjectKey]string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		for len(versions) > 0 {
+			select {
+			case event, open := <-watcher.ResultChan():
+				g.Expect(open).To(BeTrue(), "watch closed before observing %v", versions)
+				if event.Type == k8swatch.Error {
+					t.Fatal(apierrors.FromObject(event.Object))
+				}
+				if event.Type == k8swatch.Bookmark {
+					continue
+				}
+				policy, ok := event.Object.(*maasv1alpha1.MaaSAuthPolicy)
+				g.Expect(ok).To(BeTrue())
+				key := client.ObjectKeyFromObject(policy)
+				g.Expect(policy.Status.Phase).NotTo(Equal(maasv1alpha1.PhaseFailed), "%s", key)
+				if versions[key] == policy.ResourceVersion {
+					delete(versions, key)
+				}
+			case <-ctx.Done():
+				t.Fatalf("watch did not reach %v: %v", versions, ctx.Err())
 			}
 		}
-	})
-	return func() []string {
-		watcher.Stop()
-		done.Wait()
-		return failed
 	}
 }
 
@@ -433,7 +459,7 @@ func (b heldBody) Read(p []byte) (int, error) {
 }
 
 // startAccessManager runs the controller against a new API server that holds accessFixture.
-func startAccessManager(t *testing.T, authPolicyCRDAtStart bool) (client.WithWatch, *heldWatch) {
+func startAccessManager(t *testing.T, authPolicyCRDAtStart bool, clock *clocktesting.FakeClock) (client.WithWatch, *heldWatch) {
 	t.Helper()
 	g := NewWithT(t)
 	ctx := t.Context()
@@ -489,7 +515,9 @@ func startAccessManager(t *testing.T, authPolicyCRDAtStart bool) (client.WithWat
 		Controller: config.Controller{SkipNameValidation: new(true)},
 	})
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(accessReconciler(mgr.GetClient(), testScheme).SetupWithManager(mgr)).To(Succeed())
+	reconciler := accessReconciler(mgr.GetClient(), testScheme)
+	reconciler.clock = clock
+	g.Expect(reconciler.SetupWithManager(mgr)).To(Succeed())
 
 	mgrCtx, stop := context.WithCancel(ctx)
 	stopped := make(chan error, 1)
@@ -598,7 +626,7 @@ func TestMaaSAuthPolicyReconciler_AccessEnforced(t *testing.T) {
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
 			}
-			g.Expect(result.RequeueAfter).To(BeNumerically("~", tc.wantRequeue, 3*time.Second))
+			g.Expect(result.RequeueAfter).To(Equal(tc.wantRequeue))
 			status := policy.status()
 			g.Expect(status.Phase).To(Equal(tc.wantPhase))
 			assertCondition(t, status.Conditions, "AccessEnforced", tc.wantStatus, tc.wantReason)
@@ -997,20 +1025,21 @@ func TestMaaSAuthPolicyReconciler_GatewayClaimEvidence(t *testing.T) {
 func TestMaaSAuthPolicyReconciler_FailureDuringEnforcementWindow(t *testing.T) {
 	g := NewWithT(t)
 	policy := newActiveAccessPolicy(t, ownTenantNS)
-	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: 115 * time.Second}, nil)
+	clock := clocktesting.NewFakeClock(policy.clock.Now())
+	policy.clock = clock
+	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: enforcementConfirmTimeout - time.Second}, nil)
 	policy.legacyErr = errors.New("cannot read legacy policy")
 
 	result, err := policy.Reconcile(t.Context(), policy.req)
 
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
-	g.Expect(result.RequeueAfter).To(BeNumerically("<=", 5*time.Second))
+	g.Expect(result.RequeueAfter).To(Equal(time.Second))
 	status := policy.status()
 	g.Expect(status.Phase).To(Equal(maasv1alpha1.PhaseFailed))
 	assertCondition(t, status.Conditions, "AccessEnforced", metav1.ConditionUnknown, "EnforcementUnconfirmed")
 
 	// Once the deadline passes the original error can drive the retry again.
-	policy.report(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: 121 * time.Second}, nil)
+	clock.Step(time.Second)
 	_, err = policy.Reconcile(t.Context(), policy.req)
 	g.Expect(err).To(MatchError(policy.legacyErr))
 	assertCondition(t, policy.status().Conditions, "AccessEnforced", metav1.ConditionFalse, "NotEnforced")
@@ -1276,6 +1305,7 @@ func newActiveAccessPolicy(t *testing.T, namespace string) *accessPolicy {
 			},
 		}).
 		Build(), scheme)
+	policy.clock = clocktesting.NewFakeClock(time.Now().Truncate(time.Second))
 
 	_, err := policy.Reconcile(t.Context(), policy.req)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -1298,7 +1328,7 @@ func (p *accessPolicy) report(status reportedStatus, annotations map[string]stri
 	gatewayPolicy, err := getGatewayPolicy(p.t.Context(), p.Client, key)
 	g.Expect(err).NotTo(HaveOccurred())
 	gatewayPolicy.SetAnnotations(annotations)
-	status.applyTo(gatewayPolicy, time.Now())
+	status.applyTo(gatewayPolicy, p.clock.Now())
 	g.Expect(p.Update(p.t.Context(), gatewayPolicy)).To(Succeed())
 }
 

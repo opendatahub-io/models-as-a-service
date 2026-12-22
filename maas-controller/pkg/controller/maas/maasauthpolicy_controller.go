@@ -43,6 +43,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -116,6 +117,9 @@ type MaaSAuthPolicyReconciler struct {
 
 	// accessEnforced is the source of AccessEnforced. Nil reads the gateway AuthPolicy.
 	accessEnforced func(context.Context, maasv1alpha1.TenantGatewayRef) (enforcement, error)
+
+	// clock measures the enforcement confirmation window. Nil uses wall time.
+	clock clock.PassiveClock
 }
 
 // oidcConfig holds resolved OIDC configuration from AITenant or a legacy Tenant CR.
@@ -2724,7 +2728,7 @@ func (r *MaaSAuthPolicyReconciler) gatewayAccessForClaim(ctx context.Context, ga
 	case r.accessEnforced != nil:
 		return r.accessEnforced(ctx, gateway)
 	case gatewayPolicy != nil:
-		return policyEnforcement(gatewayPolicy, gatewayTarget(gateway), time.Now()), nil
+		return policyEnforcement(gatewayPolicy, gatewayTarget(gateway), r.enforcementNow()), nil
 	}
 	return r.gatewayAccessEnforced(ctx, gateway)
 }
@@ -2734,7 +2738,11 @@ func (r *MaaSAuthPolicyReconciler) gatewayAccessForClaim(ctx context.Context, ga
 func (r *MaaSAuthPolicyReconciler) gatewayAccessEnforced(ctx context.Context, gateway maasv1alpha1.TenantGatewayRef) (enforcement, error) {
 	gvk := schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"}
 	key := client.ObjectKey{Namespace: gateway.Namespace, Name: r.gatewayAuthPolicyName(gateway.Namespace, gateway.Name)}
-	return fetchPolicyEnforcement(ctx, r.Client, gvk, key, gatewayTarget(gateway), time.Now())
+	return fetchPolicyEnforcement(ctx, r.Client, gvk, key, gatewayTarget(gateway), r.enforcementNow())
+}
+
+func (r *MaaSAuthPolicyReconciler) enforcementNow() time.Time {
+	return cmp.Or[clock.PassiveClock](r.clock, clock.RealClock{}).Now()
 }
 
 func gatewayTarget(gateway maasv1alpha1.TenantGatewayRef) gatewayapiv1.LocalPolicyTargetReference {
