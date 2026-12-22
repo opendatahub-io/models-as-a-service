@@ -56,6 +56,8 @@ At least one of `groups` or `users` must be specified.
 
 A non-default tenant using the default Gateway keeps its `Active` phase and reports the shared policy in `AccessEnforced`.
 
+When another tenant holds the claim on a dedicated Gateway, the `MaaSAuthPolicy` stays `Pending` with `Ready=Unknown` and `AccessEnforced=Unknown` (`ClaimedByAnotherTenant`). A claim transfer triggers reconciliation for both tenants.
+
 If `spec.targetRef.sectionName` restricts the Gateway's `AuthPolicy` to one listener, the `MaaSAuthPolicy` can stay `Active` while reporting `AccessEnforced=False` with reason `NotFound`. The policy covers only part of the Gateway. Reconciliation leaves the restriction in place when the managed fields already match. If those fields change, the controller can replace the entire spec and remove a manually added `sectionName`.
 
 ### AccessEnforced condition

@@ -18,6 +18,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -495,8 +496,16 @@ func (r *TenantReconciler) reconcilePlatform(
 
 	if err := r.ensureGatewayManagementAuth(ctx, log, tenant); err != nil {
 		log.Error(err, "failed to ensure gateway management auth, will retry")
-		res := ctrl.Result{RequeueAfter: 45 * time.Second}
-		return nil, &res, false, nil
+		res := requeueNoLaterThan(ctrl.Result{RequeueAfter: 45 * time.Second}, runRes.RetryAfter)
+		if !errors.Is(err, errGatewayClaimedByOther) {
+			return nil, &res, false, nil
+		}
+		// A refused write also invalidates a previous Ready=True.
+		if err := r.patchStatus(ctx, tenant, "Pending", metav1.ConditionFalse, reasonClaimedByAnotherTenant, err.Error()); err != nil {
+			return nil, nil, false, err
+		}
+		r.recordIPPResponseModesTransition(tenant, storedIPP)
+		return nil, &res, true, nil
 	}
 
 	if runRes.DeploymentPending {
