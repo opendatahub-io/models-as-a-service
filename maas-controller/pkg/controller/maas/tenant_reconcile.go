@@ -497,11 +497,17 @@ func (r *TenantReconciler) reconcilePlatform(
 	if err := r.ensureGatewayManagementAuth(ctx, log, tenant); err != nil {
 		log.Error(err, "failed to ensure gateway management auth, will retry")
 		res := requeueNoLaterThan(ctrl.Result{RequeueAfter: 45 * time.Second}, runRes.RetryAfter)
-		if !errors.Is(err, errGatewayClaimedByOther) {
+		var reason string
+		switch {
+		case errors.Is(err, errGatewayClaimedByOther):
+			reason = reasonClaimedByAnotherTenant
+		case errors.Is(err, errGatewayContested):
+			reason = gatewayClaimPendingReason
+		default:
 			return nil, &res, false, nil
 		}
 		// A refused write also invalidates a previous Ready=True.
-		if err := r.patchStatus(ctx, tenant, "Pending", metav1.ConditionFalse, reasonClaimedByAnotherTenant, err.Error()); err != nil {
+		if err := r.patchStatus(ctx, tenant, "Pending", metav1.ConditionFalse, reason, err.Error()); err != nil {
 			return nil, nil, false, err
 		}
 		r.recordIPPResponseModesTransition(tenant, storedIPP)

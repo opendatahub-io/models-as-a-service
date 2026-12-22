@@ -257,6 +257,16 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 				})
 			}
 
+			// Let the passes of the preceding change drain. A pass that is still queued can
+			// hide a missing claim watch or stand in for the pass a step waits for.
+			waitForIdle := func(g Gomega) {
+				g.Eventually(func() bool {
+					before := watch.policyReads.Load()
+					time.Sleep(500 * time.Millisecond)
+					return watch.policyReads.Load() == before
+				}).WithTimeout(10 * time.Second).Should(BeTrue())
+			}
+
 			t.Run("lost and back before the cache has the first", func(t *testing.T) {
 				g := NewWithT(t)
 
@@ -265,10 +275,11 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 				t.Cleanup(release)
 				g.Expect(report(lost)(ctx, c, ownGatewayPolicy)).To(Succeed())
 				expect(g, ownTenantNS, metav1.ConditionFalse, "NotEnforced", maasv1alpha1.PhasePending)
+				waitForIdle(g)
+				reads := watch.policyReads.Load()
 
 				// when
 				g.Expect(report(reportedEnforced)(ctx, c, ownGatewayPolicy)).To(Succeed())
-				reads := watch.policyReads.Load()
 				g.Eventually(watch.policyReads.Load).WithTimeout(15 * time.Second).Should(BeNumerically(">", reads))
 				release()
 
@@ -291,29 +302,20 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 
 			t.Run("claim changes without a policy event", func(t *testing.T) {
 				g := NewWithT(t)
-				// Let the passes of the preceding step drain before each change.
-				// Otherwise a queued pass can hide a missing claim watch.
-				waitForIdle := func() {
-					g.Eventually(func() bool {
-						before := watch.policyReads.Load()
-						time.Sleep(500 * time.Millisecond)
-						return watch.policyReads.Load() == before
-					}).WithTimeout(10 * time.Second).Should(BeTrue())
-				}
 				claim := gatewayClaim(tenantreconcile.DefaultAITenantNamespace, ownGateway, "shared")
-				waitForIdle()
+				waitForIdle(g)
 				g.Expect(c.Create(ctx, claim)).To(Succeed())
 				t.Cleanup(func() { g.Expect(client.IgnoreNotFound(c.Delete(ctx, claim))).To(Succeed()) })
 				expect(g, ownTenantNS, metav1.ConditionUnknown, "ClaimedByAnotherTenant", maasv1alpha1.PhasePending)
-				waitForIdle()
+				waitForIdle(g)
 				claim.Annotations[aitenantNameAnnotation] = "own"
 				g.Expect(c.Update(ctx, claim)).To(Succeed())
 				expect(g, ownTenantNS, metav1.ConditionTrue, "Enforced", maasv1alpha1.PhaseActive)
-				waitForIdle()
+				waitForIdle(g)
 				claim.Annotations[aitenantNameAnnotation] = "shared"
 				g.Expect(c.Update(ctx, claim)).To(Succeed())
 				expect(g, ownTenantNS, metav1.ConditionUnknown, "ClaimedByAnotherTenant", maasv1alpha1.PhasePending)
-				waitForIdle()
+				waitForIdle(g)
 				g.Expect(c.Delete(ctx, claim)).To(Succeed())
 				expect(g, ownTenantNS, metav1.ConditionTrue, "Enforced", maasv1alpha1.PhaseActive)
 			})
@@ -910,8 +912,25 @@ func TestReconcilePlatformGatewayAuthClaimTransfer(t *testing.T) {
 	g.Expect(tenant.Status.Phase).To(Equal("Pending"))
 	assertCondition(t, tenant.Status.Conditions, "Ready", metav1.ConditionFalse, "ClaimedByAnotherTenant")
 
-	claim.Annotations[aitenantNameAnnotation] = owner.Name
-	g.Expect(r.Update(ctx, claim)).To(Succeed())
+	// Nobody holds the claim, and another tenant requests the same Gateway.
+	contender := &maasv1alpha1.AITenant{
+		ObjectMeta: metav1.ObjectMeta{Namespace: usageLogsTestAITenantNS, Name: "other"},
+		Status:     maasv1alpha1.AITenantStatus{GatewayRef: ref},
+	}
+	g.Expect(r.Create(ctx, contender)).To(Succeed())
+	g.Expect(r.Delete(ctx, claim)).To(Succeed())
+	g.Expect(r.patchStatus(ctx, tenant, "Active", metav1.ConditionTrue, "Reconciled", "previously ready")).To(Succeed())
+	_, result, persisted, err = r.reconcilePlatform(ctx, ctrl.Log, tenant, platform, cfg, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result).NotTo(BeNil())
+	g.Expect(result.RequeueAfter).To(Equal(45 * time.Second))
+	g.Expect(persisted).To(BeTrue())
+	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(tenant), tenant)).To(Succeed())
+	g.Expect(tenant.Status.Phase).To(Equal("Pending"))
+	assertCondition(t, tenant.Status.Conditions, "Ready", metav1.ConditionFalse, "ClaimPending")
+
+	claim = gatewayClaim(owner.Namespace, ref, owner.Name)
+	g.Expect(r.Create(ctx, claim)).To(Succeed())
 	_, result, _, err = r.reconcilePlatform(ctx, ctrl.Log, tenant, platform, cfg, nil)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(result).To(BeNil(), "%v", tenant.Status.Conditions)
