@@ -167,31 +167,45 @@ func TestFetchPolicyEnforcement(t *testing.T) {
 	}
 }
 
-// A relist can collapse a delete and create, or a brief recovery, into one update.
-func TestPolicyEnforcementChangedPredicate_Relist(t *testing.T) {
-	g := NewWithT(t)
+func TestPolicyEnforcementChangedPredicate(t *testing.T) {
 	now := time.Now()
-	before := policyWithStatus(reportedEnforced, now)
-	before.SetUID("old")
-	after := before.DeepCopy()
-	after.SetUID("replacement")
-	g.Expect(unstructured.SetNestedField(after.Object, "listener", "spec", "targetRef", "sectionName")).To(Succeed())
-	g.Expect(policyEnforcementChangedPredicate{}.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})).To(BeTrue())
-
 	waiting := reportedStatus{accepted: "True", enforced: "False", reason: "Unknown"}
-	before = policyWithStatus(waiting, now.Add(-3*time.Minute))
-	after = policyWithStatus(waiting, now)
-	g.Expect(policyEnforcementChangedPredicate{}.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})).To(BeTrue())
-}
+	report := func(status reportedStatus) func(*unstructured.Unstructured) {
+		return func(policy *unstructured.Unstructured) { status.applyTo(policy, now) }
+	}
+	for name, tc := range map[string]struct {
+		before reportedStatus
+		change func(*unstructured.Unstructured)
+		want   bool
+	}{
+		"edited": {before: reportedEnforced, want: true,
+			change: func(policy *unstructured.Unstructured) { policy.SetGeneration(policy.GetGeneration() + 1) }},
+		"generation acknowledged": {before: reportedStatus{accepted: "True", enforced: "True", reason: "Enforced", behind: 1}, want: true,
+			change: report(reportedEnforced)},
+		"another reason": {before: reportedStatus{accepted: "True", enforced: "False", reason: "MissingResource"}, want: true,
+			change: report(reportedStatus{accepted: "True", enforced: "False", reason: "Overridden"})},
+		// A relist can collapse a delete and create, or a brief recovery, into one update.
+		"replacement": {before: reportedEnforced, want: true,
+			change: func(policy *unstructured.Unstructured) { policy.SetUID("replacement") }},
+		"deadline restarted": {before: reportedStatus{accepted: "True", enforced: "False", reason: "Unknown", since: 3 * time.Minute}, want: true,
+			change: report(waiting)},
+		"another message": {before: waiting,
+			change: func(policy *unstructured.Unstructured) {
+				conditions, _, _ := unstructured.NestedSlice(policy.Object, "status", "conditions")
+				conditions[1].(map[string]any)["message"] = "the same components in another order" //nolint:forcetypeassert,errcheck
+				_ = unstructured.SetNestedSlice(policy.Object, conditions, "status", "conditions")
+			}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := policyWithStatus(tc.before, now)
+			before.SetUID("original")
+			after := before.DeepCopy()
+			tc.change(after)
+			NewWithT(t).Expect(after.Object).NotTo(Equal(before.Object))
 
-func TestPolicyEnforcementChangedPredicate_IgnoresMessages(t *testing.T) {
-	g := NewWithT(t)
-	before := policyWithStatus(reportedStatus{accepted: "True", enforced: "False", reason: "Unknown"}, time.Now())
-	after := before.DeepCopy()
-	conditions, _, err := unstructured.NestedSlice(after.Object, "status", "conditions")
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(unstructured.SetNestedField(conditions[1].(map[string]any), "the same components in another order", "message")).To(Succeed()) //nolint:forcetypeassert,errcheck
-	g.Expect(unstructured.SetNestedSlice(after.Object, conditions, "status", "conditions")).To(Succeed())
+			got := policyEnforcementChangedPredicate{}.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})
 
-	g.Expect(policyEnforcementChangedPredicate{}.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after})).To(BeFalse())
+			NewWithT(t).Expect(got).To(Equal(tc.want))
+		})
+	}
 }
