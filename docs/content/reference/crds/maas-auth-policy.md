@@ -58,7 +58,9 @@ A non-default tenant using the default Gateway keeps its `Active` phase and repo
 
 When another tenant holds the claim on a dedicated Gateway, the `MaaSAuthPolicy` stays `Pending` with `Ready=Unknown` and `AccessEnforced=Unknown` (`ClaimedByAnotherTenant`). A claim transfer triggers reconciliation for both tenants.
 
-If `spec.targetRef.sectionName` restricts the Gateway's `AuthPolicy` to one listener, the `MaaSAuthPolicy` can stay `Active` while reporting `AccessEnforced=False` with reason `NotFound`. The policy covers only part of the Gateway. Reconciliation leaves the restriction in place when the managed fields already match. If those fields change, the controller can replace the entire spec and remove a manually added `sectionName`.
+If `spec.targetRef.sectionName` restricts the Gateway's `AuthPolicy` to one listener, the `MaaSAuthPolicy` can stay `Active` while reporting `AccessEnforced=False` with reason `NotFound`. The policy covers only part of the Gateway. Reconciliation leaves the restriction in place when the managed fields already match. If those fields change, the controller can replace the entire spec and remove a manually added `sectionName`. While a per-model `AuthPolicy` from an earlier release still protects a referenced model, the `MaaSAuthPolicy` waits in `Pending` instead and that policy stays in place.
+
+Deleting a `MaaSAuthPolicy` can wait while such a per-model `AuthPolicy` exists and the tenant does not hold the claim on its Gateway, for example after a move to a Gateway that does not exist yet. The `Ready` message then says what the deletion waits for.
 
 ### AccessEnforced condition
 
@@ -67,14 +69,14 @@ Every MaaSAuthPolicy of a tenant reports the policy engine's last observation of
 | Status | Reason | Meaning |
 |--------|--------|---------|
 | `True` | `Enforced` | The policy is enforced at its current generation |
-| `Unknown` | `EnforcementUnconfirmed` | The engine has no report for the current policy generation or has reported "not enforced yet" for less than 2 minutes. A tenant that gains the Gateway claim after skipping a policy write also reports this until its next reconciliation |
+| `Unknown` | `EnforcementUnconfirmed` | The engine has no report for the current policy generation or has reported "not enforced yet" for less than 2 minutes. A tenant that gains the Gateway claim after skipping a policy write also reports this until its next reconciliation, and so do tenants that request the same Gateway while none of them holds the claim |
 | `Unknown` | `GetFailed` | The controller could not read the policy, resolve the tenant's Gateway or verify its claim. The message gives the error |
 | `Unknown` | `ClaimedByAnotherTenant` | Another tenant has claimed the Gateway, so the state of its access policy says nothing about this tenant |
 | `False` | `NotEnforced` | The policy has not been enforced for 2 minutes, or the policy engine gave another reason, which the message repeats. Normal until the first model is published |
 | `False` | `NotAccepted` | The policy engine rejected the policy, or something it needs is not installed |
 | `False` | `NotFound` | The Gateway has no access policy, or the policy does not apply to the whole Gateway |
 
-The controller does not probe the authorization service. During an outage or recovery the condition can retain its last value until the policy engine evaluates the policy again.
+The controller does not probe the authorization service. During an outage or recovery the condition can retain its last value until the policy engine evaluates the policy again. Downgrading to a controller that predates this condition leaves its last value in place.
 
 The Gateway policy generation covers only changes already written to that policy. MaaS API evaluates `subjects` separately, so editing them leaves that generation unchanged. A removed user can keep access until the cached answer expires (60 seconds by default, see [Authorino caching](../../configuration-and-management/authorino-caching.md)).
 

@@ -85,16 +85,13 @@ spec:
 EOF
 ```
 
-Verify the MaaSAuthPolicy is active (AuthPolicy created and enforced):
+Verify that the access policy of the tenant's Gateway is enforced:
 
 ```bash
-# List generated AuthPolicy (may take a moment for controller to reconcile)
-kubectl get authpolicy -n ${MODEL_NS} -l maas.opendatahub.io/model=${MODEL_NAME}-ref
-
-# Wait for AuthPolicy to be enforced (re-run if the controller has not reconciled yet)
-AUTH_POLICY=$(kubectl get authpolicy -n ${MODEL_NS} -l maas.opendatahub.io/model=${MODEL_NAME}-ref -o jsonpath='{.items[0].metadata.name}')
-[[ -n "$AUTH_POLICY" ]] && kubectl wait --for=condition=Enforced=true authpolicy/${AUTH_POLICY} -n ${MODEL_NS} --timeout=120s
+kubectl wait --for=condition=AccessEnforced maasauthpolicy/free-access -n models-as-a-service --timeout=120s
 ```
+
+If the command times out, see [AccessEnforced condition](../reference/crds/maas-auth-policy.md#accessenforced-condition) for the possible reasons.
 
 **Multiple policies per model**: You can create multiple MaaSAuthPolicies that reference the same model. The controller aggregates them — a user matching any policy gets access.
 
@@ -275,7 +272,7 @@ Each model reference sets exactly one of `unlimited: true` or `tokenRateLimits`.
 ```bash
 kubectl get maasmodelref -n ${MODEL_NS}
 kubectl get maasauthpolicy,maassubscription -n models-as-a-service
-kubectl get authpolicy,tokenratelimitpolicy,ratelimitpolicy -n ${MODEL_NS}
+kubectl get tokenratelimitpolicy,ratelimitpolicy -n ${MODEL_NS}
 ```
 
 **Create groups and add users** (OpenShift example):
