@@ -54,7 +54,9 @@ At least one of `groups` or `users` must be specified.
 
 `phase` returns to `Pending` when the policy engine stops reporting enforcement of the Gateway's current access policy. It also stays `Pending` while that policy opts out of controller management (`opendatahub.io/managed: "false"`), even if `AccessEnforced` is `True`.
 
-A non-default tenant using the default Gateway keeps its `Active` phase and reports the shared policy in `AccessEnforced`. A policy restricted to one listener (`spec.targetRef.sectionName`) can also stay `Active`. The controller leaves the restriction in place and reports `AccessEnforced=False` because the policy covers only part of the Gateway.
+A non-default tenant using the default Gateway keeps its `Active` phase and reports the shared policy in `AccessEnforced`.
+
+If `spec.targetRef.sectionName` restricts the Gateway's `AuthPolicy` to one listener, the `MaaSAuthPolicy` can stay `Active` while reporting `AccessEnforced=False` with reason `NotFound`. The policy covers only part of the Gateway. The controller leaves the restriction in place until it needs to update the managed policy. An update replaces the spec and can remove a manually added `sectionName`.
 
 ### AccessEnforced condition
 
