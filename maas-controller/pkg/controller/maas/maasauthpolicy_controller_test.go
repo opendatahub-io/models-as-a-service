@@ -3514,14 +3514,12 @@ func TestMaaSAuthPolicyReconciler_TenantGateway_RemovesBatchIdentity(t *testing.
 		GatewayNamespace: testTenantGatewayNamespace,
 		GatewayName:      testTenantGatewayName,
 	}
-	reconcile := func() bool {
+	reconcile := func() {
 		t.Helper()
-		result, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false,
-			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, []guardrailHeader{})
-		if err != nil {
+		if _, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false,
+			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, []guardrailHeader{}); err != nil {
 			t.Fatal(err)
 		}
-		return result.changed
 	}
 	readPolicy := func() *unstructured.Unstructured {
 		t.Helper()
@@ -3562,7 +3560,8 @@ func TestMaaSAuthPolicyReconciler_TenantGateway_RemovesBatchIdentity(t *testing.
 	if got := nestedStringRequired(t, updated, "spec", "defaults", "strategy"); got != "atomic" {
 		t.Errorf("server-added strategy = %q, want atomic", got)
 	}
-	if reconcile() {
+	reconcile()
+	if readPolicy().GetResourceVersion() != updated.GetResourceVersion() {
 		t.Fatal("unchanged tenant policy was rewritten")
 	}
 }

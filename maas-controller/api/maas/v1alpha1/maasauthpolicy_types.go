@@ -95,8 +95,11 @@ type AuthPolicyRefStatus struct {
 	ModelNamespace string `json:"modelNamespace"`
 }
 
-// ConditionAccessEnforced reports the last enforcement state the policy engine
-// confirmed for the tenant's Gateway. It does not probe the authorization service.
+// ConditionAccessEnforced reports whether the policy engine confirms that the
+// access policy of the tenant's Gateway is enforced at its current generation.
+// It is Unknown when the state cannot be confirmed, for example after a read
+// error or while another tenant holds the Gateway. It does not probe the
+// authorization service.
 const ConditionAccessEnforced = "AccessEnforced"
 
 // MaaSAuthPolicyStatus defines the observed state of MaaSAuthPolicy

@@ -36,7 +36,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -44,7 +43,6 @@ import (
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 
 	. "github.com/onsi/gomega"
-	. "github.com/onsi/gomega/gstruct"
 )
 
 const (
@@ -293,7 +291,7 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 
 			t.Run("claim changes without a policy event", func(t *testing.T) {
 				g := NewWithT(t)
-				// Let status writes from the preceding step drain before each change.
+				// Let the passes of the preceding step drain before each change.
 				// Otherwise a queued pass can hide a missing claim watch.
 				waitForIdle := func() {
 					g.Eventually(func() bool {
@@ -775,7 +773,8 @@ func TestMaaSAuthPolicyReconciler_GatewayClaimTransferDuringWrite(t *testing.T) 
 			return policy.List(ctx, objs, opts...)
 		},
 		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, metadata := obj.(*metav1.PartialObjectMetadata); metadata {
+			switch obj.(type) {
+			case *metav1.PartialObjectMetadata, *maasv1alpha1.MaaSAuthPolicy:
 				return policy.Get(ctx, key, obj, opts...)
 			}
 			g.Expect(key.Name).To(Equal(gatewayClaimName(ownGateway)))
@@ -1196,37 +1195,6 @@ func TestMaaSAuthPolicyReconciler_ConflictCheckedWhilePending(t *testing.T) {
 	assertCondition(t, status.Conditions, ConditionConflictingAuthPolicy, metav1.ConditionTrue, "ConflictDetected")
 }
 
-// TestMaaSAuthPolicyReconciler_AccessEnforcedSource shows that AccessEnforced follows the
-// injected source, and that Ready does not.
-func TestMaaSAuthPolicyReconciler_AccessEnforcedSource(t *testing.T) {
-	g := NewWithT(t)
-
-	// given
-	policy := newActiveAccessPolicy(t, sharedTenantNS)
-	want := enforcement{Status: metav1.ConditionFalse, Reason: "FromSource", Message: "said the source", RetryAfter: time.Minute}
-	var asked maasv1alpha1.TenantGatewayRef
-	policy.accessEnforced = func(_ context.Context, gateway maasv1alpha1.TenantGatewayRef) (enforcement, error) {
-		asked = gateway
-		return want, nil
-	}
-
-	// when
-	result, err := policy.Reconcile(t.Context(), policy.req)
-
-	// then
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(asked).To(Equal(maasv1alpha1.TenantGatewayRef{Namespace: accessGatewayNS, Name: "maas-default-gateway"}))
-	g.Expect(result.RequeueAfter).To(Equal(want.RetryAfter))
-	status := policy.status()
-	g.Expect(status.Phase).To(Equal(maasv1alpha1.PhaseActive))
-	g.Expect(apimeta.FindStatusCondition(status.Conditions, "AccessEnforced")).To(HaveValue(MatchFields(IgnoreExtras, Fields{
-		"Status":             Equal(want.Status),
-		"Reason":             Equal(want.Reason),
-		"Message":            Equal(want.Message),
-		"ObservedGeneration": Equal(int64(7)),
-	})))
-}
-
 // TestMaaSAuthPolicyReconciler_MapGatewayAuthPolicy limits an event to the tenants on the Gateway.
 // The default tenant holds the claim on the default Gateway, and the others share it.
 func TestMaaSAuthPolicyReconciler_MapGatewayAuthPolicy(t *testing.T) {
@@ -1304,18 +1272,6 @@ func TestMaaSAuthPolicyReconciler_MapClaimedGatewayAuthPolicy(t *testing.T) {
 			g.Expect(requests).To(ConsistOf(want))
 		})
 	}
-}
-
-// TestAuthPolicyStatusChanged_IgnoresMessages keeps an error text that differs in every pass from
-// starting the next pass. The envtest spec covers a change of the phase.
-func TestAuthPolicyStatusChanged_IgnoresMessages(t *testing.T) {
-	before := &maasv1alpha1.MaaSAuthPolicy{}
-	before.Status.Phase = maasv1alpha1.PhaseFailed
-	before.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "ReconcileFailed", Message: "read tcp 10.0.0.1:40001: reset"}}
-	after := before.DeepCopy()
-	after.Status.Conditions[0].Message = "read tcp 10.0.0.1:40002: reset"
-
-	NewWithT(t).Expect(authPolicyStatusChanged(event.UpdateEvent{ObjectOld: before, ObjectNew: after})).To(BeFalse())
 }
 
 // accessPolicy is one MaaSAuthPolicy of accessFixture with its reconciler on a fake client.

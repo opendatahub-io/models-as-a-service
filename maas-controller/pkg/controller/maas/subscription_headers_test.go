@@ -289,15 +289,13 @@ func TestReconcileGatewayAuthPolicyWithHeaders_RewritesPreviousConditionShape(t 
 				GatewayNamespace: gatewayNS,
 				GatewayName:      gatewayName,
 			}
-			reconcile := func() bool {
+			reconcile := func() {
 				t.Helper()
-				result, err := reconciler.reconcileGatewayAuthPolicyWithHeaders(
+				if _, err := reconciler.reconcileGatewayAuthPolicyWithHeaders(
 					t.Context(), logr.Discard(), nil, false, "", "", gatewayNS, gatewayName, nil,
-				)
-				if err != nil {
+				); err != nil {
 					t.Fatalf("reconcileGatewayAuthPolicyWithHeaders() error = %v", err)
 				}
-				return result.changed
 			}
 			policyName := reconciler.gatewayAuthPolicyName(gatewayNS, gatewayName)
 
@@ -310,15 +308,14 @@ func TestReconcileGatewayAuthPolicyWithHeaders_RewritesPreviousConditionShape(t 
 				t.Fatalf("store previous shape: %v", err)
 			}
 
-			if !reconcile() {
-				t.Fatal("reconcile left the previous shape in place")
-			}
+			reconcile()
 			policy = gatewayAuthPolicy(t, kubeClient, gatewayNS, policyName)
 			got, _, err := unstructured.NestedSlice(policy.Object, tc.path...)
 			if err != nil || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("after reconcile %v = %#v (err %v), want %#v", tc.path, got, err, tc.want)
 			}
-			if reconcile() {
+			reconcile()
+			if after := gatewayAuthPolicy(t, kubeClient, gatewayNS, policyName); after.GetResourceVersion() != policy.GetResourceVersion() {
 				t.Fatal("second reconcile updated an up-to-date policy")
 			}
 		})

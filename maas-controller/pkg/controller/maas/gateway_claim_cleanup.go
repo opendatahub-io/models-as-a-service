@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -38,6 +39,9 @@ func waitingForLegacyCleanupClaim(ctx context.Context, reader client.Reader, pol
 	}
 	owner := &maasv1alpha1.AITenant{}
 	key := client.ObjectKey{Namespace: config.Annotations[aitenantNamespaceAnnotation], Name: config.Annotations[aitenantNameAnnotation]}
+	if key.Namespace == "" || key.Name == "" {
+		return false, nil
+	}
 	if err := reader.Get(ctx, key, owner); err != nil {
 		return false, client.IgnoreNotFound(err)
 	}
@@ -106,8 +110,13 @@ func (r *MaaSAuthPolicyReconciler) deleteLegacyPolicy(ctx context.Context, polic
 
 	preconditions := client.Preconditions{UID: &uid, ResourceVersion: &version}
 	if err := r.Delete(ctx, policy, preconditions); client.IgnoreNotFound(err) != nil {
-		// A timeout can leave the request in flight. Keep the record until
-		// the next attempt or until claim release invalidates the delete.
+		if claim != nil && apierrors.IsConflict(err) {
+			return errors.Join(err, r.clearLegacyDelete(ctx, claim))
+		}
+		// A timeout can leave the request in flight. The record stays until
+		// finishGatewayClaim invalidates the delete. It stays after a refusal
+		// too: each claim update wakes every policy of the tenant, so clearing
+		// it here would repeat the refused delete without a pause.
 		return err
 	}
 	if claim != nil {
@@ -169,7 +178,7 @@ func (r *MaaSAuthPolicyReconciler) invalidateLegacyDelete(ctx context.Context, t
 	policy.SetGroupVersionKind(tenantreconcile.GVKAuthPolicy)
 	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: target.Namespace, Name: target.Name}, policy); err != nil {
-		if apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
 			return nil
 		}
 		return err

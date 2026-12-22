@@ -281,6 +281,10 @@ func (r *AITenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	claimChecked = true
 	if err := r.ensureGatewayClaim(ctx, &aitenant, gatewayRef); err != nil {
+		if apierrors.IsConflict(err) {
+			// Legacy policy cleanup updates claims too. Read the claim again.
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		setAITenantPhase(&aitenant, "Failed", "GatewayClaimFailed", err.Error())
 		if err2 := r.updateAITenantStatus(ctx, &aitenant, statusSnapshot); err2 != nil {
 			return ctrl.Result{}, err2
@@ -1884,7 +1888,7 @@ func (r *AITenantReconciler) ensureGatewayClaim(ctx context.Context, tenant *maa
 		setGatewayClaimed(tenant, metav1.ConditionUnknown, string(maasv1alpha1.ReasonGetFailed),
 			fmt.Sprintf("cannot verify the holder of the claim on gateway %s/%s", ref.Namespace, ref.Name))
 	case holder != tenant.Name:
-		setGatewayClaimed(tenant, metav1.ConditionFalse, "ClaimedByAnotherTenant",
+		setGatewayClaimed(tenant, metav1.ConditionFalse, reasonClaimedByAnotherTenant,
 			fmt.Sprintf("gateway %s/%s is already claimed by AITenant %s/%s", ref.Namespace, ref.Name, tenant.Namespace, holder))
 	default:
 		setGatewayClaimed(tenant, metav1.ConditionTrue, "Claimed", "this AITenant holds the claim on the gateway in status.gatewayRef")

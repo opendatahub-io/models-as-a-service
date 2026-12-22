@@ -73,6 +73,37 @@ func claimTestReconciler(t *testing.T, objects ...client.Object) *AITenantReconc
 	}
 }
 
+// TestAITenantReconcile_StaleClaimChanged covers legacy policy cleanup that updates the former
+// claim before this tenant releases it.
+func TestAITenantReconcile_StaleClaimChanged(t *testing.T) {
+	g := NewWithT(t)
+
+	// given
+	tenant := claimTestTenant("team-a", "team-gw")
+	r := claimTestReconciler(t, tenant, existingAITenantGateway("team-gw"), claimRecord("team-a", "old-gw"))
+	base, ok := r.Client.(client.WithWatch)
+	g.Expect(ok).To(BeTrue())
+	r.Client = interceptor.NewClient(base, interceptor.Funcs{Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+		return apierrors.NewConflict(corev1.Resource("configmaps"), obj.GetName(), errors.New("changed"))
+	}})
+
+	// when
+	key := client.ObjectKeyFromObject(tenant)
+	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	// then
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(time.Second))
+	updated := &maasv1alpha1.AITenant{}
+	g.Expect(base.Get(t.Context(), key, updated)).To(Succeed())
+	g.Expect(updated.Status.Phase).NotTo(Equal("Failed"))
+
+	r.Client = base
+	_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(base.Get(t.Context(), client.ObjectKeyFromObject(claimRecord("team-a", "old-gw")), &corev1.ConfigMap{}))).To(BeTrue())
+}
+
 func TestAITenantReconcile_GatewayClaimed(t *testing.T) {
 	const gateway = "team-gw"
 	errAPI := errors.New("api server unavailable")
