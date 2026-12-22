@@ -58,7 +58,9 @@ A non-default tenant using the default Gateway keeps its `Active` phase and repo
 
 When another tenant holds the claim on a dedicated Gateway, the `MaaSAuthPolicy` stays `Pending` with `Ready=Unknown` and `AccessEnforced=Unknown` (`ClaimedByAnotherTenant`). A claim transfer triggers reconciliation for both tenants.
 
-If `spec.targetRef.sectionName` restricts the Gateway's `AuthPolicy` to one listener, the `MaaSAuthPolicy` can stay `Active` while reporting `AccessEnforced=False` with reason `NotFound`. The policy covers only part of the Gateway. Reconciliation leaves the restriction in place when the managed fields already match. If those fields change, the controller can replace the entire spec and remove a manually added `sectionName`. While a per-model `AuthPolicy` from an earlier release still protects a referenced model, the `MaaSAuthPolicy` waits in `Pending` instead and that policy stays in place.
+If `spec.targetRef.sectionName` restricts the Gateway's `AuthPolicy` to one listener, the `MaaSAuthPolicy` can stay `Active` while reporting `AccessEnforced=False` with reason `NotFound`. The policy covers only part of the Gateway. Reconciliation leaves the restriction in place when the managed fields already match. If those fields change, the controller can replace the entire spec and remove a manually added `sectionName`.
+
+With such a restriction, per-model `AuthPolicies` from an earlier release stay in place. While one of them belongs to a model that any `MaaSAuthPolicy` of the tenant references, all of the tenant's policies wait in `Pending`. One that belongs to a model nobody references any more also stays until the restriction is removed, but does not affect the phase. Deleting a `MaaSAuthPolicy` still removes the per-model policies of its models, even if another `MaaSAuthPolicy` references them.
 
 Deleting a `MaaSAuthPolicy` can wait while such a per-model `AuthPolicy` exists and the tenant does not hold the claim on its Gateway, for example after a move to a Gateway that does not exist yet. The `Ready` message then says what the deletion waits for.
 
@@ -69,7 +71,7 @@ Every MaaSAuthPolicy of a tenant reports the policy engine's last observation of
 | Status | Reason | Meaning |
 |--------|--------|---------|
 | `True` | `Enforced` | The policy is enforced at its current generation |
-| `Unknown` | `EnforcementUnconfirmed` | The engine has no report for the current policy generation or has reported "not enforced yet" for less than 2 minutes. A tenant that gains the Gateway claim after skipping a policy write also reports this until its next reconciliation, and so do tenants that request the same Gateway while none of them holds the claim |
+| `Unknown` | `EnforcementUnconfirmed` | The engine has no report for the current policy generation or has reported "not enforced yet" for less than 2 minutes. A tenant that gains the Gateway claim after skipping a policy write also reports this until its next reconciliation, and so do tenants that request the same Gateway while none of them holds the claim, and a `MaaSAuthPolicy` whose deletion waits for the claim |
 | `Unknown` | `GetFailed` | The controller could not read the policy, resolve the tenant's Gateway or verify its claim. The message gives the error |
 | `Unknown` | `ClaimedByAnotherTenant` | Another tenant has claimed the Gateway, so the state of its access policy says nothing about this tenant |
 | `False` | `NotEnforced` | The policy has not been enforced for 2 minutes, or the policy engine gave another reason, which the message repeats. Normal until the first model is published |

@@ -85,13 +85,14 @@ spec:
 EOF
 ```
 
-Verify that the access policy of the tenant's Gateway is enforced:
+Verify that the `MaaSAuthPolicy` is ready and that the access policy of the tenant's Gateway is enforced:
 
 ```bash
+kubectl wait --for=condition=Ready maasauthpolicy/free-access -n models-as-a-service --timeout=120s
 kubectl wait --for=condition=AccessEnforced maasauthpolicy/free-access -n models-as-a-service --timeout=120s
 ```
 
-If the command times out, see [AccessEnforced condition](../reference/crds/maas-auth-policy.md#accessenforced-condition) for the possible reasons.
+If the first command times out, check the message of the `Ready` condition. If the second one does, see [AccessEnforced condition](../reference/crds/maas-auth-policy.md#accessenforced-condition) for the possible reasons.
 
 **Multiple policies per model**: You can create multiple MaaSAuthPolicies that reference the same model. The controller aggregates them — a user matching any policy gets access.
 
