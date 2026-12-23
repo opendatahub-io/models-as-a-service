@@ -83,6 +83,29 @@ leave the policy under its existing owner after correcting that owner's source.
 Do not remove labels only from the live object if the managing source still
 renders them; the next reconciliation will restore them.
 
+Also inspect the Istio `Telemetry` resource that controls gateway request
+duration. A stale `subscription` tag there can preserve identity dimensions in
+Prometheus even when the `maas-telemetry` check above returns `{}`:
+
+```bash
+kubectl get telemetry latency-per-subscription -n openshift-ingress -o json | \
+  jq '[.spec.metrics[]?.overrides[]?
+       | select(.match.metric == "REQUEST_DURATION")
+       | .tagOverrides.subscription?]
+      | map(select(. != null))'
+# Expected: []
+```
+
+If the result is not empty, remove the `subscription` entry from the live
+`REQUEST_DURATION` override (for example with `kubectl edit telemetry
+latency-per-subscription -n openshift-ingress`) and then correct the source
+that manages it. For an operator-managed tenant, update or upgrade the
+maas-controller renderer and let reconciliation restore the resource. For a
+Kustomize-managed installation, remove the tag from
+`deployment/base/observability/istio-gateway-telemetry.yaml` (or the equivalent
+overlay) and reapply that source. A live-only edit is not sufficient because
+the managing source will restore the stale tag.
+
 If the cluster still uses per-subscription TRLP limit names from before rate grouping, those names still change to `tokens-{limit}-per-{window}` on upgrade. That rename is independent of short IDs and can still start fresh Limitador counters for the current window.
 
 ## What else to know

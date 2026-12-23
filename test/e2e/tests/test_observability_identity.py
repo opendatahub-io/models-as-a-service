@@ -527,21 +527,37 @@ def test_prometheus_omits_identity_dimensions(organization_case):
                     phase="warmup",
                 ),
             )
+        exported = evidence.get("exported_metrics")
         # HTTP readiness can precede propagation of TelemetryPolicy to Envoy.
-        # Require metered warm-up traffic before recording the measured baseline.
+        # Require warm-up traffic to reach the source and every enabled export
+        # stage before recording any measured baseline.
         deadline = time.monotonic() + 90
         while True:
             evidence["before"] = _source_metrics(source)
-            if _hits(evidence["before"], expected_metric_labels) > 0:
+            warmup_hits = _hits(evidence["before"], expected_metric_labels)
+            warmup_exported = (
+                _export_snapshot(exported["sources"]) if exported else None
+            )
+            export_hits = (
+                {
+                    stage: _hits(snapshot, expected_metric_labels)
+                    for stage, snapshot in warmup_exported.items()
+                }
+                if warmup_exported
+                else {}
+            )
+            if warmup_hits > 0 and all(
+                value == warmup_hits for value in export_hits.values()
+            ):
                 break
             assert time.monotonic() < deadline, (
-                "No metered warm-up requests were observed"
+                "Warm-up requests did not reach the source and enabled export stages"
             )
-            for name in keys:
-                inference(keys[name], subscription=name, phase="warmup")
+            if warmup_hits == 0:
+                for name in keys:
+                    inference(keys[name], subscription=name, phase="warmup")
             _sleep_until(deadline, 2)
 
-        exported = evidence.get("exported_metrics")
         capture_not_before = int(time.time())
         capture_subscription = next(
             iter(evidence["expected_organizations"].items())
@@ -550,16 +566,43 @@ def test_prometheus_omits_identity_dimensions(organization_case):
         before_capture_exported = (
             _export_snapshot(exported["sources"]) if exported else None
         )
-        capture_response = inference(
+        capture_request_start = len(evidence["requests"])
+        capture_response = _inference_for_evidence(
+            evidence,
+            context,
             keys[capture_subscription],
-            subscription=capture_subscription,
-            phase="capture",
+            capture_subscription,
+            "capture",
+            METRICS_TIMEOUT,
         )
         assert capture_response.status_code == 200, (
             f"Capture probe returned HTTP {capture_response.status_code}"
         )
-        capture_request = evidence["requests"][-1]
-        capture_tokens = _usage_total(capture_request)
+        try:
+            _require_usage_logs()
+        except pytest.skip.Exception:
+            loki_available = False
+        else:
+            loki_available = True
+        evidence["loki_available"] = loki_available
+        if loki_available:
+            evidence["loki_capture"] = _wait_for_loki_user_identity(
+                context,
+                capture_subscription,
+                evidence["expected_organizations"][capture_subscription],
+                capture_not_before,
+                probe=lambda timeout: _inference_for_evidence(
+                    evidence,
+                    context,
+                    keys[capture_subscription],
+                    capture_subscription,
+                    "capture",
+                    timeout,
+                ),
+            )
+        capture_requests = evidence["requests"][capture_request_start:]
+        assert capture_requests, "Capture readiness did not send a probe request"
+        capture_tokens = sum(_usage_total(request) for request in capture_requests)
         capture_deadline = time.monotonic() + METRICS_TIMEOUT
         while True:
             after_capture = _source_metrics(source)
@@ -688,32 +731,16 @@ def test_loki_preserves_identity_and_tokens(organization_case):
         }
         _write_evidence(evidence, directory)
         pytest.skip("Prometheus verification did not produce measured requests")
-    try:
-        _require_usage_logs()
-    except pytest.skip.Exception as exc:
-        evidence["verification"]["loki"] = "skipped"
-        evidence["loki"] = {"status": "skipped", "reason": str(exc)}
-        _write_evidence(evidence, directory)
-        raise
 
-    capture_subscription, capture_organization = next(
-        iter(evidence["expected_organizations"].items())
-    )
+    capture_subscription = next(iter(evidence["expected_organizations"]))
     try:
-        evidence["loki_capture"] = _wait_for_loki_user_identity(
-            context,
-            capture_subscription,
-            capture_organization,
-            evidence["capture_not_before"],
-            probe=lambda timeout: _inference_for_evidence(
-                evidence,
-                context,
-                keys[capture_subscription],
-                capture_subscription,
-                "capture",
-                timeout,
-            ),
-        )
+        try:
+            _require_usage_logs()
+        except pytest.skip.Exception as exc:
+            evidence["verification"]["loki"] = "skipped"
+            evidence["loki"] = {"status": "skipped", "reason": str(exc)}
+            _write_evidence(evidence, directory)
+            raise
         evidence["loki"] = _wait_for_loki_identity_records(
             context,
             evidence["expected_organizations"],
@@ -721,6 +748,8 @@ def test_loki_preserves_identity_and_tokens(organization_case):
             evidence["measured_requests"],
         )
         evidence["verification"]["loki"] = "passed"
+    except pytest.skip.Exception:
+        raise
     except Exception as exc:
         evidence["verification"]["loki"] = "failed"
         evidence["outcome"] = "failed"

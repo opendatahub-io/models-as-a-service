@@ -97,8 +97,19 @@ def _oc_bin() -> str:
     return path
 
 
-def _oc_run(args, *, input_text: Optional[str] = None, timeout: Optional[int] = None):
-    return _run_oc([_oc_bin(), *args], input_text=input_text, timeout=timeout)
+def _oc_run(
+    args,
+    *,
+    input_text: Optional[str] = None,
+    timeout: Optional[int] = None,
+    retry_budget: Optional[float] = None,
+):
+    return _run_oc(
+        [_oc_bin(), *args],
+        input_text=input_text,
+        timeout=timeout,
+        retry_budget=retry_budget,
+    )
 
 
 def _oc_output_not_found(result) -> bool:
