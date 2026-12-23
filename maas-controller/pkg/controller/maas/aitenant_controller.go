@@ -281,6 +281,10 @@ func (r *AITenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	claimChecked = true
 	if err := r.ensureGatewayClaim(ctx, &aitenant, gatewayRef); err != nil {
+		if apierrors.IsConflict(err) {
+			// Legacy policy cleanup updates claims too. Read the claim again.
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		setAITenantPhase(&aitenant, "Failed", "GatewayClaimFailed", err.Error())
 		if err2 := r.updateAITenantStatus(ctx, &aitenant, statusSnapshot); err2 != nil {
 			return ctrl.Result{}, err2
@@ -1884,7 +1888,7 @@ func (r *AITenantReconciler) ensureGatewayClaim(ctx context.Context, tenant *maa
 		setGatewayClaimed(tenant, metav1.ConditionUnknown, string(maasv1alpha1.ReasonGetFailed),
 			fmt.Sprintf("cannot verify the holder of the claim on gateway %s/%s", ref.Namespace, ref.Name))
 	case holder != tenant.Name:
-		setGatewayClaimed(tenant, metav1.ConditionFalse, "ClaimedByAnotherTenant",
+		setGatewayClaimed(tenant, metav1.ConditionFalse, reasonClaimedByAnotherTenant,
 			fmt.Sprintf("gateway %s/%s is already claimed by AITenant %s/%s", ref.Namespace, ref.Name, tenant.Namespace, holder))
 	default:
 		setGatewayClaimed(tenant, metav1.ConditionTrue, "Claimed", "this AITenant holds the claim on the gateway in status.gatewayRef")
@@ -1973,6 +1977,9 @@ func (r *AITenantReconciler) acquireGatewayClaim(ctx context.Context, aitenant *
 		if err := r.get(ctx, client.ObjectKey{Namespace: claimNamespace, Name: claimName}, &existing); err != nil {
 			return "", fmt.Errorf("get existing gateway claim %s/%s: %w", claimNamespace, claimName, err)
 		}
+		if !existing.DeletionTimestamp.IsZero() {
+			return "", fmt.Errorf("gateway claim %s/%s is being released", claimNamespace, claimName)
+		}
 		if isClaimOwnedByAITenant(&existing, aitenant) {
 			// Validate that the existing claim's Data matches the current gateway reference.
 			// This prevents silent drift if a hash collision occurs or the tenant retargets
@@ -2035,7 +2042,7 @@ func (r *AITenantReconciler) deleteGatewayClaim(ctx context.Context, aitenant *m
 		if !isClaimOwnedByAITenant(cm, aitenant) {
 			continue
 		}
-		if err := r.Delete(ctx, cm, client.Preconditions{ResourceVersion: &cm.ResourceVersion}); client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, cm, client.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 			return fmt.Errorf("delete gateway claim %s/%s: %w", claimNamespace, cm.Name, err)
 		}
 	}
@@ -2063,7 +2070,7 @@ func (r *AITenantReconciler) cleanupStaleClaims(ctx context.Context, aitenant *m
 		if !isClaimOwnedByAITenant(cm, aitenant) {
 			continue // Belongs to a different AITenant.
 		}
-		if err := r.Delete(ctx, cm); client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, cm, client.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 			return fmt.Errorf("delete stale gateway claim %s/%s: %w", claimNamespace, cm.Name, err)
 		}
 	}

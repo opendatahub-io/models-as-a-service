@@ -110,7 +110,7 @@ Even at the current generation, `GatewayClaimed` reflects the controller's last 
 | `True` | `Claimed` | This tenant holds the claim. |
 | `False` | `ClaimedByAnotherTenant` | Another tenant holds the claim. The message names it. The controller tries again every 30 seconds. |
 | `Unknown` | `ClaimPending` | `gatewayRef` has changed and the new Gateway is not claimed yet, for example because it does not exist. |
-| `Unknown` | `GetFailed` | The controller could not read or write the claim, or the record does not reliably identify the Gateway and its holder. |
+| `Unknown` | `GetFailed` | The controller could not read or write the claim, the claim on the requested Gateway is still being released, or the record does not reliably identify the Gateway and its holder. |
 | `Unknown` | `Unknown` | The last reconciliation ended before the claim was checked. `Ready` has the cause. |
 
 Admission can reject a second tenant before it gets a status. If both tenants already exist, for example after concurrent requests or an upgrade, the one that loses the claim reports `False`.

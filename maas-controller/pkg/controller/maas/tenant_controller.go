@@ -73,6 +73,8 @@ type TenantReconciler struct {
 	GatewayName string
 	// GatewayNamespace is the namespace of the Gateway resource resolved from cmd/manager flags.
 	GatewayNamespace string
+	// AITenantNamespace holds the claims checked before changing Gateway AuthPolicies.
+	AITenantNamespace string
 	// cleanupOnce ensures legacy maas-api cleanup runs at most once per controller lifetime
 	cleanupOnce sync.Once
 	// cleanupMu protects cleanupCompleted
