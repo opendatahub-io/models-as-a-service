@@ -118,6 +118,9 @@ func TestSelector_DegradedUnlimitedModelRequiresReadyTRLP(t *testing.T) {
 			if err := unstructured.SetNestedField(sub.Object, phaseDegraded, "status", "phase"); err != nil {
 				t.Fatalf("set status.phase: %v", err)
 			}
+			if err := unstructured.SetNestedSlice(sub.Object, []any{readyCondition(phaseDegraded)}, "status", "conditions"); err != nil {
+				t.Fatalf("set status.conditions: %v", err)
+			}
 			if tt.trlpStatus != nil {
 				if err := unstructured.SetNestedSlice(sub.Object, tt.trlpStatus, "status", "tokenRateLimitStatuses"); err != nil {
 					t.Fatalf("set status.tokenRateLimitStatuses: %v", err)

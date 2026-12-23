@@ -1502,8 +1502,7 @@ class TestAPIKeySubscriptionPhases:
     """
     Test API key creation with subscriptions in different phases.
 
-    Tests verify that API keys can be created for any reconciled subscription
-    phase (Active, Degraded, Failed, Pending), but not for unreconciled subscriptions.
+    Named key requests reject Failed and unreconciled subscriptions.
 
     Note: Inference behavior is tested separately in test_subscription.py::TestDegradedSubscriptionFiltering
     """
@@ -1657,8 +1656,8 @@ class TestAPIKeySubscriptionPhases:
                     "phase": "Pending",
                     "conditions": [{
                         "type": "Ready",
-                        "status": "False",
-                        "reason": "Pending",
+                        "status": "Unknown",
+                        "reason": "Unknown",
                         "message": "Reconciliation in progress",
                         "lastTransitionTime": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
                     }],
@@ -1703,7 +1702,7 @@ class TestAPIKeySubscriptionPhases:
     @pytest.mark.serial_exclusive  # scales maas-controller to 0/1
     def test_reject_key_for_unreconciled_subscription(self):
         """
-        API key creation is rejected for unreconciled subscription (empty phase).
+        API key creation is rejected for a subscription without a Ready condition.
 
         Note: Temporarily sets webhook failurePolicy to Ignore to allow creating
         resources while controller is down, then restores to Fail.
@@ -1745,11 +1744,10 @@ class TestAPIKeySubscriptionPhases:
             _create_test_auth_policy(auth_name, MODEL_REF, users=[sa_user])
             _create_test_subscription(subscription_name, MODEL_REF, users=[sa_user])
 
-            # Verify subscription is unreconciled (empty phase)
+            # The controller has not reported readiness yet.
             cr = _get_cr("maassubscription", subscription_name, namespace=ns)
-            phase = cr.get("status", {}).get("phase", "")
-            assert phase == "", f"Expected empty phase, got: {phase}"
-            log.info("✅ Subscription is unreconciled (empty phase)")
+            conditions = cr.get("status", {}).get("conditions", [])
+            assert not any(c["type"] == "Ready" for c in conditions), conditions
 
             # Try to create API key (should fail with 400)
             response = requests.post(
@@ -1771,6 +1769,7 @@ class TestAPIKeySubscriptionPhases:
             response_data = response.json()
             assert "code" in response_data and response_data["code"] == "subscription_not_ready", \
                 f"Expected subscription_not_ready error code, got: {response_data}"
+            assert response_data["error"] == "subscription is unreconciled (no Ready condition)"
             log.info("✅ API key creation rejected for unreconciled subscription")
 
         finally:

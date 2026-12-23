@@ -135,7 +135,7 @@ spec:
 
 This creates two separate AuthPolicies: one in `team-a`, one in `team-b`.
 
-**Model list API:** When the MaaS controller is installed, the MaaS API **GET /v1/models** endpoint lists models by reading **MaaSModelRef** CRs cluster-wide (all namespaces). Each MaaSModelRef's `metadata.name` becomes the model `id`, and `status.endpoint` / `status.phase` supply the URL and readiness. So the set of MaaSModelRef objects is the source of truth for "which models are available" in MaaS. See [docs/content/configuration-and-management/model-listing-flow.md](../docs/content/configuration-and-management/model-listing-flow.md) in the repo for the full flow.
+`GET /v1/models` uses the `Ready` condition on each MaaSModelRef. See the [model listing flow](../docs/content/configuration-and-management/model-listing-flow.md) for subscription filtering and how the API derives model IDs and URLs.
 
 ### Model kinds and the provider pattern
 

@@ -2660,13 +2660,7 @@ func TestMaaSSubscriptionReconciler_MissingModelRef_FailedPhase(t *testing.T) {
 		t.Errorf("expected phase Failed, got %q", sub.Status.Phase)
 	}
 
-	// Verify Ready condition is False with ReconcileFailed reason
-	readyCond := apimeta.FindStatusCondition(sub.Status.Conditions, "Ready")
-	if readyCond == nil {
-		t.Fatal("Ready condition not found")
-	} else if readyCond.Status != metav1.ConditionFalse {
-		t.Errorf("expected Ready=False, got %v", readyCond.Status)
-	}
+	assertReadyCondition(t, sub.Status.Conditions, metav1.ConditionFalse, "ReconcileFailed")
 
 	// Verify modelRefStatuses contains the missing model with NotFound reason
 	if len(sub.Status.ModelRefStatuses) != 1 {
@@ -2794,18 +2788,7 @@ func TestMaaSSubscriptionReconciler_PartialModelRefs_DegradedPhase(t *testing.T)
 		t.Errorf("expected phase Degraded, got %q", sub.Status.Phase)
 	}
 
-	// Verify Ready condition is False with PartialFailure reason
-	readyCond := apimeta.FindStatusCondition(sub.Status.Conditions, "Ready")
-	if readyCond == nil {
-		t.Fatal("Ready condition not found")
-	} else {
-		if readyCond.Status != metav1.ConditionFalse {
-			t.Errorf("expected Ready=False, got %v", readyCond.Status)
-		}
-		if readyCond.Reason != "PartialFailure" {
-			t.Errorf("expected reason PartialFailure, got %q", readyCond.Reason)
-		}
-	}
+	assertReadyCondition(t, sub.Status.Conditions, metav1.ConditionFalse, "PartialFailure")
 
 	// Verify modelRefStatuses contains both models with correct status
 	if len(sub.Status.ModelRefStatuses) != 2 {
@@ -3080,8 +3063,8 @@ func TestMaaSSubscriptionReconciler_NoSpec(t *testing.T) {
 		if ready.Status != metav1.ConditionFalse {
 			t.Errorf("Ready.Status = %q, want %q", ready.Status, metav1.ConditionFalse)
 		}
-		if ready.Reason != string(maasv1alpha1.ReasonInvalidSpec) {
-			t.Errorf("Ready.Reason = %q, want %q", ready.Reason, maasv1alpha1.ReasonInvalidSpec)
+		if ready.Reason != "InvalidSpec" {
+			t.Errorf("Ready.Reason = %q, want InvalidSpec", ready.Reason)
 		}
 		if !strings.Contains(ready.Message, "spec is required") {
 			t.Errorf("Ready.Message = %q, expected it to contain %q", ready.Message, "spec is required")

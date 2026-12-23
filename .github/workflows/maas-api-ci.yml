@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'maas-api/**'
+      # TestReadyReasonsInSync reads the controller's subscription reason constants.
+      - 'maas-controller/api/maas/v1alpha1/common_types.go'
       - '.github/workflows/maas-api-ci.yml'
 
 permissions:

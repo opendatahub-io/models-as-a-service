@@ -2177,7 +2177,7 @@ func TestHandler_SelectSubscription_RecordsNoCapacityForModelNotInSubscription(t
 func TestHandler_SelectSubscription_RecordsQuotaExceededForFailedPhase(t *testing.T) {
 	metrics := &mockMetricsRecorder{}
 	lister := &fakeLister{subscriptions: []*unstructured.Unstructured{
-		createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseFailed, false, false),
+		createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseFailed, false),
 	}}
 	router := setupTestRouterWithMetrics(lister, metrics)
 
@@ -2292,13 +2292,7 @@ func createSubscriptionForAdmin(t *testing.T, name, namespace, associatedOrganiz
 	status, ok := subscriptionObject.Object["status"].(map[string]any)
 	require.True(t, ok)
 	status["phase"] = phase
-	if phase != "Active" {
-		conditions, ok := status["conditions"].([]any)
-		require.True(t, ok)
-		condition, ok := conditions[0].(map[string]any)
-		require.True(t, ok)
-		condition["status"] = "False"
-	}
+	status["conditions"] = []any{readyCondition(phase)}
 	return subscriptionObject
 }
 

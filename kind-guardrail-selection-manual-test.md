@@ -314,11 +314,12 @@ kubectl patch aitenant tenant-a -n "${AITENANT_NAMESPACE}" --subresource=status 
 kubectl patch maasmodelref qwen3 -n models --subresource=status --type=merge \
   -p '{"status":{"resolvedTenantRef":"tenant-a"}}'
 
+export CONDITION_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
 kubectl patch maassubscription subscription-a -n "${TEST_NAMESPACE}" --subresource=status --type=merge \
-  -p '{"status":{"phase":"Active"}}'
+  -p "{\"status\":{\"phase\":\"Active\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"lastTransitionTime\":\"${CONDITION_TIME}\",\"reason\":\"Reconciled\",\"message\":\"Manually accepted for MaaS API selection verification\"}]}}"
 
 export GUARDRAIL_GENERATION="$(kubectl get aiguardrail privacy -n "${TEST_NAMESPACE}" -o jsonpath='{.metadata.generation}')"
-export CONDITION_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 kubectl patch aiguardrail privacy -n "${TEST_NAMESPACE}" --subresource=status --type=merge \
   -p "{\"status\":{\"bindingRevision\":\"manual-1\",\"conditions\":[{\"type\":\"Accepted\",\"status\":\"True\",\"observedGeneration\":${GUARDRAIL_GENERATION},\"lastTransitionTime\":\"${CONDITION_TIME}\",\"reason\":\"ManualTest\",\"message\":\"Manually accepted for MaaS API selection verification\"}]}}"

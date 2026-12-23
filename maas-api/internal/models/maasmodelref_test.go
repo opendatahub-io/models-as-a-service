@@ -1,6 +1,7 @@
 package models_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -32,6 +33,87 @@ func newMaaSModelRefUnstructured(endpoint string, hostnames []string) *unstructu
 		_ = unstructured.SetNestedSlice(u.Object, hostnameInterfaces, "status", "httpRouteHostnames")
 	}
 	return u
+}
+
+// The Ready condition lists the same models as the phase that maas-controller writes in the
+// same update, also when the last reported status is for an older generation.
+func TestMaasModelRefToModel_ReadyConditionMatchesPhase(t *testing.T) {
+	readyFromPhase := func(u *unstructured.Unstructured) bool {
+		phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
+		return phase == "Ready"
+	}
+
+	tests := []struct{ phase, status, reason string }{
+		{"Ready", "True", "Reconciled"},
+		{"Pending", "False", "BackendNotReady"},
+		{"Pending", "False", "GovernanceEvaluationFailed"},
+		{"Pending", "False", "GovernanceParentMissing"},
+		{"Pending", "False", "GovernanceParentTerminating"},
+		{"Pending", "False", "GovernanceTenantMismatch"},
+		{"Unhealthy", "False", "BackendNotReady"},
+		{"Failed", "False", "ReconcileFailed"},
+		{"Failed", "False", "Unsupported"},
+		{"Invalid", "False", "InvalidSpec"},
+		{}, // not reconciled
+	}
+	for _, tt := range tests {
+		for _, observedGeneration := range []int64{2, 1} {
+			t.Run(fmt.Sprintf("%s/%s/observedGeneration=%d", tt.phase, tt.reason, observedGeneration), func(t *testing.T) {
+				u := newMaaSModelRefUnstructured("https://maas.example.com", nil)
+				u.SetGeneration(2)
+				conditions := []any{map[string]any{"type": "RuntimeReady", "status": "True", "reason": "RuntimeHealthy"}}
+				if tt.status != "" {
+					conditions = append(conditions, map[string]any{
+						"type": "Ready", "status": tt.status, "reason": tt.reason, "observedGeneration": observedGeneration,
+					})
+				}
+				_ = unstructured.SetNestedSlice(u.Object, conditions, "status", "conditions")
+				_ = unstructured.SetNestedField(u.Object, tt.phase, "status", "phase")
+
+				want := readyFromPhase(u)
+				if got := models.MaasModelRefToModel(u).Ready; got != want {
+					t.Errorf("Ready = %t, want %t", got, want)
+				}
+				unstructured.RemoveNestedField(u.Object, "status", "phase")
+				if got := models.MaasModelRefToModel(u).Ready; got != want {
+					t.Errorf("Ready without status.phase = %t, want %t", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestMaasModelRefToModel_MissingReady(t *testing.T) {
+	u := newMaaSModelRefUnstructured("https://maas.example.com", nil)
+	if models.MaasModelRefToModel(u).Ready {
+		t.Error("phase alone made the model ready")
+	}
+	unstructured.RemoveNestedField(u.Object, "status")
+	if models.MaasModelRefToModel(u).Ready {
+		t.Error("model without status was ready")
+	}
+}
+
+// maas-controller never writes a phase that contradicts Ready, so the answer shows which one maas-api reads.
+func TestMaasModelRefToModel_ReadyConditionDecidesAgainstPhase(t *testing.T) {
+	for _, tt := range []struct {
+		phase, status string
+		want          bool
+	}{
+		{phase: "Ready", status: "False", want: false},
+		{phase: "Ready", status: "Unknown", want: false},
+		{phase: "Failed", status: "True", want: true},
+	} {
+		t.Run(fmt.Sprintf("phase %s with Ready=%s", tt.phase, tt.status), func(t *testing.T) {
+			u := newMaaSModelRefUnstructured("https://maas.example.com", nil)
+			_ = unstructured.SetNestedField(u.Object, tt.phase, "status", "phase")
+			_ = unstructured.SetNestedSlice(u.Object, []any{map[string]any{"type": "Ready", "status": tt.status}}, "status", "conditions")
+
+			if got := models.MaasModelRefToModel(u).Ready; got != tt.want {
+				t.Errorf("Ready = %t, want %t", got, tt.want)
+			}
+		})
+	}
 }
 
 func TestMaasModelRefToModel_HostnamesPreferred(t *testing.T) {

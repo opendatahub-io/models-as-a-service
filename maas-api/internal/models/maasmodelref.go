@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/openai/openai-go/v2"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"knative.dev/pkg/apis"
@@ -31,7 +32,7 @@ type MaaSModelRefLister interface {
 	List() ([]*unstructured.Unstructured, error)
 }
 
-// ListFromMaaSModelRefLister converts cached MaaSModelRef items to API models. Uses status.endpoint and status.phase.
+// ListFromMaaSModelRefLister converts cached MaaSModelRef items to API models. Uses status.endpoint and the Ready condition.
 func ListFromMaaSModelRefLister(lister MaaSModelRefLister) ([]Model, error) {
 	if lister == nil {
 		return nil, nil
@@ -55,6 +56,21 @@ func GVR() schema.GroupVersionResource {
 	return schema.GroupVersionResource{Group: maasGroup, Version: maasVersion, Resource: maasResource}
 }
 
+// ReadyCondition returns the last reported Ready status and reason, or two
+// empty strings if absent. Keep serving during reconciliation of a new generation.
+func ReadyCondition(u *unstructured.Unstructured) (metav1.ConditionStatus, string) {
+	rawConditions, _, _ := unstructured.NestedFieldNoCopy(u.Object, "status", "conditions")
+	conditions, _ := rawConditions.([]any)
+	for _, raw := range conditions {
+		if condition, ok := raw.(map[string]any); ok && condition["type"] == string(apis.ConditionReady) {
+			status, _ := condition["status"].(string)
+			reason, _ := condition["reason"].(string)
+			return metav1.ConditionStatus(status), reason
+		}
+	}
+	return "", ""
+}
+
 // maasModelRefToModel converts a MaaSModelRef unstructured to a Model for the API.
 //
 // For LLMInferenceService-backed models (BBR clusters), the model ID is read from
@@ -69,9 +85,8 @@ func maasModelRefToModel(u *unstructured.Unstructured) *Model {
 		return nil
 	}
 	name := u.GetName()
-	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	endpoint, _, _ := unstructured.NestedString(u.Object, "status", "endpoint")
-	ready := phase == "Ready"
+	readyStatus, _ := ReadyCondition(u)
 	kind, _, _ := unstructured.NestedString(u.Object, "spec", "modelRef", "kind")
 	if kind == "" {
 		kind = kindLLMISvc
@@ -171,7 +186,7 @@ func maasModelRefToModel(u *unstructured.Unstructured) *Model {
 		},
 		Kind:    kind,
 		URL:     urlPtr,
-		Ready:   ready,
+		Ready:   readyStatus == metav1.ConditionTrue,
 		Details: details,
 	}
 }

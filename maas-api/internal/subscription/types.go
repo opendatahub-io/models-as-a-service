@@ -108,7 +108,7 @@ type SelectResponse struct {
 	Admin *AdminDecision `json:"admin,omitempty"`
 
 	// Health fields (populated from status and metadata)
-	Phase             string `json:"phase"`                       // Subscription phase: "Active", "Degraded", "Failed", "Pending", or "" (always serialized for Authorino OPA rules)
+	Phase             string `json:"phase"`                       // Derived from the Ready condition, see phaseFromReady (always serialized for Authorino OPA rules)
 	Ready             bool   `json:"ready"`                       // Whether subscription is ready (from Ready condition)
 	DeletionTimestamp string `json:"deletionTimestamp,omitempty"` // Set when subscription is being deleted
 
