@@ -2986,7 +2986,8 @@ func (r *MaaSAuthPolicyReconciler) gatewayAccessForClaim(ctx context.Context, ga
 	return r.gatewayAccessEnforced(ctx, gateway)
 }
 
-// gatewayPolicyCoverage is True when the policy engine enforces the policy on the whole Gateway.
+// gatewayPolicyCoverage is True when the policy engine enforces the policy and no listener is
+// left out. A policy on a route can still override it there.
 func (r *MaaSAuthPolicyReconciler) gatewayPolicyCoverage(gateway maasv1alpha1.TenantGatewayRef, gatewayPolicy *unstructured.Unstructured) enforcement {
 	if gatewayPolicy == nil {
 		return enforcement{Status: metav1.ConditionFalse, Reason: string(maasv1alpha1.ReasonNotFound)}

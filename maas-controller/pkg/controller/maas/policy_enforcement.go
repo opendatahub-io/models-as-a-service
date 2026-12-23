@@ -67,8 +67,9 @@ func fetchPolicyEnforcement(
 	return policyEnforcement(policy, target, now), nil
 }
 
-// policyEnforcement checks whether the policy engine confirms enforcement
-// for the whole target at the policy's current generation.
+// policyEnforcement checks whether the policy engine confirms enforcement at the
+// policy's current generation. Kuadrant reports Enforced=True also when another
+// policy overrides this one on some routes, so True does not cover every route.
 // Use the condition reason to keep messages stable when the policy engine
 // changes the order of details in its report.
 func policyEnforcement(policy *unstructured.Unstructured, target gatewayapiv1.LocalPolicyTargetReference, now time.Time) enforcement {
