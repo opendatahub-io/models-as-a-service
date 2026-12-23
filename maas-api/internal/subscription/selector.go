@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/authpolicy"
@@ -26,6 +27,7 @@ const (
 	PhaseActive   = "Active"
 	PhaseDegraded = "Degraded"
 	PhaseFailed   = "Failed"
+	PhaseInvalid  = "Invalid"
 )
 
 // MaaSModelRef spec.modelRef.kind values.
@@ -36,6 +38,30 @@ const (
 	modelRefLLMISvcLegacy = "llmisvc"
 	modelRefExternalModel = "ExternalModel"
 )
+
+// phaseFromReady preserves the phase used by the gateway and error responses.
+// Only Ready=False distinguishes failures by reason. Missing status means
+// unreconciled, while Unknown and unfamiliar reasons map to Pending.
+func phaseFromReady(status metav1.ConditionStatus, reason string) string {
+	switch status {
+	case "":
+		return ""
+	case metav1.ConditionTrue:
+		return PhaseActive
+	case metav1.ConditionUnknown:
+		return PhasePending
+	case metav1.ConditionFalse:
+		switch reason {
+		case "PartialFailure":
+			return PhaseDegraded
+		case "ReconcileFailed":
+			return PhaseFailed
+		case "InvalidSpec":
+			return PhaseInvalid
+		}
+	}
+	return PhasePending
+}
 
 // Lister provides access to MaaSSubscription resources from an informer cache.
 type Lister interface {
@@ -251,7 +277,7 @@ type subscription struct {
 	Labels                   map[string]string
 	Headers                  map[string][]string
 	ModelRefs                []ModelRefInfo
-	Phase                    string                 // status.phase: "Active", "Failed", "Pending", or ""
+	Phase                    string                 // derived from the Ready condition, see phaseFromReady
 	Ready                    bool                   // computed from status.conditions Ready condition
 	DeletionTimestamp        *string                // metadata.deletionTimestamp (set when being deleted)
 	TokenRateLimitStatuses   []TokenRateLimitStatus // per-model TRLP status from status.tokenRateLimitStatuses
@@ -277,8 +303,7 @@ func (s *Selector) GetAllAccessible(groups []string, username string) ([]*Select
 			continue
 		}
 
-		// Allowlist: only include Active and Degraded subscriptions
-		// Exclude Failed, Pending, empty (unreconciled), unknown phases, and deleting subscriptions
+		// Only Active and Degraded subscriptions contribute to the default model list.
 		if sub.Phase != PhaseActive && sub.Phase != PhaseDegraded {
 			continue
 		}
@@ -983,7 +1008,7 @@ func (s *Selector) enrichModelRefs(refs []ModelRefInfo, index map[string]*unstru
 
 // parseSubscription extracts subscription data from unstructured object.
 //
-//nolint:gocyclo,maintidx // TODO: refactor this legacy unstructured parser to reduce complexity and maintainability index
+//nolint:gocyclo // TODO: refactor to reduce cyclomatic complexity
 func parseSubscription(obj *unstructured.Unstructured) (subscription, error) {
 	spec, found, err := unstructured.NestedMap(obj.Object, "spec")
 	if err != nil || !found {
@@ -1077,34 +1102,11 @@ func parseSubscription(obj *unstructured.Unstructured) (subscription, error) {
 		}
 	}
 
-	// Parse status.phase with validation
+	readyStatus, reason := models.ReadyCondition(obj)
+	sub.Ready = readyStatus == metav1.ConditionTrue
+	sub.Phase = phaseFromReady(readyStatus, reason)
+
 	if status, found, _ := unstructured.NestedMap(obj.Object, "status"); found {
-		if phase, ok := status["phase"].(string); ok {
-			// Normalize whitespace and validate against known phases
-			phase = strings.TrimSpace(phase)
-			switch phase {
-			case PhaseActive, PhaseDegraded, PhaseFailed, PhasePending:
-				sub.Phase = phase
-			default:
-				// Unknown phase value - keep raw for debugging but will be rejected by health checks
-				sub.Phase = phase
-			}
-		}
-
-		// Parse status.conditions to extract Ready condition
-		if conditions, found, _ := unstructured.NestedSlice(status, "conditions"); found {
-			for _, condRaw := range conditions {
-				if condMap, ok := condRaw.(map[string]any); ok {
-					condType, _ := condMap["type"].(string)
-					if condType == "Ready" {
-						condStatus, _ := condMap["status"].(string)
-						sub.Ready = condStatus == "True"
-						break
-					}
-				}
-			}
-		}
-
 		parseFlowControlStatuses(status, &sub)
 
 		// Parse status.tokenRateLimitStatuses to extract TRLP health
@@ -1332,26 +1334,17 @@ func findModelRef(sub *subscription, requestedModel string) *ModelRefInfo {
 	return nil
 }
 
-// checkModelHealth validates subscription phase and model health.
-// Returns error if subscription is not in Active/Degraded phase or if model is unhealthy in Degraded subscriptions.
-//
-// Two validation paths:
-// 1. API key creation (requestedModel=""): Allow Active/Degraded/Pending, block Failed/unreconciled.
-// Rationale: Users can create keys while subscription is setting up (Pending), but enforcement
-// happens at inference time. Failed subscriptions blocked to prevent key spam on broken subscriptions.
-// 2. Inference (requestedModel set): Strict allowlist of Active/Degraded only.
-// Blocks Pending/Failed/unreconciled at authorization time.
+// checkModelHealth allows named key creation and model listing for Active,
+// Degraded, Pending and Invalid subscriptions. Inference requires Active or
+// Degraded and checks the requested model's rate limits for Degraded.
 func checkModelHealth(sub *subscription, requestedModel string) error {
-	// API key creation path: Allow Active, Degraded, Pending
-	// Block Failed (prevents key spam on permanently broken subscriptions)
-	// Block unreconciled (empty phase)
 	if requestedModel == "" {
 		if sub.Phase == "" {
 			return &ModelUnhealthyError{
 				Subscription: sub.Name,
 				Phase:        sub.Phase,
 				Reason:       "SubscriptionNotReady",
-				Message:      "subscription is unreconciled (no status.phase set)",
+				Message:      "subscription is unreconciled (no Ready condition)",
 			}
 		}
 		if sub.Phase == PhaseFailed {
@@ -1362,11 +1355,9 @@ func checkModelHealth(sub *subscription, requestedModel string) error {
 				Message:      "subscription is in Failed phase (cannot create API keys)",
 			}
 		}
-		return nil // Allow Active, Degraded, Pending for API key creation
+		return nil
 	}
 
-	// Inference path: Allowlist only Active and Degraded subscriptions
-	// Reject Failed, Pending, unreconciled, and unknown phases
 	if sub.Phase != PhaseActive && sub.Phase != PhaseDegraded {
 		phaseDisplay := sub.Phase
 		if phaseDisplay == "" {

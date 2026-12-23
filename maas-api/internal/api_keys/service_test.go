@@ -1315,7 +1315,7 @@ func (m *mockHealthSelector) Select(_ []string, _ string, _ string, _ string) (*
 			Subscription: "test-sub",
 			Phase:        "",
 			Reason:       "SubscriptionNotReady",
-			Message:      "subscription is unreconciled (no status.phase set)",
+			Message:      "subscription is unreconciled (no Ready condition)",
 		}
 	}
 	if m.phase == "Failed" {

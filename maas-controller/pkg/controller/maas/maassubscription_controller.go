@@ -1576,6 +1576,8 @@ func subscriptionAPIKeyRevocationJobName(subscription *maasv1alpha1.MaaSSubscrip
 // updateStatus returns the status write error so Reconcile can hand it to controller-runtime.
 // The For() watch drops status-only events, so a failed write (typically a conflict with
 // scanForDuplicatePriority) is only retried through that error-driven requeue.
+// The controller upgrades before maas-api. Add support for new Ready reasons
+// in maas-api's phaseFromReady one release before emitting them here.
 func (r *MaaSSubscriptionReconciler) updateStatus(ctx context.Context, subscription *maasv1alpha1.MaaSSubscription, phase maasv1alpha1.Phase, message string, statusSnapshot *maasv1alpha1.MaaSSubscriptionStatus) error {
 	// Merge SpecPriorityDuplicate from the API server so we do not clobber the async duplicate-priority scan.
 	statusTarget := subscription

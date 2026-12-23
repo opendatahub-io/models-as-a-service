@@ -299,8 +299,8 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "exclude Failed subscriptions",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseFailed, false, false),
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, true, false),
+				createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseFailed, false),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -310,8 +310,8 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "exclude Pending subscriptions",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("pending-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phasePending, false, false),
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, true, false),
+				createSubscriptionWithHealth("pending-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phasePending, false),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -321,8 +321,8 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "include Degraded subscriptions",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("degraded-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseDegraded, true, false),
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, true, false),
+				createSubscriptionWithHealth("degraded-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseDegraded, false),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -332,8 +332,8 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "exclude deleting subscriptions",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("deleting-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseActive, true, true),
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, true, false),
+				createSubscriptionWithHealth("deleting-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseActive, true),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -343,10 +343,10 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "filter by phase - only Active and Degraded included",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseActive, true, false),
-				createSubscriptionWithHealth("degraded-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseDegraded, true, false),
-				createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 30, defaultTestTokenRateLimit, phaseFailed, false, false),
-				createSubscriptionWithHealth("pending-sub", []string{"basic-users"}, nil, 40, defaultTestTokenRateLimit, phasePending, false, false),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseActive, false),
+				createSubscriptionWithHealth("degraded-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseDegraded, false),
+				createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 30, defaultTestTokenRateLimit, phaseFailed, false),
+				createSubscriptionWithHealth("pending-sub", []string{"basic-users"}, nil, 40, defaultTestTokenRateLimit, phasePending, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -547,8 +547,8 @@ func TestSelectHighestPriority(t *testing.T) {
 
 func TestSelector_RejectsDeletingSubscriptions(t *testing.T) {
 	log := logger.New(false)
-	deleting := createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 100, defaultTestTokenRateLimit, phaseActive, true, true)
-	active := createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, defaultTestTokenRateLimit, phaseActive, true, false)
+	deleting := createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 100, defaultTestTokenRateLimit, phaseActive, true)
+	active := createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, defaultTestTokenRateLimit, phaseActive, false)
 
 	t.Run("explicit selection", func(t *testing.T) {
 		selector := subscription.NewSelector(log, &fakeLister{subscriptions: []*unstructured.Unstructured{deleting}}, nil, nil)
@@ -586,36 +586,13 @@ func TestSelector_RejectsDeletingSubscriptions(t *testing.T) {
 //nolint:unparam // Test helper - parameters provide flexibility for future tests
 func createSubscriptionWithHealth(
 	name string, groups []string, users []string, priority int32,
-	tokenLimit int64, phase string, ready bool, deleting bool,
+	tokenLimit int64, phase string, deleting bool,
 ) *unstructured.Unstructured {
 	sub := createSubscription(name, groups, users, priority, tokenLimit, "", "")
 
-	// Add status
-	if phase != "" || ready {
-		status := map[string]any{}
-		if phase != "" {
-			status["phase"] = phase
-		}
-
-		// Add Ready condition
-		if phase != "" {
-			conditions := []any{
-				map[string]any{
-					"type": "Ready",
-					"status": func() string {
-						if ready {
-							return "True"
-						}
-						return "False"
-					}(),
-					"reason":  "Test",
-					"message": "Test condition",
-				},
-			}
-			status["conditions"] = conditions
-		}
-
-		sub.Object["status"] = status
+	sub.Object["status"] = map[string]any{
+		"phase":      phase,
+		"conditions": []any{readyCondition(phase)},
 	}
 
 	// Add deletionTimestamp if deleting
@@ -643,7 +620,7 @@ func TestSelector_HealthFieldParsing(t *testing.T) {
 	}{
 		{
 			name:             "Active subscription with Ready=True",
-			subscription:     createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, 1000, phaseActive, true, false),
+			subscription:     createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, 1000, phaseActive, false),
 			expectedPhase:    phaseActive,
 			expectedReady:    true,
 			expectedDeleting: false,
@@ -651,15 +628,15 @@ func TestSelector_HealthFieldParsing(t *testing.T) {
 		},
 		{
 			name:             "Failed subscription with Ready=False - rejected for API key creation",
-			subscription:     createSubscriptionWithHealth("failed-sub", []string{"g1"}, nil, 10, 1000, phaseFailed, false, false),
+			subscription:     createSubscriptionWithHealth("failed-sub", []string{"g1"}, nil, 10, 1000, phaseFailed, false),
 			expectedPhase:    phaseFailed,
 			expectedReady:    false,
 			expectedDeleting: false,
 			expectError:      true, // Failed subscriptions rejected to prevent key spam
 		},
 		{
-			name:             "Pending subscription with Ready=False - allowed for API key creation",
-			subscription:     createSubscriptionWithHealth("pending-sub", []string{"g1"}, nil, 10, 1000, phasePending, false, false),
+			name:             "Pending subscription with Ready=Unknown - allowed for API key creation",
+			subscription:     createSubscriptionWithHealth("pending-sub", []string{"g1"}, nil, 10, 1000, phasePending, false),
 			expectedPhase:    phasePending,
 			expectedReady:    false,
 			expectedDeleting: false,
@@ -667,7 +644,7 @@ func TestSelector_HealthFieldParsing(t *testing.T) {
 		},
 		{
 			name:             "Degraded subscription with Ready=False",
-			subscription:     createSubscriptionWithHealth("degraded-sub", []string{"g1"}, nil, 10, 1000, phaseDegraded, false, false),
+			subscription:     createSubscriptionWithHealth("degraded-sub", []string{"g1"}, nil, 10, 1000, phaseDegraded, false),
 			expectedPhase:    phaseDegraded,
 			expectedReady:    false,
 			expectedDeleting: false,
@@ -675,7 +652,7 @@ func TestSelector_HealthFieldParsing(t *testing.T) {
 		},
 		{
 			name:             "Subscription being deleted",
-			subscription:     createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 10, 1000, phaseActive, true, true),
+			subscription:     createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 10, 1000, phaseActive, true),
 			expectedPhase:    phaseActive,
 			expectedReady:    true,
 			expectedDeleting: true,
@@ -762,10 +739,10 @@ func TestSelector_ListAccessibleWithHealth(t *testing.T) {
 	log := logger.New(false)
 
 	subscriptions := []*unstructured.Unstructured{
-		createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, 1000, phaseActive, true, false),
-		createSubscriptionWithHealth("degraded-sub", []string{"g1"}, nil, 9, 1000, phaseDegraded, true, false),
-		createSubscriptionWithHealth("failed-sub", []string{"g1"}, nil, 5, 1000, phaseFailed, false, false),
-		createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 8, 1000, phaseActive, true, true),
+		createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, 1000, phaseActive, false),
+		createSubscriptionWithHealth("degraded-sub", []string{"g1"}, nil, 9, 1000, phaseDegraded, false),
+		createSubscriptionWithHealth("failed-sub", []string{"g1"}, nil, 5, 1000, phaseFailed, false),
+		createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 8, 1000, phaseActive, true),
 	}
 
 	lister := &fakeLister{subscriptions: subscriptions}
@@ -790,7 +767,7 @@ func TestSelector_ListAccessibleWithHealth(t *testing.T) {
 					result.Phase, result.Ready, result.DeletionTimestamp)
 			}
 		case "degraded-sub":
-			if result.Phase != phaseDegraded || !result.Ready || result.DeletionTimestamp != "" {
+			if result.Phase != phaseDegraded || result.Ready || result.DeletionTimestamp != "" {
 				t.Errorf("degraded-sub health fields incorrect: Phase=%s, Ready=%v, DeletionTimestamp=%s",
 					result.Phase, result.Ready, result.DeletionTimestamp)
 			}
@@ -1039,15 +1016,8 @@ func createSubscriptionWithTRLPStatus(name string, groups []string, phase string
 				"modelRefs": modelRefs,
 			},
 			"status": map[string]any{
-				"phase": phase,
-				"conditions": []any{
-					map[string]any{
-						"type":    "Ready",
-						"status":  "True",
-						"reason":  phase,
-						"message": "test",
-					},
-				},
+				"phase":                  phase,
+				"conditions":             []any{readyCondition(phase)},
 				"modelRefStatuses":       modelStatusesAny,
 				"tokenRateLimitStatuses": trlpStatusesAny,
 			},
@@ -1995,7 +1965,7 @@ func TestSelectExplicit_FiltersModelRefsByAuthPolicy(t *testing.T) {
 						},
 						{"name": "model-b", "namespace": "ns"},
 					})
-					sub.Object["status"] = map[string]any{"phase": phaseDegraded}
+					sub.Object["status"] = map[string]any{"phase": phaseDegraded, "conditions": []any{readyCondition(phaseDegraded)}}
 					return sub
 				}(),
 			},
