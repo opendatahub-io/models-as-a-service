@@ -302,11 +302,23 @@ When a user belongs to multiple groups that each have a subscription, the access
 
 ## Troubleshooting
 
-### 403 Forbidden: "no access to subscription"
+### 403 Forbidden: "access denied to requested subscription"
 
-**Cause:** User requested a subscription they do not belong to (group membership).
+**Cause:** User requested a subscription they do not belong to (group membership), or one that does not exist. The response is the same in both cases.
 
-**Fix:** Ensure the user is in a group listed in the subscription's `spec.owner.groups`.
+**Fix:** Check the subscription name and ensure the user is in a group listed in the subscription's `spec.owner.groups`.
+
+### 403 Forbidden: "subscription is not ready"
+
+**Cause:** `GET /v1/models` was called for a subscription that is `Failed` or that the controller has not reconciled yet. Without `X-MaaS-Subscription`, a user token gets a list that leaves such subscriptions out.
+
+**Fix:** Check the `Ready` condition of the MaaSSubscription for the reason:
+
+```bash
+kubectl describe maassubscription <subscription-name> -n models-as-a-service
+```
+
+A new subscription, or one whose models have no HTTPRoute yet, becomes ready without a change to the MaaSSubscription once the controller catches up. Otherwise, correct the `spec.modelRefs` entries that the status reports as not ready.
 
 ### 429 Too Many Requests
 
