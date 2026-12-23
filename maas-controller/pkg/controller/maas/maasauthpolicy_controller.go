@@ -2428,7 +2428,7 @@ func (r *MaaSAuthPolicyReconciler) handleDeletion(ctx context.Context, log logr.
 	// without touching the successor's rules if the tenant or claim is gone.
 	platform, err := r.fetchTenantPlatformContext(ctx, log, policy.Namespace)
 	if apierrors.IsNotFound(err) {
-		return r.finishPolicyDeletion(ctx, policy)
+		return r.finishUnclaimedDeletion(ctx, policy)
 	}
 	if errors.Is(err, tenantreconcile.ErrAITenantGatewayNotReady) {
 		return r.finishDeletionWithoutClaim(ctx, policy, "Waiting for the tenant's Gateway before removing legacy policies")
@@ -2437,7 +2437,7 @@ func (r *MaaSAuthPolicyReconciler) handleDeletion(ctx context.Context, log logr.
 		return ctrl.Result{}, err
 	}
 	if platform.Source == "default" && r.TenantNamespace != "" && policy.Namespace != r.TenantNamespace {
-		return r.finishPolicyDeletion(ctx, policy)
+		return r.finishUnclaimedDeletion(ctx, policy)
 	}
 	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
 	claim, foreign, err := r.readGatewayClaim(ctx, reader, policy.Namespace, platform.GatewayRef)
@@ -2445,7 +2445,7 @@ func (r *MaaSAuthPolicyReconciler) handleDeletion(ctx context.Context, log logr.
 		return ctrl.Result{}, err
 	}
 	if foreign {
-		return r.finishPolicyDeletion(ctx, policy)
+		return r.finishUnclaimedDeletion(ctx, policy)
 	}
 	if !r.canCleanUpLegacyPolicies(platform, claim) {
 		return r.finishDeletionWithoutClaim(ctx, policy, fmt.Sprintf("Waiting for a claim on Gateway %s/%s before removing legacy policies",
@@ -2560,7 +2560,7 @@ func (r *MaaSAuthPolicyReconciler) finishDeletionWithoutClaim(ctx context.Contex
 	if wait {
 		return r.waitUnconfirmed(ctx, policy, waitMessage, policy.Status.DeepCopy())
 	}
-	return r.finishPolicyDeletion(ctx, policy)
+	return r.finishUnclaimedDeletion(ctx, policy)
 }
 
 func (r *MaaSAuthPolicyReconciler) finishPolicyDeletion(ctx context.Context, policy *maasv1alpha1.MaaSAuthPolicy) (ctrl.Result, error) {

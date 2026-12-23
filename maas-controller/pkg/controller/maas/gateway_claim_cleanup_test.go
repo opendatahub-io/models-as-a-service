@@ -648,7 +648,7 @@ func TestGatewayClaimRejectsUnrelatedCleanup(t *testing.T) {
 }
 
 func TestGatewayClaimOnParentDeletion(t *testing.T) {
-	for _, holder := range []string{"own", "shared", "moving", "unpublished", "terminating", "tenant-gone", "config-gone", "owner-unknown"} {
+	for _, holder := range []string{"own", "shared", "moving", "unpublished", "terminating", "tenant-gone", "config-gone", "namespace-released", "owner-unknown"} {
 		t.Run(holder, func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
@@ -691,10 +691,13 @@ func TestGatewayClaimOnParentDeletion(t *testing.T) {
 						return c.Get(ctx, key, obj, opts...)
 					},
 				})
-			case "config-gone":
+			case "config-gone", "namespace-released":
 				g.Expect(policy.Delete(ctx, &maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
 					Namespace: ownTenantNS, Name: maasv1alpha1.MaasTenantConfigInstanceName,
 				}})).To(Succeed())
+				if holder == "namespace-released" {
+					g.Expect(policy.Update(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ownTenantNS}})).To(Succeed())
+				}
 			}
 			legacy := policy.addLegacyPolicy()
 			parent := &maasv1alpha1.MaaSAuthPolicy{}
@@ -729,7 +732,19 @@ func TestGatewayClaimOnParentDeletion(t *testing.T) {
 				g.Expect(claim.Finalizers).NotTo(ContainElement(legacyDeleteProtection))
 				g.Expect(claim.Annotations).NotTo(HaveKey(legacyDeleteProtection))
 			} else {
+				g.Expect(err).NotTo(HaveOccurred(), "other policies still reference the model")
+
+				for _, ns := range []string{ownTenantNS, sharedTenantNS} {
+					g.Expect(policy.DeleteAllOf(ctx, &maasv1alpha1.MaaSAuthPolicy{}, client.InNamespace(ns))).To(Succeed())
+				}
+				last := newMaaSAuthPolicy(policy.req.Name, ownTenantNS, "team", maasv1alpha1.ModelRef{Name: "llm", Namespace: "models"})
+				last.Finalizers = []string{maasAuthPolicyFinalizer}
+				g.Expect(policy.Create(ctx, last)).To(Succeed())
+				g.Expect(policy.Delete(ctx, last)).To(Succeed())
+				_, err = policy.Reconcile(ctx, policy.req)
 				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(apierrors.IsNotFound(policy.Get(ctx, policy.req.NamespacedName, last))).To(BeTrue())
+				g.Expect(apierrors.IsNotFound(policy.Get(ctx, client.ObjectKeyFromObject(legacy), legacy))).To(BeTrue(), "the last policy removes its legacy rule")
 			}
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,27 +49,53 @@ func waitingForLegacyCleanupClaim(ctx context.Context, reader client.Reader, pol
 	if !owner.DeletionTimestamp.IsZero() {
 		return false, nil
 	}
-	// Check the same managed rules as normal deletion, including model
-	// references removed shortly before the parent was deleted.
+	legacyPolicies, err := legacyPoliciesOf(ctx, reader, policy)
+	return len(legacyPolicies) > 0, err
+}
+
+// legacyPoliciesOf lists the same managed rules as normal deletion, including
+// model references removed shortly before the parent was deleted.
+func legacyPoliciesOf(ctx context.Context, reader client.Reader, policy *maasv1alpha1.MaaSAuthPolicy) ([]*unstructured.Unstructured, error) {
 	policies, err := listManagedAuthPolicies(ctx, reader)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
+	var result []*unstructured.Unstructured
 	for i := range policies.Items {
 		legacy := &policies.Items[i]
 		if !legacy.GetDeletionTimestamp().IsZero() || !managedLegacyModelPolicy(legacy) {
 			continue
 		}
-		if referencesAuthPolicy(legacy, policy) {
-			return true, nil
-		}
-		for _, ref := range policy.Spec.ModelRefs {
-			if ref.Namespace == legacy.GetNamespace() && ref.Name == legacy.GetLabels()["maas.opendatahub.io/model"] {
-				return true, nil
-			}
+		model := maasv1alpha1.ModelRef{Namespace: legacy.GetNamespace(), Name: legacy.GetLabels()["maas.opendatahub.io/model"]}
+		if referencesAuthPolicy(legacy, policy) || slices.Contains(policy.Spec.ModelRefs, model) {
+			result = append(result, legacy)
 		}
 	}
-	return false, nil
+	return result, nil
+}
+
+// finishUnclaimedDeletion handles a policy whose tenant, configuration or claim
+// is gone. The next tenant on the Gateway can still rely on a legacy rule, so
+// one that a live policy references stays until that policy removes it.
+func (r *MaaSAuthPolicyReconciler) finishUnclaimedDeletion(ctx context.Context, policy *maasv1alpha1.MaaSAuthPolicy) (ctrl.Result, error) {
+	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
+	legacyPolicies, err := legacyPoliciesOf(ctx, reader, policy)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	for _, legacy := range legacyPolicies {
+		live, err := findAllAuthPoliciesForModel(ctx, reader, legacy.GetNamespace(), legacy.GetLabels()["maas.opendatahub.io/model"])
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(live) > 0 {
+			continue
+		}
+		if err := r.deleteLegacyPolicy(ctx, legacy, nil); err != nil {
+			return ctrl.Result{}, fmt.Errorf("delete legacy AuthPolicy %s/%s: %w", legacy.GetNamespace(), legacy.GetName(), err)
+		}
+	}
+	return r.finishPolicyDeletion(ctx, policy)
 }
 
 // A Gateway claim and a model AuthPolicy are different API objects. Keep the
