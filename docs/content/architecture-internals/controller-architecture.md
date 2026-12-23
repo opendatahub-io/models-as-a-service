@@ -190,16 +190,7 @@ flowchart TB
 
 ## Interaction with MaaS API (discovery)
 
-The **MaaS API** is deployed as part of the **Tenant** platform bundle; it is not the same process as **maas-controller**, but the two work together: the controller **reconciles** **MaaSModelRef** and related CRs, and the API **lists** models from that cluster state for **GET /v1/models**.
-
-For **GET /v1/models**, the MaaS API uses **MaaSModelRef** CRs as its primary source: it reads them cluster-wide (all namespaces), then **validates access** by probing each model's `/v1/models` endpoint with the client's **Authorization** header (passed through as-is). Only models that return 2xx or 405 are included. The catalogue returned to the client is the set of MaaSModelRef objects the controller reconciles, filtered to those the client can access. **No** token exchange is performed; the header is forwarded as-is.
-
-!!! warning "Trust boundary: model discovery"
-    The GET /v1/models flow forwards raw **Authorization** headers to model workloads during access validation. That creates a trust boundary:
-    - **Model workloads must not log or forward raw Authorization headers** during discovery probes
-    - **Operators should only register models trusted to handle credentials safely** via MaaSModelRef
-    - For additional protections on model inference routes, see [Authentication Internals](./authentication-internals.md)
-    - Future enhancements may include token exchange or credential mediation to reduce exposure during discovery
+The tenant platform bundle deploys the MaaS API separately from the controller. For `GET /v1/models`, the API reads cached `MaaSModelRef` objects and filters them by readiness, subscription and access policy. Listing models does not send the client's credentials to model backends.
 
 For end-user behavior and examples, see [Model Discovery](../user-guide/model-discovery.md) and [Model listing flow](../configuration-and-management/model-listing-flow.md).
 

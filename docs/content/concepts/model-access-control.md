@@ -22,27 +22,10 @@ A user must match both a MaaSAuthPolicy and a MaaSSubscription to access a model
 
 ## Model Discovery Implementation
 
-The `/v1/models` endpoint allows you to discover which models you're authorized to access. The API forwards the same `Authorization` header you send to each model route, so the result depends on what those model routes accept.
-
-### How It Works
-
-When you call **GET /v1/models** with an **Authorization** header, the API passes that header **as-is** to each model's `/v1/models` endpoint to validate access. Only models that return 2xx or 405 are included in the list. No token exchange or modification is performed; the same header you send is used for the probe.
-
-```mermaid
-flowchart LR
-    A[Your Request\nAuthorization header] --> B[List MaaSModelRefs]
-    B --> C[Probe each model endpoint\nwith same header]
-    C --> D[Return only models\nthat allow access]
-```
-
-This means you can:
-
-1. **Use an API key** — this is the most portable option because the current model-route AuthPolicies already validate `sk-oai-*` keys.
-2. **Use an identity token directly** — only when the model routes themselves accept that token type.
-3. **Create a key first for the interim OIDC flow** — when OIDC is enabled only on the `maas-api` route, use your OIDC token to call `POST /v1/api-keys`, then call `/v1/models` with the minted API key.
+For `GET /v1/models`, MaaS checks your subscriptions, access policies and the model's readiness. It never contacts model backends or forwards your credentials to them during listing. See [Model listing flow](../configuration-and-management/model-listing-flow.md) for how your credentials affect the results.
 
 !!! note "Inference vs listing"
-    Inference (calls to each model's chat/completions URL) requires an API key in `Authorization: Bearer` only. Do not send `X-MaaS-Subscription` on inference—the subscription is the one bound at API key mint time. `GET /v1/models` accepts either an API key or an OpenShift token; with a user token, `X-MaaS-Subscription` remains supported for filtering.
+    For inference, send your API key as a bearer token. Omit `X-MaaS-Subscription` because the key already identifies the subscription. For listing with a user token, you can use this header to select a subscription.
 
 ### Interim OIDC Flow
 

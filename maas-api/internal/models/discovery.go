@@ -14,7 +14,7 @@ import (
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/logger"
 )
 
-// HTTP client transport configuration for the access check probe (kept for TLS bootstrap).
+// Transport settings for the client initialized at startup.
 const (
 	httpMaxIdleConns          = 100
 	httpIdleConnTimeout       = 90 * time.Second
@@ -26,7 +26,7 @@ const (
 // This CA is used to validate TLS certificates for cluster-internal services.
 const kubeServiceAccountCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
-// Manager runs access validation (probe model endpoints) for models listed from MaaSModelRef.
+// Manager filters authorized models by the readiness reported on MaaSModelRef.
 type Manager struct {
 	logger              *logger.Logger
 	httpClient          *http.Client
@@ -34,14 +34,8 @@ type Manager struct {
 	gatewayInternalHost string
 }
 
-// NewManager creates a Manager for filtering models by access.
-// The client uses proper TLS certificate validation via the Kubernetes service account CA
-// (when running in-cluster) or system root CAs (when running locally).
-// accessCheckTimeoutSeconds controls the total duration bound for access validation;
-// if <= 0, the default of 15 seconds is used.
-// gatewayInternalHost, when non-empty, routes all probe TCP connections to this
-// cluster-internal address while preserving the original URL hostname for TLS SNI
-// and the Host header, so gateway routing and Authorino auth work identically.
+// NewManager initializes the manager and its TLS client at startup.
+// FilterModelsByAccess uses the supplied model metadata without calling the client.
 func NewManager(
 	log *logger.Logger,
 	accessCheckTimeoutSeconds int,
@@ -63,9 +57,6 @@ func NewManager(
 		return nil, fmt.Errorf("failed to build TLS config: %w", err)
 	}
 
-	// No per-client Timeout — each request inherits the accessCheckTimeout
-	// deadline via its context. This ensures that configuring a longer
-	// ACCESS_CHECK_TIMEOUT_SECONDS actually allows slower backends to respond.
 	transport := &http.Transport{
 		TLSClientConfig:     tlsConfig,
 		MaxIdleConns:        httpMaxIdleConns,
@@ -151,17 +142,8 @@ func BuildClusterTLSConfigFromPath(log *logger.Logger, caPath string, enableHTTP
 	return tlsCfg, nil
 }
 
-// FilterModelsByAccess returns only models the user is entitled to see.
-//
-// Access enforcement for all known model kinds happens at inference time via the gateway
-// authpolicy. The discovery response relies on subscription pre-filtering (in ListLLMs)
-// as the primary access boundary.
-//
-// Kind semantics (exhaustive — only these three are valid):
-//   - "ExternalModel": included directly if Ready; backend cannot be probed because the
-//     provider API key is injected by IPP, not carried in the user token.
-//   - "llmisvc" / "LLMInferenceService" / "" (default): included directly if Ready;
-//     BBR clusters share a single gateway base URL so per-model probing is not meaningful.
+// FilterModelsByAccess keeps ready models of supported kinds. Callers must
+// restrict the input to models the caller's subscriptions and policies allow.
 func (m *Manager) FilterModelsByAccess(ctx context.Context, models []Model, _ string, _ string) []Model {
 	if len(models) == 0 {
 		return models
