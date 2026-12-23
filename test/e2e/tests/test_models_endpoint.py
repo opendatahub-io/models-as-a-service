@@ -31,7 +31,7 @@ from governance_scenarios import (
     wait_for_catalog_denied,
 )
 from worker_tenant_fixtures import wait_for_only_accessible_subscription
-from multitenancy_helpers import wait_for_llmisvc_backend_ready
+from multitenancy_helpers import wait_for_llmisvc_backend_ready, wait_until
 from test_helper import (
     DISTINCT_MODEL_2_ID,
     DISTINCT_MODEL_2_REF,
@@ -1703,6 +1703,48 @@ class TestModelsEndpoint:
             _delete_sa(sa_name, namespace=ns)
             _wait_for_cr_absent("maassubscription", subscription_name, namespace=ns)
             _wait_for_cr_absent("maasauthpolicy", auth_policy_name, namespace=ns)
+
+    @pytest.mark.full_suite
+    def test_failed_subscription_header_403(self):
+        """
+        Test: The owner of a Failed subscription names it in the header.
+
+        Expected: HTTP 403 with error type permission_error and message
+        "subscription is not ready", not a server error.
+        """
+        ns = _ns()
+        subscription_name = "e2e-models-failed-sub"
+        sa_name = "e2e-models-failed-sub-sa"
+
+        try:
+            oc_token = _create_sa_token(sa_name, namespace=ns)
+            sa_user = _sa_to_user(sa_name, namespace=ns)
+
+            # The controller sets Failed when no model reference is valid.
+            _create_test_subscription(subscription_name, "nonexistent-model-models-failed", users=[sa_user])
+            _wait_for_maas_subscription_phase(subscription_name, expected_phase="Failed", namespace=ns)
+
+            def answer():
+                r = _get_models_with_gateway_retry(
+                    headers={
+                        "Authorization": f"Bearer {oc_token}",
+                        "x-maas-subscription": subscription_name,
+                    },
+                )
+                # The owner gets this answer until the maas-api informer cache has the
+                # subscription. Any other answer is final.
+                assert "access denied to requested subscription" not in r.text, r.text
+                return r.status_code, r.text
+
+            status, body = wait_until(answer, 90, f"maas-api did not find {subscription_name}")
+            assert status == 403, f"Expected 403 for a Failed subscription, got {status}: {body}"
+            assert json.loads(body) == {
+                "error": {"message": "subscription is not ready", "type": "permission_error"}
+            }, f"Unexpected error body: {body}"
+
+        finally:
+            _delete_governance_and_wait(subscriptions=[(subscription_name, ns)])
+            _delete_sa(sa_name, namespace=ns)
 
     def test_access_denied_to_subscription_403(self):
         """
