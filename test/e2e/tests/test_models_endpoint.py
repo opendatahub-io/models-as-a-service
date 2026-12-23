@@ -72,6 +72,7 @@ from test_helper import (
     _wait_for_maas_auth_policy_phase,
     _wait_for_maas_subscription_phase,
     _wait_for_subscription_discovery_ready,
+    _wait_for_subscription_inference_ready,
     _wait_for_subscription_trlp_status,
     _wait_for_model_ready,
     _wait_for_token_rate_limit_policy,
@@ -1961,15 +1962,17 @@ class TestModelsEndpoint:
             assert DISTINCT_MODEL_2_ID in model_ids2, f"Key2 should see {DISTINCT_MODEL_2_ID} from {sub2_name}"
             assert DISTINCT_MODEL_ID not in model_ids2, f"Key2 should NOT see {DISTINCT_MODEL_ID} from {sub1_name}"
 
-            # Inference is gated on enforced rate limits; discovery-ready allows Degraded.
+            # Inference is gated on accepted TRLPs; discovery-ready allows Degraded.
             for sub_name, model_ref in (
                 (sub1_name, DISTINCT_MODEL_REF),
                 (sub2_name, DISTINCT_MODEL_2_REF),
             ):
-                _wait_for_subscription_trlp_status(
-                    sub_name, namespace=maas_ns, model=model_ref, expected_ready=True,
+                _wait_for_subscription_inference_ready(
+                    sub_name,
+                    model_ref,
+                    namespace=maas_ns,
+                    model_namespace=MODEL_NAMESPACE,
                 )
-                _wait_for_maas_subscription_phase(sub_name, namespace=maas_ns)
 
             entry1 = next(model for model in models1 if model.get("id") == DISTINCT_MODEL_ID)
             entry2 = next(model for model in models2 if model.get("id") == DISTINCT_MODEL_2_ID)
