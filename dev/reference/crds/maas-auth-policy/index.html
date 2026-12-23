@@ -3142,6 +3142,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="MaaSAuthPolicyStatus">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#accessenforced-condition" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AccessEnforced condition
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3364,6 +3381,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="MaaSAuthPolicyStatus">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#accessenforced-condition" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AccessEnforced condition
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3572,6 +3606,63 @@
 </tr>
 </tbody>
 </table>
+<p><code>phase</code> returns to <code>Pending</code> when the policy engine stops reporting enforcement of the Gateway's current access policy. It also stays <code>Pending</code> while that policy opts out of controller management (<code>opendatahub.io/managed: "false"</code>), even if <code>AccessEnforced</code> is <code>True</code>.</p>
+<p>A non-default tenant using the default Gateway keeps its <code>Active</code> phase and reports the shared policy in <code>AccessEnforced</code>.</p>
+<p>When another tenant holds the claim on a dedicated Gateway, the <code>MaaSAuthPolicy</code> stays <code>Pending</code> with <code>Ready=Unknown</code> and <code>AccessEnforced=Unknown</code> (<code>ClaimedByAnotherTenant</code>). A claim transfer triggers reconciliation for both tenants.</p>
+<p>If <code>spec.targetRef.sectionName</code> restricts the Gateway's <code>AuthPolicy</code> to one listener, the <code>MaaSAuthPolicy</code> can stay <code>Active</code> while reporting <code>AccessEnforced=False</code> with reason <code>NotFound</code>. The policy covers only part of the Gateway. Reconciliation leaves the restriction in place when the managed fields already match. If those fields change, the controller can replace the entire spec and remove a manually added <code>sectionName</code>.</p>
+<p>With such a restriction, per-model <code>AuthPolicies</code> from an earlier release stay in place. While one of them belongs to a model that any <code>MaaSAuthPolicy</code> of the tenant references, all of the tenant's policies wait in <code>Pending</code>. Policies of a non-default tenant that uses the default Gateway stay <code>Active</code>. One that belongs to a model nobody references any more also stays until the restriction is removed, but does not affect the phase. Deleting a <code>MaaSAuthPolicy</code> still removes the per-model policies of its models, even if another <code>MaaSAuthPolicy</code> references them. If another tenant holds the claim on the Gateway, or the tenant itself is gone, the deletion keeps those that a <code>MaaSAuthPolicy</code> in any namespace still references.</p>
+<p>Deleting a <code>MaaSAuthPolicy</code> can wait while such a per-model <code>AuthPolicy</code> exists and the tenant does not hold the claim on its Gateway, for example after a move to a Gateway that does not exist yet. The <code>Ready</code> message then says what the deletion waits for.</p>
+<h3 id="accessenforced-condition">AccessEnforced condition</h3>
+<p>Every MaaSAuthPolicy of a tenant reports the policy engine's last observation of the same Gateway access policy. To verify access on a governed model, check that a request without credentials gets <code>401</code> and a request with a valid key but no grant gets <code>403</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Status</th>
+<th>Reason</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>True</code></td>
+<td><code>Enforced</code></td>
+<td>The policy is enforced at its current generation. An <code>AuthPolicy</code> attached to a route can still override it for that route</td>
+</tr>
+<tr>
+<td><code>Unknown</code></td>
+<td><code>EnforcementUnconfirmed</code></td>
+<td>The engine has no report for the current policy generation or has reported "not enforced yet" for less than 2 minutes. A tenant that gains the Gateway claim after skipping a policy write also reports this until its next reconciliation, and so do tenants that request the same Gateway while none of them holds the claim, and a <code>MaaSAuthPolicy</code> whose deletion waits for the claim</td>
+</tr>
+<tr>
+<td><code>Unknown</code></td>
+<td><code>GetFailed</code></td>
+<td>The controller could not read the policy, resolve the tenant's Gateway or verify its claim. The message gives the error</td>
+</tr>
+<tr>
+<td><code>Unknown</code></td>
+<td><code>ClaimedByAnotherTenant</code></td>
+<td>Another tenant has claimed the Gateway, so the state of its access policy says nothing about this tenant</td>
+</tr>
+<tr>
+<td><code>False</code></td>
+<td><code>NotEnforced</code></td>
+<td>The policy has not been enforced for 2 minutes, or the policy engine gave another reason, which the message repeats. Normal until the first model is published</td>
+</tr>
+<tr>
+<td><code>False</code></td>
+<td><code>NotAccepted</code></td>
+<td>The policy engine rejected the policy, or something it needs is not installed</td>
+</tr>
+<tr>
+<td><code>False</code></td>
+<td><code>NotFound</code></td>
+<td>The Gateway has no access policy, or the policy does not apply to the whole Gateway</td>
+</tr>
+</tbody>
+</table>
+<p>The controller does not probe the authorization service. During an outage or recovery the condition can retain its last value until the policy engine evaluates the policy again. Downgrading to a controller that predates this condition leaves its last value in place.</p>
+<p>The Gateway policy generation covers only changes already written to that policy. MaaS API evaluates <code>subjects</code> separately, so editing them leaves that generation unchanged. A removed user can keep access until the cached answer expires (60 seconds by default, see <a href="../../../configuration-and-management/authorino-caching/">Authorino caching</a>).</p>
+<p>The two-minute timer starts at the policy engine's <code>Enforced</code> transition time when it reports "not enforced yet". A missing enforcement report or a report for an older generation stays <code>Unknown</code> indefinitely. If this persists, check that the policy engine is running.</p>
 <h2 id="authpolicyrefstatus">AuthPolicyRefStatus</h2>
 <p>Reports the status of each underlying Kuadrant AuthPolicy created by this MaaSAuthPolicy.</p>
 <table>
@@ -3677,7 +3768,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="October 14, 2026 15:15:11 UTC">October 14, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 23, 2026 13:50:47 UTC">December 23, 2026</span>
   </span>
 
     
