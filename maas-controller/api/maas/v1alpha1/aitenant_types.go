@@ -39,6 +39,7 @@ const (
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=ait
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.dataPlane) || oldSelf.status.dataPlane.mode != 'Praxis' || (has(self.status) && has(self.status.dataPlane) && self.status.dataPlane.mode == 'Praxis')",message="Praxis is final",fieldPath=".status.dataPlane.mode",reason="FieldValueForbidden"
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 41",message="AITenant name must be at most 41 characters (required for per-tenant resource naming with 63-character Kubernetes limit)"
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')",message="AITenant name must be a valid DNS-1123 label (lowercase alphanumeric and hyphens, starting and ending with alphanumeric)"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`,description="Ready"
@@ -191,6 +192,14 @@ type AITenantStatus struct {
 	// down; maas-controller never sets it and preserves it on status updates.
 	// +optional
 	ConsumerPortal *AITenantConsumerPortalStatus `json:"consumerPortal,omitempty"`
+
+	// DataPlane records which data plane routes the tenant's inference requests.
+	// It is reserved for ai-gateway-controller; maas-controller never sets it and
+	// preserves it on status updates. An absent object is unknown, not a mode:
+	// none was reported yet, or the status was lost. It is no reason to detach a
+	// route or to restore a detached one.
+	// +optional
+	DataPlane *AITenantDataPlaneStatus `json:"dataPlane,omitempty"`
 }
 
 // AITenantConsumerPortalStatus is the observed consumer portal endpoint. It is
@@ -212,6 +221,76 @@ type AITenantConsumerPortalStatus struct {
 	// +required
 	// +kubebuilder:validation:Enum=OIDC;OpenShift
 	AuthMode string `json:"authMode"`
+}
+
+// AITenantDataPlaneMode names the data plane that routes a tenant's inference
+// requests.
+// +kubebuilder:validation:Enum=EnvoyExtProc;Praxis
+type AITenantDataPlaneMode string
+
+const (
+	// AITenantDataPlaneModeEnvoyExtProc is the mode of a tenant that is not
+	// delegated to standalone Praxis. The Gateway's Envoy routes each request
+	// through the HTTPRoute of its model and calls external processors for the
+	// payload, either praxis-extproc or the legacy payload processor. Route
+	// owners manage their inference routes on the Gateway.
+	//
+	// It is informational. It does not confirm that an upgrade to standalone
+	// Praxis has not started, and is no reason to attach a route again that was
+	// detached for AITenantDataPlaneModePraxis.
+	//
+	// It has to be written. A schema default would also report it for a
+	// delegated tenant whose status was lost.
+	AITenantDataPlaneModeEnvoyExtProc AITenantDataPlaneMode = "EnvoyExtProc"
+
+	// AITenantDataPlaneModePraxis delegates routing to standalone Praxis. Route
+	// owners detach their managed inference routes from the Gateway on this value.
+	// Gateway replicas can still be serving those routes while it is set. It is
+	// final: the API server rejects a status that changes or removes it.
+	AITenantDataPlaneModePraxis AITenantDataPlaneMode = "Praxis"
+)
+
+// AITenantDataPlaneStatus is a routing decision and what it was made for. The
+// decision holds only while observedGeneration and observedGateway match the
+// live tenant and Gateway, and GatewayClaimed is True for that generation.
+type AITenantDataPlaneStatus struct {
+	// Mode is the data plane that routes inference requests.
+	// +required
+	Mode AITenantDataPlaneMode `json:"mode"`
+
+	// ObservedGeneration is the AITenant generation the mode was decided for.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	ObservedGeneration int64 `json:"observedGeneration"`
+
+	// ObservedGateway is the tenant Gateway the mode was decided for, not the
+	// address of the data plane. The generation does not show every change: the
+	// Gateway namespace is controller configuration, and a Gateway can be
+	// recreated under the same name.
+	// +required
+	ObservedGateway AITenantObservedGateway `json:"observedGateway"`
+}
+
+// AITenantObservedGateway identifies one Gateway object. A Gateway recreated
+// under the same name has another UID.
+type AITenantObservedGateway struct {
+	// Namespace of the Gateway.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace"`
+
+	// Name of the Gateway.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+
+	// UID of the Gateway.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	UID string `json:"uid"`
 }
 
 // +kubebuilder:object:root=true

@@ -383,6 +383,58 @@ spec:
                 - authMode
                 - url
                 type: object
+              dataPlane:
+                description: |-
+                  DataPlane records which data plane routes the tenant's inference requests.
+                  It is reserved for ai-gateway-controller; maas-controller never sets it and
+                  preserves it on status updates. An absent object is unknown, not a mode:
+                  none was reported yet, or the status was lost. It is no reason to detach a
+                  route or to restore a detached one.
+                properties:
+                  mode:
+                    description: Mode is the data plane that routes inference requests.
+                    enum:
+                    - EnvoyExtProc
+                    - Praxis
+                    type: string
+                  observedGateway:
+                    description: |-
+                      ObservedGateway is the tenant Gateway the mode was decided for, not the
+                      address of the data plane. The generation does not show every change: the
+                      Gateway namespace is controller configuration, and a Gateway can be
+                      recreated under the same name.
+                    properties:
+                      name:
+                        description: Name of the Gateway.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: Namespace of the Gateway.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                      uid:
+                        description: UID of the Gateway.
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    - uid
+                    type: object
+                  observedGeneration:
+                    description: ObservedGeneration is the AITenant generation the
+                      mode was decided for.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                required:
+                - mode
+                - observedGateway
+                - observedGeneration
+                type: object
               gatewayRef:
                 description: |-
                   GatewayRef is the Gateway this tenant asks for. It may not exist, or
@@ -414,6 +466,12 @@ spec:
             type: object
         type: object
         x-kubernetes-validations:
+        - fieldPath: .status.dataPlane.mode
+          message: Praxis is final
+          reason: FieldValueForbidden
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.dataPlane) || oldSelf.status.dataPlane.mode
+            != ''Praxis'' || (has(self.status) && has(self.status.dataPlane) && self.status.dataPlane.mode
+            == ''Praxis'')'
         - message: AITenant name must be at most 41 characters (required for per-tenant
             resource naming with 63-character Kubernetes limit)
           rule: self.metadata.name.size() <= 41

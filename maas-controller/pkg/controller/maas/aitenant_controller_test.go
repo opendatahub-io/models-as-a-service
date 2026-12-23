@@ -496,37 +496,34 @@ func TestAITenantReconcile_StatusUpdateRetriesOnConflict(t *testing.T) {
 	key := types.NamespacedName{Name: aitenant.Name, Namespace: aitenant.Namespace}
 	gateway := existingAITenantGateway("team-a")
 
+	const concurrentCondition = "ConsumerPortalProxyReady"
 	raced := false
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&maasv1alpha1.AITenant{}).
 		WithObjects(aitenant, gateway).
 		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 				if subResourceName != "status" {
-					return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
 				}
 				if at, ok := obj.(*maasv1alpha1.AITenant); ok && at.Name == key.Name && !raced {
 					raced = true
 					// Simulate a concurrent writer on the AITenant (e.g. the
-					// ai-gateway-controller) winning the race: bump the stored
-					// object's resourceVersion so the reconciler's stale-copy
-					// status update conflicts, exactly like a production 409.
+					// ai-gateway-controller) winning the race with a condition
+					// of its own, which the reconciler's stale copy lacks.
 					live := &maasv1alpha1.AITenant{}
 					if err := c.Get(ctx, key, live); err != nil {
 						return err
 					}
-					annotations := live.GetAnnotations()
-					if annotations == nil {
-						annotations = map[string]string{}
-					}
-					annotations["test.opendatahub.io/concurrent-writer"] = "true"
-					live.SetAnnotations(annotations)
-					if err := c.Update(ctx, live); err != nil {
+					apimeta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+						Type: concurrentCondition, Status: metav1.ConditionTrue, Reason: "Available",
+					})
+					if err := c.Status().Update(ctx, live); err != nil {
 						return err
 					}
 				}
-				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
 			},
 		}).
 		Build()
@@ -551,7 +548,7 @@ func TestAITenantReconcile_StatusUpdateRetriesOnConflict(t *testing.T) {
 	g.Expect(ready.Reason).To(Equal("Reconciled"))
 	// The retry re-reads the live object, so the concurrent writer's change
 	// must survive the status update.
-	g.Expect(updated.Annotations).To(HaveKeyWithValue("test.opendatahub.io/concurrent-writer", "true"))
+	g.Expect(apimeta.IsStatusConditionTrue(updated.Status.Conditions, concurrentCondition)).To(BeTrue())
 }
 func TestAITenantReconcile_DefaultTenantCreatesConfigBeforeGatewayReady(t *testing.T) {
 	g := NewWithT(t)
@@ -5067,7 +5064,7 @@ func TestReleaseTenantNamespaceRemovesGatewayLabels(t *testing.T) {
 }
 
 // status.consumerPortal is written by ai-gateway-controller. maas-controller's
-// whole-status update must keep the live value, not write back the copy read
+// status update must keep the live value, not write back the copy read
 // at the start of its reconcile (absent, older than the latest write, or still
 // holding a portal that has since been torn down).
 func TestUpdateAITenantStatus_PreservesConsumerPortal(t *testing.T) {
@@ -5125,4 +5122,73 @@ func TestUpdateAITenantStatus_PreservesConsumerPortal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// status.dataPlane and status.consumerPortal belong to ai-gateway-controller.
+// The write must not carry them at all: a value this reconcile read earlier can
+// be older than the live one.
+func TestUpdateAITenantStatus_WritesOnlyOwnedFields(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+
+	// given a tenant with both foreign fields set
+	s := aitenantTestScheme(t)
+	live := &maasv1alpha1.AITenant{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace, Generation: 2},
+		Status: maasv1alpha1.AITenantStatus{
+			Phase:          "Pending",
+			ConsumerPortal: &maasv1alpha1.AITenantConsumerPortalStatus{URL: "https://maas.apps.example.com/maas-portal/", AuthMode: "OpenShift"},
+			DataPlane: &maasv1alpha1.AITenantDataPlaneStatus{
+				Mode:               maasv1alpha1.AITenantDataPlaneModePraxis,
+				ObservedGeneration: 2,
+				ObservedGateway:    maasv1alpha1.AITenantObservedGateway{Namespace: "openshift-ingress", Name: "team-a", UID: "gw-uid"},
+			},
+		},
+	}
+	var patches []string
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&maasv1alpha1.AITenant{}).
+		WithObjects(live).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				data, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				patches = append(patches, string(data))
+				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+	r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl}
+
+	// and a reconcile that read the tenant before either field was written
+	var inReconcile maasv1alpha1.AITenant
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(live), &inReconcile)).To(Succeed())
+	inReconcile.Status.ConsumerPortal = nil
+	inReconcile.Status.DataPlane = nil
+	snapshot := inReconcile.Status.DeepCopy()
+
+	// when it writes every field maas-controller owns
+	inReconcile.Status.TenantNamespace = "ai-tenant-team-a"
+	inReconcile.Status.GatewayRef = maasv1alpha1.TenantGatewayRef{Namespace: "openshift-ingress", Name: "team-a"}
+	setAITenantPhase(&inReconcile, "Active", "Reconciled", "done")
+	g.Expect(r.updateAITenantStatus(ctx, &inReconcile, snapshot)).To(Succeed())
+
+	// then its own fields are stored and the foreign ones are untouched
+	var got maasv1alpha1.AITenant
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(live), &got)).To(Succeed())
+	g.Expect(got.Status.Phase).To(Equal("Active"))
+	g.Expect(got.Status.TenantNamespace).To(Equal("ai-tenant-team-a"))
+	g.Expect(got.Status.GatewayRef).To(Equal(inReconcile.Status.GatewayRef))
+	g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, maasv1alpha1.AITenantConditionReady)).To(BeTrue())
+	g.Expect(got.Status.ConsumerPortal).To(Equal(live.Status.ConsumerPortal))
+	g.Expect(got.Status.DataPlane).To(Equal(live.Status.DataPlane))
+
+	// and the request did not mention them, and holds the lock the replaced
+	// conditions list needs
+	g.Expect(patches).To(HaveLen(1))
+	g.Expect(patches[0]).NotTo(Or(ContainSubstring("consumerPortal"), ContainSubstring("dataPlane")))
+	g.Expect(patches[0]).To(ContainSubstring(`"resourceVersion":"`))
 }

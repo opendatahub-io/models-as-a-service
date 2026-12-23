@@ -2127,7 +2127,7 @@ func setGatewayClaimUnchecked(aitenant *maasv1alpha1.AITenant) {
 // aitenantOwnedConditionTypes are the condition types this controller owns
 // on the AITenant status. Other condition types are owned by other
 // controllers (for example the consumer portal's ConsumerPortalProxyReady, written by
-// ai-gateway-controller) and must survive this controller's full-status
+// ai-gateway-controller) and must survive this controller's status
 // writes: per-condition ownership is the contract that allows more than one
 // writer on the AITenant status subresource.
 var aitenantOwnedConditionTypes = map[string]struct{}{ //nolint:gochecknoglobals // Constant set.
@@ -2140,7 +2140,7 @@ var aitenantOwnedConditionTypes = map[string]struct{}{ //nolint:gochecknoglobals
 
 // mergeAITenantConditions keeps this controller's own condition types from
 // desired (its fresh values) and every other type from live (whoever wrote it
-// last), so a full-status write cannot clobber a foreign condition — not even
+// last), so a status write cannot clobber a foreign condition — not even
 // a stale copy of one carried in desired from an older cached read.
 func mergeAITenantConditions(desired, live []metav1.Condition) []metav1.Condition {
 	merged := make([]metav1.Condition, 0, len(desired)+len(live))
@@ -2171,7 +2171,7 @@ func (r *AITenantReconciler) updateAITenantStatus(ctx context.Context, aitenant 
 	if equality.Semantic.DeepEqual(*statusSnapshot, aitenant.Status) {
 		return nil
 	}
-	desired := aitenant.Status.DeepCopy()
+	desired := &aitenant.Status
 	return retry.OnError(retry.DefaultBackoff, apierrors.IsConflict, func() error {
 		// Read through the APIReader: after a conflict the informer cache can
 		// still serve the stale resourceVersion that just lost the race, which
@@ -2180,14 +2180,18 @@ func (r *AITenantReconciler) updateAITenantStatus(ctx context.Context, aitenant 
 		if err := r.get(ctx, client.ObjectKeyFromObject(aitenant), live); err != nil {
 			return err
 		}
-		liveConditions := live.Status.Conditions
-		// status.consumerPortal belongs to ai-gateway-controller: keep the
-		// live value instead of writing back the copy read at the start of
-		// this reconcile, which may predate its latest write.
-		desired.ConsumerPortal = live.Status.ConsumerPortal.DeepCopy()
-		live.Status = *desired
-		live.Status.Conditions = mergeAITenantConditions(desired.Conditions, liveConditions)
-		if err := r.Status().Update(ctx, live); err != nil {
+		base := live.DeepCopy()
+		// Only the fields this controller owns. consumerPortal and dataPlane
+		// belong to ai-gateway-controller, and the copies read at the start of
+		// this reconcile may predate its latest write.
+		live.Status.Phase = desired.Phase
+		live.Status.TenantNamespace = desired.TenantNamespace
+		live.Status.GatewayRef = desired.GatewayRef
+		live.Status.Conditions = mergeAITenantConditions(desired.Conditions, live.Status.Conditions)
+		// A patch leaves out what did not change, including status fields this
+		// build does not know. A merge patch replaces the whole conditions list,
+		// so it needs the lock to not revert another writer's condition.
+		if err := r.Status().Patch(ctx, live, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
 		// Keep the in-memory object's resourceVersion fresh so later patches

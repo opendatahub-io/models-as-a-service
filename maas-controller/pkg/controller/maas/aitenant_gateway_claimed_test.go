@@ -361,7 +361,7 @@ func TestAITenantReconcile_GatewayClaimed(t *testing.T) {
 			stored, ok := r.Client.(client.WithWatch)
 			g.Expect(ok).To(BeTrue())
 			r.Client = interceptor.NewClient(stored, interceptor.Funcs{
-				SubResourceUpdate: func(ctx context.Context, cl client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				SubResourcePatch: func(ctx context.Context, cl client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 					written, ok := obj.(*maasv1alpha1.AITenant)
 					g.Expect(ok).To(BeTrue())
 					if apimeta.IsStatusConditionTrue(written.Status.Conditions, maasv1alpha1.AITenantConditionGatewayClaimed) {
@@ -369,7 +369,7 @@ func TestAITenantReconcile_GatewayClaimed(t *testing.T) {
 						g.Expect(stored.Get(ctx, client.ObjectKey{Namespace: written.Namespace, Name: gatewayClaimName(written.Status.GatewayRef)}, &claim)).To(Succeed())
 						g.Expect(isClaimOwnedByAITenant(&claim, written)).To(BeTrue())
 					}
-					return cl.SubResource(subResource).Update(ctx, obj, opts...)
+					return cl.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 				},
 			})
 
