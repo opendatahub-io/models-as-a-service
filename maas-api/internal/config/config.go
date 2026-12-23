@@ -77,10 +77,8 @@ type Config struct {
 	// Default: 30 days. Minimum: 1 day.
 	APIKeyMaxExpirationDays int
 
-	// AccessCheckTimeoutSeconds bounds the total duration of model access validation.
-	// This limits the staleness window between when access is checked and when the
-	// response reaches the client. Models whose probes don't complete within this
-	// window are excluded (fail-closed). Default: 15 seconds. Minimum: 1 second.
+	// AccessCheckTimeoutSeconds bounds the gateway service lookup at startup.
+	// Default: 15 seconds. Minimum: 1 second.
 	AccessCheckTimeoutSeconds int
 
 	// SARCacheMaxSize is the maximum number of entries in the SAR admin-check cache.
@@ -108,8 +106,8 @@ type Config struct {
 	// Populated by OpenShift service-ca via the maas-api-metrics Service annotation.
 	MetricsCertDir string
 
-	// DiscoveryEnableHTTP2 enables HTTP/2 ALPN negotiation on the TLS client used
-	// by model discovery probes. Default: false (HTTP/1.1 only).
+	// DiscoveryEnableHTTP2 configures HTTP/2 on the model manager's TLS client.
+	// Listing models uses cached resources and makes no HTTP requests to backends.
 	DiscoveryEnableHTTP2 bool
 
 	// LokiReadEndpoint is the base URL of the upstream Loki read API that

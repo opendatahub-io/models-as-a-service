@@ -396,7 +396,7 @@ A: API key mint and subscription selection use a deterministic order when priori
 
 **Q: What's the difference between my OpenShift/OIDC token and an API key?**
 
-A: Your **OpenShift/OIDC token** is your identity token from authentication. An **API key** is a long-lived credential created via `POST /v1/api-keys` and stored as a hash in PostgreSQL. The API passes your `Authorization` header as-is to each model endpoint, so use whichever credential type the model route accepts. In the current interim OIDC rollout, use the OIDC token to mint an API key first, then use that key for `/v1/models` and inference.
+A: Your **OpenShift or OIDC token** identifies you to MaaS. Use it to create an **API key** with `POST /v1/api-keys`. MaaS stores a hash of the key and binds it to one subscription. You can [list models](../configuration-and-management/model-listing-flow.md#subscription-filtering-and-aggregation) with either credential. Use the API key for inference.
 
 ---
 

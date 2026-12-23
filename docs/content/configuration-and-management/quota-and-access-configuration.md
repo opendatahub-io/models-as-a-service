@@ -55,11 +55,10 @@ spec:
 EOF
 ```
 
-Verify the controller has reconciled and set the endpoint:
+Inspect the conditions on the new MaaSModelRef. The model can remain pending until you configure its access policy and subscription in the next steps.
 
 ```bash
-kubectl get maasmodelref -n ${MODEL_NS}
-# Check status.endpoint and status.phase
+kubectl describe maasmodelref "${MODEL_NAME}-ref" -n "${MODEL_NS}"
 ```
 
 ### 2. Grant Access (MaaSAuthPolicy)
@@ -316,13 +315,11 @@ When a user belongs to multiple groups that each have a subscription, the access
 
 ### Model not appearing in GET /v1/models
 
-**Cause:** MaaSModelRef missing, not reconciled, or access probe failed.
+The [model list](model-listing-flow.md) includes ready models covered by the caller's subscription and access policy. Check each of these resources.
 
-**Fix:**
-
-- Verify MaaSModelRef exists in the model namespace (e.g. `llm`) and has `status.phase: Ready`
-- Check MaaSAuthPolicy in `models-as-a-service` includes the user's groups and references the MaaSModelRef with correct `name` (e.g. `${MODEL_NAME}-ref`) and `namespace`
-- Ensure MaaSSubscription in `models-as-a-service` exists for the model and user's groups
+- Verify that the MaaSModelRef exists in the model namespace and reports `Ready=True` in `status.conditions`. Check `RuntimeReady` and `GovernanceAttached` if it is still pending.
+- Check that a MaaSAuthPolicy grants access to the caller or one of their groups and references the MaaSModelRef by name and namespace.
+- Check that the selected MaaSSubscription includes the same MaaSModelRef. If the caller uses an API key, check the subscription bound to that key.
 
 ### Token rate limits not enforced (no 429 errors)
 

@@ -97,7 +97,7 @@ func (h *ModelsHandler) selectSubscriptionsForListing(
 		return nil, true
 	}
 
-	// API key authentication - filter by the subscription bound to the key
+	// An API key or an explicit subscription header selects one subscription.
 	if h.subscriptionSelector != nil {
 		//nolint:unqueryvet,nolintlint // Select is a method, not a SQL query
 		result, err := h.subscriptionSelector.Select(userContext.Groups, userContext.Username, requestedSubscription, "")
@@ -258,8 +258,7 @@ func (h *ModelsHandler) getUserContextIfNeeded(c *gin.Context) (*token.UserConte
 }
 
 // aggregateModelsFromSubscriptions filters and aggregates models across multiple subscriptions.
-// When multiple subscriptions reference the same models, they are probed concurrently to avoid
-// sequential timeout accumulation.
+// It filters each subscription concurrently and merges duplicate model entries.
 func (h *ModelsHandler) aggregateModelsFromSubscriptions(
 	c *gin.Context,
 	list []models.Model,
@@ -272,7 +271,6 @@ func (h *ModelsHandler) aggregateModelsFromSubscriptions(
 		ownedBy string
 	}
 
-	// Use a channel and goroutines to probe subscriptions in parallel
 	type probeResult struct {
 		subscription *subscription.SelectResponse
 		models       []models.Model
@@ -287,7 +285,7 @@ func (h *ModelsHandler) aggregateModelsFromSubscriptions(
 
 	for _, sub := range subscriptionsToUse {
 		go func(sub *subscription.SelectResponse) {
-			// Limit concurrent probes to prevent resource exhaustion
+			// Bound concurrent filtering across subscriptions.
 			select {
 			case probeSem <- struct{}{}:
 				defer func() { <-probeSem }()
@@ -317,7 +315,7 @@ func (h *ModelsHandler) aggregateModelsFromSubscriptions(
 		}(sub)
 	}
 
-	// Collect results from all subscription probes
+	// Collect the filtered models from each subscription.
 	modelsByKey := make(map[modelKey]*models.Model)
 	for range subscriptionsToUse {
 		result := <-resultChan
