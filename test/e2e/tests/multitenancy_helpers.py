@@ -903,14 +903,6 @@ def wait_for_llmisvc_backend_ready(
         raise AssertionError(f"{exc}\nBackend readiness snapshot: {diagnostics}") from None
 
 
-def _gateway_http_routes(status: dict, gateway_name: str, gateway_namespace: str) -> list[dict]:
-    routes = []
-    for gateway in (status.get("router") or {}).get("gateways") or []:
-        if gateway.get("name") == gateway_name and gateway.get("namespace") == gateway_namespace:
-            routes.extend(gateway.get("httpRoutes") or [])
-    return routes
-
-
 def _llmisvc_readiness_diagnostics(
     name: str,
     namespace: str,
@@ -918,7 +910,7 @@ def _llmisvc_readiness_diagnostics(
     gateway_namespace: str,
     deployment_name: str,
 ) -> str:
-    """Capture route, Gateway, namespace, and workload state for readiness failures."""
+    """Capture KServe, Gateway, namespace, and workload state for readiness failures."""
 
     def _get(kind: str, resource_name: str, resource_namespace: Optional[str]) -> Optional[dict]:
         try:
@@ -932,19 +924,6 @@ def _llmisvc_readiness_diagnostics(
     deployment = _get("deployment", deployment_name, namespace) or {}
 
     llmisvc_status = llmisvc.get("status") or {}
-    routes = {}
-    for ref in _gateway_http_routes(llmisvc_status, gateway_name, gateway_namespace):
-        route_name = ref.get("name")
-        if not route_name:
-            continue
-        route_namespace = ref.get("namespace") or namespace
-        route = _get("httproute", route_name, route_namespace) or {"diagnosticError": "HTTPRoute not found"}
-        routes[f"{route_namespace}/{route_name}"] = {
-            "parentRefs": (route.get("spec") or {}).get("parentRefs"),
-            "parents": (route.get("status") or {}).get("parents"),
-            "diagnosticError": route.get("diagnosticError"),
-        }
-
     gateway_status = gateway.get("status") or {}
     snapshot = {
         "llminferenceservice": {
@@ -953,7 +932,6 @@ def _llmisvc_readiness_diagnostics(
             "workloads": llmisvc_status.get("workloads"),
             "diagnosticError": llmisvc.get("diagnosticError"),
         },
-        "httpRoutes": routes,
         "gateway": {
             "listeners": (gateway.get("spec") or {}).get("listeners"),
             "conditions": gateway_status.get("conditions"),
@@ -989,10 +967,17 @@ def wait_for_llmisvc_route_ready(
         # KServe can list a Gateway even when it rejects the route. Check Ready in the same snapshot.
         conditions = status.get("conditions") or []
         ready = next((c for c in conditions if c.get("type") == "Ready"), {})
-        assert ready.get("status") == "True", f"Ready: {ready.get('status')} {ready.get('reason')}"
-        assert _gateway_http_routes(status, gateway_name, gateway_namespace), (
-            f"no matching route in status.router.gateways: {status.get('router')}"
+        assert ready, "Ready condition missing"
+        assert ready.get("status") == "True", (
+            f"Ready: {ready.get('status')} {ready.get('reason', '')} {ready.get('message', '')}".rstrip()
         )
+        gateways = (status.get("router") or {}).get("gateways") or []
+        assert any(
+            gateway.get("name") == gateway_name
+            and gateway.get("namespace") == gateway_namespace
+            and gateway.get("httpRoutes")
+            for gateway in gateways
+        ), f"no matching route in status.router.gateways: {gateways}"
         return model
 
     what = f"LLMInferenceService {namespace}/{name} routed by Gateway {gateway_namespace}/{gateway_name}"
