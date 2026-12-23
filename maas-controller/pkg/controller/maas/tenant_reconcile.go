@@ -18,6 +18,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -186,10 +187,6 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
-	// The Batch API routes get their creation limit whatever the state of the platform
-	// workloads, so this runs before the platform reconcile can return early.
-	batchLimitWarning := r.ensureBatchCreationLimits(ctx, log, &tenant, platformContext.GatewayRef, mcfg)
-
 	// Run platform reconciliation
 	storedIPP := storedIPPResponseModesCondition(&tenant)
 	runRes, result, usageLogsStatusPersisted, err := r.reconcilePlatform(
@@ -212,7 +209,7 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	preserveUsageLogsSteadyState(&tenant, storedUsageLogs)
 
 	// Aggregate all warnings and set Degraded condition once
-	r.aggregateWarningsAndSetDegraded(&tenant, prereqReport, runRes, usageLogsWarning, batchLimitWarning)
+	r.aggregateWarningsAndSetDegraded(&tenant, prereqReport, runRes, usageLogsWarning)
 
 	// Cleanup legacy resources
 	r.attemptLegacyCleanup(ctx, log)
@@ -499,8 +496,22 @@ func (r *TenantReconciler) reconcilePlatform(
 
 	if err := r.ensureGatewayManagementAuth(ctx, log, tenant); err != nil {
 		log.Error(err, "failed to ensure gateway management auth, will retry")
-		res := ctrl.Result{RequeueAfter: 45 * time.Second}
-		return nil, &res, false, nil
+		res := requeueNoLaterThan(ctrl.Result{RequeueAfter: 45 * time.Second}, runRes.RetryAfter)
+		var reason string
+		switch {
+		case errors.Is(err, errGatewayClaimedByOther):
+			reason = reasonClaimedByAnotherTenant
+		case errors.Is(err, errGatewayContested):
+			reason = gatewayClaimPendingReason
+		default:
+			return nil, &res, false, nil
+		}
+		// A refused write also invalidates a previous Ready=True.
+		if err := r.patchStatus(ctx, tenant, "Pending", metav1.ConditionFalse, reason, err.Error()); err != nil {
+			return nil, nil, false, err
+		}
+		r.recordIPPResponseModesTransition(tenant, storedIPP)
+		return nil, &res, true, nil
 	}
 
 	if runRes.DeploymentPending {
@@ -530,14 +541,12 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 	prereqReport tenantreconcile.PrerequisiteReport,
 	runRes *tenantreconcile.RunResult,
 	usageLogsWarning string,
-	batchLimitWarning string,
 ) {
 	var allWarnings []string
 	hasPrereqWarnings := len(prereqReport.Warnings) > 0
 	hasPlatformWarnings := runRes != nil && len(runRes.Warnings) > 0
 	hasKuadrantWarning := runRes != nil && runRes.KuadrantDetectionWarning != ""
 	hasUsageLogsWarning := usageLogsWarning != ""
-	hasBatchLimitWarning := batchLimitWarning != ""
 
 	if hasPrereqWarnings {
 		allWarnings = append(allWarnings, prereqReport.Warnings...)
@@ -550,9 +559,6 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 	}
 	if hasUsageLogsWarning {
 		allWarnings = append(allWarnings, usageLogsWarning)
-	}
-	if hasBatchLimitWarning {
-		allWarnings = append(allWarnings, batchLimitWarning)
 	}
 
 	if len(allWarnings) > 0 {
@@ -569,9 +575,6 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 		if hasUsageLogsWarning {
 			warningKinds++
 		}
-		if hasBatchLimitWarning {
-			warningKinds++
-		}
 
 		var reason string
 		switch {
@@ -583,10 +586,8 @@ func (r *TenantReconciler) aggregateWarningsAndSetDegraded(
 			reason = "InvalidReplicaAnnotation"
 		case hasKuadrantWarning:
 			reason = "KuadrantDetectionUnverified"
-		case hasUsageLogsWarning:
-			reason = "UsageLoggingNotProvided"
 		default:
-			reason = "BatchCreationLimitNotApplied"
+			reason = "UsageLoggingNotProvided"
 		}
 		setTenantCondition(tenant, tenantreconcile.ConditionTypeDegraded, metav1.ConditionTrue,
 			reason, strings.Join(allWarnings, "; "))
@@ -1060,7 +1061,7 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 		return err
 	}
 
-	return r.deleteBatchCreationLimits(ctx, log, tenant, nil)
+	return nil
 }
 
 // cleanupMaaSSubscriptions deletes all MaaSSubscription CRs in the tenant namespace.
@@ -1129,6 +1130,8 @@ func (r *TenantReconciler) ensureGatewayManagementAuth(ctx context.Context, log 
 
 	authR := &MaaSAuthPolicyReconciler{
 		Client:                          r.Client,
+		apiReader:                       r.APIReader,
+		AITenantNamespace:               r.AITenantNamespace,
 		Scheme:                          r.Scheme,
 		InfraNamespace:                  r.appNamespaceForTenant(),
 		TenantNamespace:                 r.TenantNamespace,

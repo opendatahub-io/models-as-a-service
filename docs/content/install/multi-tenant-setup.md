@@ -289,7 +289,61 @@ EOF
     MaaSAuthPolicy and MaaSSubscription must be created in a namespace that contains a `MaasTenantConfig` CR. The admission webhook rejects them otherwise.
 
 !!! tip "Explicit tenantRef override"
-    Setting `spec.tenantRef` explicitly is an advanced override that bypasses auto-resolution. Use it only when the HTTPRoute's gateway does not match the intended tenant. See [MaaSModelRef CRD Reference](../reference/crds/maas-model-ref.md#multi-tenant-models) for details.
+    Setting `spec.tenantRef` explicitly is an advanced override that bypasses auto-resolution. Use it only when the HTTPRoute's gateway does not match the intended tenant, or for a model on several tenant Gateways, such as a [shared external model](#external-models). See [MaaSModelRef CRD Reference](../reference/crds/maas-model-ref.md#multi-tenant-models) for details.
+
+### External models
+
+An ExternalModel reaches a tenant Gateway in one of two ways:
+
+- **In the tenant namespace**, the tenant's Gateway serves it. No extra field is needed.
+- **In any other namespace**, set `spec.gatewayRefs` to the tenant's Gateway and label the namespace as above. Without `spec.gatewayRefs`, a model in a namespace that belongs to no tenant is served by the default tenant instead.
+
+In both cases, create the ExternalProvider and its Secret in the ExternalModel's namespace: [External Model Setup](external-model-setup.md) shows the steps with `llm`. To use a provider from another namespace instead, see [Providers in another namespace](../reference/crds/external-model.md#providers-in-another-namespace). Then create the MaaSModelRef, also in the ExternalModel's namespace, and the MaaSAuthPolicy and MaaSSubscription as above, with `kind: ExternalModel` and the ExternalModel's name in `spec.modelRef`.
+
+```bash
+cat <<EOF | oc apply -f -
+apiVersion: inference.opendatahub.io/v1alpha1
+kind: ExternalModel
+metadata:
+  name: gpt-4o
+  namespace: ${MODEL_NS}
+spec:
+  gatewayRefs:
+  - name: ${TENANT_NAME}
+    namespace: ${GATEWAY_NAMESPACE}
+  externalProviderRefs:
+  - ref:
+      name: openai
+    targetModel: gpt-4o
+    apiFormat: openai-chat
+    path: /v1/chat/completions
+EOF
+
+# One line per spec.gatewayRefs entry: Gateway, Ready status and reason
+oc get externalmodels.inference.opendatahub.io gpt-4o -n "${MODEL_NS}" \
+  -o jsonpath='{range .status.gateways[*]}{.namespace}/{.name}{"\t"}{.conditions[?(@.type=="Ready")].status}{"\t"}{.conditions[?(@.type=="Ready")].reason}{"\n"}{end}'
+```
+
+To share one model between tenants, list each tenant's Gateway in `spec.gatewayRefs` and label the namespace for each of them. Then create one MaaSModelRef per tenant with `spec.tenantRef`, each in the ExternalModel's namespace; without `spec.tenantRef`, a MaaSModelRef for a model on several Gateways fails as ambiguous.
+
+```bash
+cat <<EOF | oc apply -f -
+apiVersion: maas.opendatahub.io/v1alpha1
+kind: MaaSModelRef
+metadata:
+  name: gpt-4o-${TENANT_NAME}
+  namespace: ${MODEL_NS}
+spec:
+  modelRef:
+    kind: ExternalModel
+    name: gpt-4o
+  tenantRef: ${TENANT_NAME}
+EOF
+```
+
+In each tenant namespace, point the MaaSAuthPolicy and MaaSSubscription at that tenant's MaaSModelRef.
+
+A binding that needs [API translation](external-model-setup.md#api-translation), such as Anthropic, is served only on the tenants that enable it. For the attachment rules and the status fields, see the [ExternalModel CRD Reference](../reference/crds/external-model.md#gateway-attachment).
 
 ## Webhook Validation
 
@@ -346,12 +400,13 @@ The controller finalizer cleans up:
 ## Known Limitations
 
 !!! warning "External models on tenants still on the legacy payload processor"
-    A tenant on Praxis serves the external models in its own namespace. For a tenant that still runs the RHOAI 3.5 payload processor (IPP) after an upgrade, see [External Model Setup — Tenants still on the legacy payload processor](external-model-setup.md#tenants-still-on-the-legacy-payload-processor).
+    A tenant on Praxis serves the external models in its own namespace and those attached to its Gateway with `spec.gatewayRefs`. For a tenant that still runs the RHOAI 3.5 payload processor (IPP) after an upgrade, see [External Model Setup — Tenants still on the legacy payload processor](external-model-setup.md#tenants-still-on-the-legacy-payload-processor).
 
 ## See Also
 
 - [AITenant CRD Reference](../reference/crds/ai-tenant.md)
 - [MaasTenantConfig CRD Reference](../reference/crds/tenant.md)
+- [ExternalModel CRD Reference](../reference/crds/external-model.md)
 - [Tenant RBAC](../configuration-and-management/tenant-rbac.md)
 - [Multi-Tenant Validation](multi-tenant-validation.md)
 - [API Reference](../reference/api-reference.md)

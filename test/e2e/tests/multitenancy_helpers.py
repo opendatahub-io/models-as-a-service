@@ -43,6 +43,7 @@ from test_helper import (
 
 AUTH_REASON_HEADER = "x-ext-auth-reason"
 
+LLMISVC_V1ALPHA2 = "llminferenceservices.v1alpha2.serving.kserve.io"
 AITENANT_CRD = "aitenants.maas.opendatahub.io"
 AITENANT_KIND = "aitenant"
 TENANT_CONFIG_KIND = "maastenantconfig"
@@ -891,14 +892,7 @@ def wait_for_llmisvc_backend_ready(
         timeout = MODEL_BACKEND_READY_TIMEOUT
     deploy_name = f"{name}-kserve"
     try:
-        llmisvc = wait_for_status_condition(
-            "llminferenceservice",
-            name,
-            namespace,
-            condition_type="Ready",
-            timeout=timeout,
-        )
-        wait_for_llmisvc_route_ready(
+        llmisvc = wait_for_llmisvc_route_ready(
             name,
             namespace,
             gateway_name,
@@ -925,7 +919,7 @@ def _llmisvc_readiness_diagnostics(
     gateway_namespace: str,
     deployment_name: str,
 ) -> str:
-    """Capture route, Gateway, namespace, and workload state for readiness failures."""
+    """Capture KServe, Gateway, namespace, and workload state for readiness failures."""
 
     def _get(kind: str, resource_name: str, resource_namespace: Optional[str]) -> Optional[dict]:
         try:
@@ -933,14 +927,12 @@ def _llmisvc_readiness_diagnostics(
         except Exception as exc:  # noqa: BLE001 - diagnostics must not hide the readiness failure
             return {"diagnosticError": f"{type(exc).__name__}: {exc}"}
 
-    llmisvc = _get("llminferenceservice", name, namespace) or {}
-    route = _get("httproute", f"{name}-kserve-route", namespace) or {}
+    llmisvc = _get(LLMISVC_V1ALPHA2, name, namespace) or {}
     gateway = _get("gateway", gateway_name, gateway_namespace) or {}
     tenant_namespace = _get("namespace", namespace, None) or {}
     deployment = _get("deployment", deployment_name, namespace) or {}
 
     llmisvc_status = llmisvc.get("status") or {}
-    route_status = route.get("status") or {}
     gateway_status = gateway.get("status") or {}
     snapshot = {
         "llminferenceservice": {
@@ -948,11 +940,6 @@ def _llmisvc_readiness_diagnostics(
             "router": llmisvc_status.get("router"),
             "workloads": llmisvc_status.get("workloads"),
             "diagnosticError": llmisvc.get("diagnosticError"),
-        },
-        "httpRoute": {
-            "parentRefs": (route.get("spec") or {}).get("parentRefs"),
-            "parents": route_status.get("parents"),
-            "diagnosticError": route.get("diagnosticError"),
         },
         "gateway": {
             "listeners": (gateway.get("spec") or {}).get("listeners"),
@@ -974,24 +961,36 @@ def wait_for_llmisvc_route_ready(
     gateway_name: str,
     gateway_namespace: str = GATEWAY_NAMESPACE,
     *,
-    timeout: int = 180,
+    timeout: int = MODEL_BACKEND_READY_TIMEOUT,
 ) -> dict:
-    """Wait until an LLMInferenceService's HTTPRoute is accepted and resolved."""
-    route_name = f"{name}-kserve-route"
+    """Wait for KServe to report the current model ready and routed through the requested Gateway."""
 
-    def _route_ready(obj: dict) -> bool:
-        for parent in (obj.get("status") or {}).get("parents") or []:
-            parent_ref = parent.get("parentRef") or {}
-            parent_namespace = parent_ref.get("namespace") or gateway_namespace
-            if parent_ref.get("name") != gateway_name or parent_namespace != gateway_namespace:
-                continue
-            conditions = parent.get("conditions") or []
-            condition_statuses = {condition.get("type"): condition.get("status") for condition in conditions}
-            if condition_statuses.get("Accepted") == "True" and condition_statuses.get("ResolvedRefs") == "True":
-                return True
-        return False
+    def _routed() -> dict:
+        model = get_json_or_none(LLMISVC_V1ALPHA2, name, namespace)
+        assert model, "LLMInferenceService not found"
+        status = model.get("status") or {}
+        generation = model["metadata"]["generation"]
+        observed = status.get("observedGeneration")
+        assert observed == generation, f"observed generation {observed}, expected {generation}"
 
-    return wait_for_json("httproute", route_name, namespace, predicate=_route_ready, timeout=timeout)
+        # KServe can list a Gateway even when it rejects the route. Check Ready in the same snapshot.
+        conditions = status.get("conditions") or []
+        ready = next((c for c in conditions if c.get("type") == "Ready"), {})
+        assert ready, "Ready condition missing"
+        assert ready.get("status") == "True", (
+            f"Ready: {ready.get('status')} {ready.get('reason', '')} {ready.get('message', '')}".rstrip()
+        )
+        gateways = (status.get("router") or {}).get("gateways") or []
+        assert any(
+            gateway.get("name") == gateway_name
+            and gateway.get("namespace") == gateway_namespace
+            and gateway.get("httpRoutes")
+            for gateway in gateways
+        ), f"no matching route in status.router.gateways: {gateways}"
+        return model
+
+    what = f"LLMInferenceService {namespace}/{name} routed by Gateway {gateway_namespace}/{gateway_name}"
+    return wait_until(_routed, timeout, what)
 
 
 def apply_gateway_route_fixture(gateway_name: str, *, fixture_label: str) -> None:

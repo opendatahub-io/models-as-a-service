@@ -57,7 +57,7 @@ Verify the ServiceAccount has the required permission:
 # Replace NAMESPACE with the ExternalModel namespace (e.g., llm)
 # Replace SA_NAMESPACE with the controller namespace (e.g., opendatahub)
 
-oc auth can-i update externalmodels --subresource=finalizers \
+oc auth can-i update externalmodels.maas.opendatahub.io --subresource=finalizers \
   -n NAMESPACE \
   --as=system:serviceaccount:SA_NAMESPACE:maas-controller
 ```
@@ -65,7 +65,7 @@ oc auth can-i update externalmodels --subresource=finalizers \
 Expected output: `yes`
 
 !!! warning "Common Pitfall"
-    Do not use `oc auth can-i update externalmodels/finalizers` (slash notation). This form often returns `no` even when the permission exists. Always use `--subresource=finalizers` for accurate results.
+    Do not use `oc auth can-i update externalmodels.maas.opendatahub.io/finalizers` (slash notation). This form often returns `no` even when the permission exists. Always use `--subresource=finalizers` for accurate results.
 
 ## Related
 

@@ -73,6 +73,65 @@ func claimTestReconciler(t *testing.T, objects ...client.Object) *AITenantReconc
 	}
 }
 
+// TestAITenantReconcile_StaleClaimChanged covers legacy policy cleanup that updates the former
+// claim before this tenant releases it.
+func TestAITenantReconcile_StaleClaimChanged(t *testing.T) {
+	g := NewWithT(t)
+
+	// given
+	tenant := claimTestTenant("team-a", "team-gw")
+	r := claimTestReconciler(t, tenant, existingAITenantGateway("team-gw"), claimRecord("team-a", "old-gw"))
+	base := r.Client
+	changeClaimBeforeDelete(t, r)
+	stale := &corev1.ConfigMap{}
+	staleKey := client.ObjectKeyFromObject(claimRecord("team-a", "old-gw"))
+
+	// when
+	key := client.ObjectKeyFromObject(tenant)
+	result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	// then
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(time.Second))
+	updated := &maasv1alpha1.AITenant{}
+	g.Expect(base.Get(t.Context(), key, updated)).To(Succeed())
+	g.Expect(updated.Status.Phase).NotTo(Equal("Failed"))
+	g.Expect(base.Get(t.Context(), staleKey, stale)).To(Succeed())
+
+	r.Client = base
+	_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(base.Get(t.Context(), staleKey, stale))).To(BeTrue())
+}
+
+func TestDeleteGatewayClaim_Changed(t *testing.T) {
+	g := NewWithT(t)
+	tenant, claim := claimTestTenant("team-a", "team-gw"), claimRecord("team-a", "team-gw")
+	r := claimTestReconciler(t, tenant, claim)
+	base := r.Client
+	changeClaimBeforeDelete(t, r)
+
+	g.Expect(apierrors.IsConflict(r.deleteGatewayClaim(t.Context(), tenant))).To(BeTrue())
+	g.Expect(base.Get(t.Context(), client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+}
+
+// changeClaimBeforeDelete updates a claim after the reconciler has read it, as legacy cleanup does.
+func changeClaimBeforeDelete(t *testing.T, r *AITenantReconciler) {
+	t.Helper()
+	base, ok := r.Client.(client.WithWatch)
+	NewWithT(t).Expect(ok).To(BeTrue())
+	r.Client = interceptor.NewClient(base, interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		current := &corev1.ConfigMap{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+			return err
+		}
+		if err := c.Update(ctx, current); err != nil {
+			return err
+		}
+		return c.Delete(ctx, obj, opts...)
+	}})
+}
+
 func TestAITenantReconcile_GatewayClaimed(t *testing.T) {
 	const gateway = "team-gw"
 	errAPI := errors.New("api server unavailable")

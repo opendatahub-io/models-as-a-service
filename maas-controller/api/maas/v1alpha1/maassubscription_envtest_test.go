@@ -51,7 +51,6 @@ var _ = BeforeSuite(func(ctx SpecContext) {
 		pkgtest.WithCRDs(
 			filepath.Join(crdBases, "maas.opendatahub.io_maassubscriptions.yaml"),
 			filepath.Join(crdBases, "maas.opendatahub.io_maasauthpolicies.yaml"),
-			filepath.Join(crdBases, "maas.opendatahub.io_maastenantconfigs.yaml"),
 			// The AITenant status schema checks share this API server.
 			filepath.Join(crdBases, "maas.opendatahub.io_aitenants.yaml"),
 		),

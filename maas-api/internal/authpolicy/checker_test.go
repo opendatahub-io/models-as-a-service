@@ -3,9 +3,11 @@ package authpolicy_test
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/authpolicy"
@@ -217,6 +219,24 @@ func TestAuthorizedModelsSeparateQualifiedGroupsByOrganization(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, models[authpolicy.ModelKey{Namespace: "llm", Name: "model-a"}])
 	assert.False(t, models[authpolicy.ModelKey{Namespace: "llm", Name: "model-b"}])
+}
+
+// The controller can hold a deleted policy with its finalizer for as long as legacy cleanup waits.
+func TestDeletedPolicyGrantsNothing(t *testing.T) {
+	model := authpolicy.ModelKey{Namespace: "llm", Name: "model-a"}
+	refs := []map[string]string{{"name": model.Name, "namespace": model.Namespace}}
+	deleted := createPolicy("deleted", []string{"org/alice"}, nil, refs)
+	deleted.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+	deleted.SetFinalizers([]string{"maas.opendatahub.io/authpolicy-cleanup"})
+	checker := authpolicy.NewChecker(logger.New(false), &fakeLister{policies: []*unstructured.Unstructured{
+		deleted, createPolicy("live", []string{"org/bob"}, nil, refs),
+	}})
+
+	assert.False(t, checker.IsModelAccessible(nil, "org/alice", model.Name, model.Namespace))
+	assert.True(t, checker.IsModelAccessible(nil, "org/bob", model.Name, model.Namespace))
+	inventory, err := checker.ModelAccessSubjects([]authpolicy.ModelKey{model}, "org")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"org/bob"}, inventory[model].Users)
 }
 
 func TestAuthorizedModels_NilLister(t *testing.T) {
