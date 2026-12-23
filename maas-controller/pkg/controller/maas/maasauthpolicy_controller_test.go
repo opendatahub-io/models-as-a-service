@@ -381,7 +381,7 @@ func TestMaaSAuthPolicyReconciler_UnmanagedGatewayPolicyDoesNotAuthorizeCutover(
 		GatewayName:      gatewayName,
 	}
 
-	ready, message, err := r.gatewayAuthPolicyReady(context.Background(), gatewayNS, gatewayName)
+	_, ready, message, err := r.gatewayAuthPolicyReady(context.Background(), gatewayNS, gatewayName)
 	if err != nil {
 		t.Fatalf("gatewayAuthPolicyReady: %v", err)
 	}
@@ -3514,14 +3514,12 @@ func TestMaaSAuthPolicyReconciler_TenantGateway_RemovesBatchIdentity(t *testing.
 		GatewayNamespace: testTenantGatewayNamespace,
 		GatewayName:      testTenantGatewayName,
 	}
-	reconcile := func() bool {
+	reconcile := func() {
 		t.Helper()
-		changed, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false,
-			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, []guardrailHeader{})
-		if err != nil {
+		if _, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false,
+			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, []guardrailHeader{}); err != nil {
 			t.Fatal(err)
 		}
-		return changed
 	}
 	readPolicy := func() *unstructured.Unstructured {
 		t.Helper()
@@ -3562,7 +3560,8 @@ func TestMaaSAuthPolicyReconciler_TenantGateway_RemovesBatchIdentity(t *testing.
 	if got := nestedStringRequired(t, updated, "spec", "defaults", "strategy"); got != "atomic" {
 		t.Errorf("server-added strategy = %q, want atomic", got)
 	}
-	if reconcile() {
+	reconcile()
+	if readPolicy().GetResourceVersion() != updated.GetResourceVersion() {
 		t.Fatal("unchanged tenant policy was rewritten")
 	}
 }
@@ -3954,7 +3953,7 @@ func TestMaaSAuthPolicyReconciler_RequeuesUntilEnforcedAfterUpdate(t *testing.T)
 	// Step 2: Set Accepted=True but Enforced=False → still requeues.
 	_ = unstructured.SetNestedSlice(gwAP.Object, []any{
 		map[string]any{"type": "Accepted", "status": "True"},
-		map[string]any{"type": "Enforced", "status": "False"},
+		map[string]any{"type": "Enforced", "status": "False", "reason": "Unknown", "lastTransitionTime": time.Now().UTC().Format(time.RFC3339)},
 	}, "status", "conditions")
 	_ = unstructured.SetNestedField(gwAP.Object, gwAP.GetGeneration(), "status", "observedGeneration")
 	if err := c.Update(ctx, gwAP); err != nil {

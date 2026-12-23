@@ -154,7 +154,8 @@ func TestPersistentUsageLogsFailureDoesNotEmitRepeatedTransitionEvent(t *testing
 	}).Should(BeEmpty(), "a persistent failure must not emit a transition event on every retry")
 }
 
-func TestReconcilePlatformGatewayAuthRetryDoesNotPersistUsageLogsTransition(t *testing.T) {
+func gatewayAuthRetryFixture(t *testing.T, hooks interceptor.Funcs) (*TenantReconciler, *maasv1alpha1.MaasTenantConfig, *maasv1alpha1.Config) {
+	t.Helper()
 	g := NewWithT(t)
 	s := tenantTestScheme(t)
 	utilruntime.Must(gwapiv1.Install(s))
@@ -167,7 +168,6 @@ func TestReconcilePlatformGatewayAuthRetryDoesNotPersistUsageLogsTransition(t *t
 	s.AddKnownTypeWithName(
 		schema.GroupVersionKind{Group: "inference.opendatahub.io", Version: "v1alpha1", Kind: "ExternalProvider"},
 		&unstructured.Unstructured{})
-	ctx := context.Background()
 
 	const appNS = "opendatahub"
 	cfg := usageLogsConfig(true)
@@ -177,9 +177,7 @@ func TestReconcilePlatformGatewayAuthRetryDoesNotPersistUsageLogsTransition(t *t
 	tenant.Spec.Telemetry = &maasv1alpha1.TenantTelemetryConfig{Enabled: ptr.To(false)}
 	// Keep the praxis switch in its peer-claim branch so an empty rendered set
 	// does not trigger migration reads unrelated to gateway-auth retries.
-	tenant.Annotations = map[string]string{
-		tenantreconcile.AnnotationPayloadProcessingStatus: "peer-claim",
-	}
+	tenant.Annotations[tenantreconcile.AnnotationPayloadProcessingStatus] = "peer-claim"
 	gateway := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{
 		Name:      usageLogsTestDefaultGatewayName,
 		Namespace: usageLogsTestGatewayNS,
@@ -227,19 +225,10 @@ func TestReconcilePlatformGatewayAuthRetryDoesNotPersistUsageLogsTransition(t *t
 		},
 	}
 
-	refuseTenantConfigGet := interceptor.Funcs{
-		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
-			obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*maasv1alpha1.MaasTenantConfig); ok &&
-				key.Name == maasv1alpha1.MaasTenantConfigInstanceName {
-				return errors.New("tenant config lookup refused")
-			}
-			return c.Get(ctx, key, obj, opts...)
-		},
-	}
 	cl := fake.NewClientBuilder().
 		WithScheme(s).
-		WithInterceptorFuncs(refuseTenantConfigGet).
+		WithInterceptorFuncs(hooks).
+		WithStatusSubresource(tenant).
 		WithObjects(cfg, tenant, gateway, deployment, envoyFilter).
 		Build()
 	r := newUsageLogsReconciler(t, s, cl, func(r *TenantReconciler) {
@@ -252,6 +241,23 @@ resources: []
 		r.ManifestPath = manifestPath
 	})
 
+	return r, tenant, cfg
+}
+
+func TestReconcilePlatformGatewayAuthRetryDoesNotPersistUsageLogsTransition(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	refuseTenantConfigGet := interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+			obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*maasv1alpha1.MaasTenantConfig); ok &&
+				key.Name == maasv1alpha1.MaasTenantConfigInstanceName {
+				return errors.New("tenant config lookup refused")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}
+	r, tenant, cfg := gatewayAuthRetryFixture(t, refuseTenantConfigGet)
 	_, result, statusPersisted, err := r.reconcilePlatform(ctx, ctrl.Log, tenant,
 		tenantreconcile.PlatformContext{
 			GatewayRef: maasv1alpha1.TenantGatewayRef{
