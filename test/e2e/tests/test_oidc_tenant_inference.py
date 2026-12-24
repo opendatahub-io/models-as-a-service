@@ -57,6 +57,7 @@ pytestmark = [
         reason="EXTERNAL_OIDC is not true",
     ),
     pytest.mark.xdist_group("oidc_tenant_inference"),
+    pytest.mark.smoke,
 ]
 
 # Realm users with valid credentials in the test realms (password: letmein).
