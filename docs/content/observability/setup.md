@@ -54,10 +54,10 @@ spec:
   telemetry:
     enabled: true
     metrics:
+      captureModelUsage: true
+    logs:
       captureOrganization: true
       captureUser: false      # GDPR
-      captureGroup: false     # High cardinality
-      captureModelUsage: true
 ```
 
 Or patch:
@@ -69,8 +69,8 @@ kubectl patch maastenantconfig default-tenant -n models-as-a-service --type=merg
 
 This creates:
 
-- **TelemetryPolicy** (`maas-telemetry`) - Adds canonical `tenant_name`, `tenant_namespace`, `subscription`, `organization_id`, `priority_class`, `identity_resolution_outcome`, and `model` labels to supported Limitador metrics (user and group labels disabled by default). Priority class and identity-resolution labels are bounded to their contract values.
-- **Istio Telemetry** (`latency-per-subscription`) - Adds producer scope, subscription, and organization labels to gateway latency; organization is controlled by `metrics.captureOrganization` and defaults to enabled
+- **TelemetryPolicy** (`maas-telemetry`) - Adds bounded `tenant_name`, `tenant_namespace`, `priority_class`, `identity_resolution_outcome`, and `model` labels to supported Limitador metrics. User, subscription, organization, and cost-center identity remains in structured access logs.
+- **Istio Telemetry** (`latency-per-subscription`) - Adds bounded tenant scope to gateway latency without subscription or organization labels.
 
 **Verify:**
 
@@ -81,10 +81,14 @@ kubectl get telemetry -n openshift-ingress latency-per-subscription
 !!! note "Prerequisites"
     Requires OpenShift Service Mesh 2.4+, Kuadrant/RHCL, and deployed Gateway.
 
-!!! warning "AuthPolicy Dependency"
-    Istio Telemetry reads `X-MaaS-Subscription` and `x-maas-organization-id`. MaaS sets these response headers from resolved subscription data, using empty values when scope is unresolved. The organization label is emitted only when `metrics.captureOrganization` is enabled. See [Identity headers](../architecture-internals/authentication-internals.md#identity-headers-and-defense-in-depth).
+!!! note "Identity attribution"
+    User, subscription, organization, and cost-center attribution is supplied by the Envoy access-log pipeline and retained in Loki. It is intentionally not emitted as Prometheus labels. See [Identity headers](../architecture-internals/authentication-internals.md#identity-headers-and-defense-in-depth).
 
-Additionally, a Perses dashboard for metrics-based usage is applied by the operator (`LifecycleReconciler.ensureUsageDashboard`) when `usageMetricsDashboard` is `true` on `Config` (defaults to `false`). It is **not** created by `install-observability.sh`. The dashboard shows data when `captureUser` and `captureModelUsage` are turned on.
+Additionally, an aggregate Perses dashboard for metrics-based usage is applied
+by the operator (`LifecycleReconciler.ensureUsageDashboard`) when
+`usageMetricsDashboard` is `true` on `Config` (defaults to `false`). It is **not**
+created by `install-observability.sh`. It shows only model-level Prometheus
+aggregates; use the Loki dashboards for identity and billing detail.
 
 To enable the legacy metrics-based usage dashboard:
 
@@ -156,11 +160,15 @@ On a cluster with a local LokiStack, the Secret alone does not make the maas-api
 
 3. Verify network access from maas-api to the LokiStack gateway. The controller applies `usage-logs-lokistack-allow-maas-api` for the default `redhat-ai-gateway-infra` maas-api namespace. If maas-api runs in another namespace, create a separately named NetworkPolicy in the LokiStack gateway's namespace, selecting the gateway pods and allowing the custom maas-api namespace. Do not edit the controller-managed policy; Kubernetes combines applicable ingress rules.
 
+<a id="privacy"></a>
 !!! warning "Privacy"
     Structured access logs record request attributes.
     User identity (`user_id`) is included only when `MaasTenantConfig.spec.telemetry.logs.captureUser` is `true`.
+    `metrics.captureUser: true` is a legacy compatibility setting and does not
+    enable log attribution. It defaults to `false`, so existing tenants must
+    separately opt in with `logs.captureUser: true`.
     Tenant attribution (`tenant_name` and `service.namespace`) is always included from controller-resolved values. Cluster attribution is owned by the telemetry collector.
-    Organization ID (`organization_id`) is included by default when the field is set on the `MaaSSubscription`. Set `MaasTenantConfig.spec.telemetry.logs.captureOrganization` to `false` to omit it. Independent of `metrics.captureOrganization`.
+    Organization ID (`organization_id`) is included by default when the field is set on the `MaaSSubscription`. Set `MaasTenantConfig.spec.telemetry.logs.captureOrganization` to `false` to omit it. Independent of `metrics.captureOrganization`; organization capture can therefore be disabled separately.
     Cost center is included when that field is set on the `MaaSSubscription`.
     Inference identity correlation is always included: `fairness_id`, `priority_class`, `identity_resolution_outcome`, and `request_id`. `fairness_id` is the AITenant fairness ID for subscription-attributed traffic and is `unattributed` on explicitly allowlisted unmapped routes.
     Review GDPR/privacy requirements, retention, and dashboard access before enabling either setting.

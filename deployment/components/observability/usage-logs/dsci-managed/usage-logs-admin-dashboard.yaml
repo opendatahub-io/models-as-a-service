@@ -100,7 +100,7 @@ spec:
             datasource:
               kind: LokiDatasource
               name: usage-logs-all
-            expr: 'count by (api_key) (count_over_time({service_name="models-as-a-service"} | user_id=~"$user" | key_name!="" | key_name!="-" | label_format api_key="{{.key_name}} ({{.user_id}})" | keep api_key [$__range]))'
+            expr: 'count by (api_key) (count_over_time({service_name="models-as-a-service"} | user_id=~"$user" | user_id!="-" | key_name!="" | key_name!="-" | label_format api_key="{{.key_name}} ({{.user_id}})" | keep api_key [$__range]))'
             labelName: api_key
     - kind: ListVariable
       spec:
@@ -148,8 +148,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum(sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="hit"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -205,8 +205,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", subscription!="-", model=~"$model", response_type="hit"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -217,8 +217,8 @@ spec:
                     label_replace(vector(0), "type", "prompt", "", "")
                     or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", subscription!="-", model=~"$model", response_type="hit"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
+                    | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -229,8 +229,8 @@ spec:
                     label_replace(vector(0), "type", "completion", "", "")
                     or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", subscription!="-", model=~"$model", response_type="hit"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
+                    | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -241,8 +241,8 @@ spec:
                     label_replace(vector(0), "type", "cached", "", "")
                     or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", subscription!="-", model=~"$model", response_type="hit"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
+                    | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -277,8 +277,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum(count_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -310,8 +310,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum(count_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="rate_limit"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="rate_limit"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -344,8 +344,8 @@ spec:
                     (
                       (
                         sum(count_over_time({service_name="models-as-a-service",
-                        subscription=~"$subscription", subscription!="-",model=~"$model", response_type="hit"}
-                        | user_id=~"$user"
+                      subscription=~"$subscription", subscription!="-",model=~"$model", model!="-", response_type="hit"}
+                         | user_id=~"$user" | user_id!="-"
                         | label_format api_key="{{.key_name}} ({{.user_id}})"
                         | label_format __ak_sel="${api_key:regexliteral}"
                         | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -353,9 +353,9 @@ spec:
                         or vector(0)
                       )
                       /
-                      sum(count_over_time({service_name="models-as-a-service",
-                      subscription=~"$subscription", subscription!="-", model=~"$model"}
-                      | user_id=~"$user"
+                       sum(count_over_time({service_name="models-as-a-service",
+                       subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                       | user_id=~"$user" | user_id!="-"
                       | label_format api_key="{{.key_name}} ({{.user_id}})"
                       | label_format __ak_sel="${api_key:regexliteral}"
                       | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -387,8 +387,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     count(sum by (user_id) (count_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -438,8 +438,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (${view_by:raw}) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="hit"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -555,8 +555,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (user_id, model, subscription, organization_id, cost_center) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -575,8 +575,8 @@ spec:
                   query: >-
                     sum by (user_id, model, subscription, organization_id, cost_center) (sum_over_time(
                     {service_name="models-as-a-service",
-                    subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -594,8 +594,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (user_id, model, subscription, organization_id, cost_center) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -613,8 +613,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (user_id, model, subscription, organization_id, cost_center) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -633,8 +633,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (user_id, model, subscription, organization_id, cost_center) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -653,8 +653,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (user_id, model, subscription, organization_id, cost_center) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -673,8 +673,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (user_id, model, subscription, organization_id, cost_center) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -693,8 +693,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     sum by (user_id, model, subscription, organization_id, cost_center) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
-                    | user_id=~"$user"
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                    | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"
@@ -729,8 +729,8 @@ spec:
                     name: usage-logs-all
                   query: >-
                     {service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model"}
-                    | user_id=~"$user"
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
+                     | user_id=~"$user" | user_id!="-"
                     | label_format api_key="{{.key_name}} ({{.user_id}})"
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .api_key)}}true{{else}}false{{end}}"

@@ -127,7 +127,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum(sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="hit"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -182,7 +182,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="hit"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -192,7 +192,7 @@ spec:
                     label_replace(vector(0), "type", "prompt", "", "")
                     or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="hit"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -202,7 +202,7 @@ spec:
                     label_replace(vector(0), "type", "completion", "", "")
                     or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="hit"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -246,7 +246,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum(count_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true" [$__range]))
@@ -277,7 +277,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum(count_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="rate_limit"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="rate_limit"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true" [$__range]))
@@ -309,7 +309,7 @@ spec:
                     (
                       (
                         sum(count_over_time({service_name="models-as-a-service",
-                        subscription=~"$subscription", subscription!="-", model=~"$model", response_type="hit"}
+                        subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
                         | label_format __ak_sel="${api_key:regexliteral}"
                         | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                         | __ak_keep="true" [$__range]))
@@ -317,7 +317,7 @@ spec:
                       )
                       /
                       sum(count_over_time({service_name="models-as-a-service",
-                      subscription=~"$subscription", subscription!="-", model=~"$model"}
+                      subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                       | label_format __ak_sel="${api_key:regexliteral}"
                       | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                       | __ak_keep="true" [$__range]))
@@ -366,7 +366,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum by (${view_by:raw}) (sum_over_time({service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model", response_type="hit"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-", response_type="hit"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -471,7 +471,7 @@ spec:
                   query: >-
                     sum by (model, subscription, key_name) (sum_over_time(
                     {service_name="models-as-a-service",
-                    subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -487,7 +487,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum by (model, subscription, key_name) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -503,7 +503,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum by (model, subscription, key_name) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -519,7 +519,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum by (model, subscription, key_name) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -536,7 +536,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum by (model, subscription, key_name) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -553,7 +553,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum by (model, subscription, key_name) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -570,7 +570,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     sum by (model, subscription, key_name) (sum_over_time(
-                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
@@ -621,7 +621,7 @@ spec:
                     name: usage-logs-multi-tenancy
                   query: >-
                     {service_name="models-as-a-service",
-                    subscription=~"$subscription", model=~"$model"}
+                    subscription=~"$subscription", subscription!="-", model=~"$model", model!="-"}
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"

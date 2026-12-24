@@ -97,8 +97,19 @@ def _oc_bin() -> str:
     return path
 
 
-def _oc_run(args, *, input_text: Optional[str] = None, timeout: Optional[int] = None):
-    return _run_oc([_oc_bin(), *args], input_text=input_text, timeout=timeout)
+def _oc_run(
+    args,
+    *,
+    input_text: Optional[str] = None,
+    timeout: Optional[int] = None,
+    retry_budget: Optional[float] = None,
+):
+    return _run_oc(
+        [_oc_bin(), *args],
+        input_text=input_text,
+        timeout=timeout,
+        retry_budget=retry_budget,
+    )
 
 
 def _oc_output_not_found(result) -> bool:
@@ -243,11 +254,18 @@ def delete_best_effort(kind: str, name: str, namespace: Optional[str] = None, *,
         print(f"[cleanup] failed to delete {kind}/{name}: {exc}")
 
 
-def get_json_or_none(kind: str, name: str, namespace: Optional[str] = None) -> Optional[dict]:
+def get_json_or_none(
+    kind: str,
+    name: str,
+    namespace: Optional[str] = None,
+    *,
+    timeout: Optional[float] = None,
+    retry_budget: Optional[float] = None,
+) -> Optional[dict]:
     args = ["get", kind, name, "-o", "json"]
     if namespace:
         args.extend(["-n", namespace])
-    result = _oc_run(args)
+    result = _oc_run(args, timeout=timeout, retry_budget=retry_budget)
     if result.returncode == 0:
         return json.loads(result.stdout)
     if _oc_output_not_found(result):
@@ -261,6 +279,8 @@ def list_json(
     *,
     labels: Optional[str] = None,
     all_namespaces: bool = False,
+    timeout: Optional[float] = None,
+    retry_budget: Optional[float] = None,
 ) -> list[dict]:
     """List ``kind`` as parsed JSON.
 
@@ -274,7 +294,7 @@ def list_json(
         args.extend(["-n", namespace])
     if labels:
         args.extend(["-l", labels])
-    result = _oc_run(args)
+    result = _oc_run(args, timeout=timeout, retry_budget=retry_budget)
     if result.returncode == 0:
         return json.loads(result.stdout).get("items") or []
     if _oc_output_not_found(result):

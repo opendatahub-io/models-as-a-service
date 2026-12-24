@@ -2,10 +2,12 @@ package tenantreconcile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -59,6 +61,12 @@ func ApplyRendered(ctx context.Context, c client.Client, scheme *runtime.Scheme,
 			continue
 		}
 
+		// JSON-patch legacy labels first: SSA omission cannot remove fields still
+		// owned by an observability installer.
+		if err := removeStaleTelemetryLabels(ctx, c, u); err != nil {
+			return fmt.Errorf("remove stale telemetry labels from %s %s/%s: %w", u.GetKind(), u.GetNamespace(), u.GetName(), err)
+		}
+
 		if !skipConfigControllerOwnerRef(u, appNs) {
 			if err := controllerutil.SetControllerReference(mcfg, u, scheme); err != nil {
 				var already *controllerutil.AlreadyOwnedError
@@ -87,6 +95,54 @@ func ApplyRendered(ctx context.Context, c client.Client, scheme *runtime.Scheme,
 		}
 	}
 	return nil
+}
+
+var legacyTelemetryLabels = []string{"user", "subscription", "organization_id", "cost_center"}
+
+func removeStaleTelemetryLabels(ctx context.Context, c client.Client, rendered *unstructured.Unstructured) error {
+	if rendered.GroupVersionKind() != GVKTelemetryPolicy {
+		return nil
+	}
+
+	desiredLabels, _, err := unstructured.NestedMap(rendered.Object, "spec", "metrics", "default", "labels")
+	if err != nil {
+		return err
+	}
+
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(rendered.GroupVersionKind())
+	if err := c.Get(ctx, client.ObjectKeyFromObject(rendered), live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	liveLabels, _, err := unstructured.NestedMap(live.Object, "spec", "metrics", "default", "labels")
+	if err != nil {
+		return err
+	}
+
+	patch := make([]map[string]string, 0, len(legacyTelemetryLabels))
+	for _, label := range legacyTelemetryLabels {
+		if _, desired := desiredLabels[label]; desired {
+			continue
+		}
+		if _, present := liveLabels[label]; present {
+			patch = append(patch, map[string]string{
+				"op":   "remove",
+				"path": "/spec/metrics/default/labels/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(label),
+			})
+		}
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+
+	payload, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	return c.Patch(ctx, live, client.RawPatch(types.JSONPatchType, payload))
 }
 
 // configOwnerRefSkip matches rendered objects that must not get Config as controller owner

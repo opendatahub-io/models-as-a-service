@@ -61,7 +61,9 @@ echo ""
 echo "1️⃣ Deploying TelemetryPolicy and ServiceMonitors..."
 
 # Deploy base observability resources (TelemetryPolicy + Istio Telemetry)
-# TelemetryPolicy is CRITICAL - it extracts user/subscription/model labels for Limitador metrics
+# TelemetryPolicy preserves the bounded model dimension for Limitador metrics.
+# User, subscription, organization, and cost-center attribution is provided by
+# the structured access-log dashboards instead of Prometheus labels.
 BASE_OBSERVABILITY_DIR="$PROJECT_ROOT/deployment/base/observability"
 if [ -d "$BASE_OBSERVABILITY_DIR" ]; then
     kustomize build "$BASE_OBSERVABILITY_DIR" | kubectl apply -f -
