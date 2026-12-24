@@ -1576,6 +1576,50 @@ func TestCreateAPIKey_SubscriptionSelectErrors(t *testing.T) {
 	}
 }
 
+func TestCreateAPIKey_SubscriptionNotReady(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	user := &token.UserContext{Username: "alice", Groups: []string{"system:authenticated"}, Tenant: "test-tenant"}
+
+	for _, tt := range []struct {
+		name       string
+		phase      string
+		wantStatus int
+	}{
+		{name: "Failed", phase: "Failed", wantStatus: http.StatusForbidden},
+		{name: "unreconciled", phase: "", wantStatus: http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewMockStore()
+			selector := errSubSelector{selectErr: &subscription.ModelUnhealthyError{
+				Subscription: "custom-sub",
+				Phase:        tt.phase,
+				Reason:       "SubscriptionNotReady",
+				Message:      "selector message",
+			}}
+			service := NewServiceWithLogger(store, &config.Config{}, selector, logger.Development())
+			h := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys",
+				strings.NewReader(`{"name": "k1", "subscription": "custom-sub"}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("user", user)
+
+			h.CreateAPIKey(c)
+
+			assert.Equal(t, tt.wantStatus, w.Code)
+			assert.JSONEq(t, `{"error":"selector message","code":"subscription_not_ready"}`, w.Body.String())
+
+			res, err := store.Search(t.Context(), user.Username, user.Tenant,
+				&SearchFilters{}, &SortParams{By: DefaultSortBy, Order: DefaultSortOrder},
+				&PaginationParams{Limit: 10, Offset: 0})
+			require.NoError(t, err)
+			assert.Empty(t, res.Keys, "no key should be persisted for a subscription that is not ready")
+		})
+	}
+}
+
 func TestIsAPIKeyBearerTrimsCredentialWhitespace(t *testing.T) {
 	assert.True(t, isAPIKeyBearer("Bearer   "+KeyPrefix+"caller"))
 	assert.True(t, isAPIKeyBearer("Bearer\t"+KeyPrefix+"caller"))

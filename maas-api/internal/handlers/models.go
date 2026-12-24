@@ -164,6 +164,21 @@ func (h *ModelsHandler) handleSubscriptionSelectionError(c *gin.Context, err err
 		return
 	}
 
+	// Selection checks ownership before readiness, so only an owner gets this answer.
+	if notReadyErr, ok := errors.AsType[*subscription.ModelUnhealthyError](err); ok {
+		h.logger.Debug("Selected subscription is not ready",
+			"subscription", notReadyErr.Subscription,
+			"phase", notReadyErr.Phase,
+			"reason", notReadyErr.Reason,
+		)
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": gin.H{
+				"message": "subscription is not ready",
+				"type":    "permission_error",
+			}})
+		return
+	}
+
 	// Other errors are internal server errors
 	h.logger.Error("Subscription selection failed", "error", err)
 	c.JSON(http.StatusInternalServerError, gin.H{

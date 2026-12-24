@@ -2,6 +2,7 @@ package handlers_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"knative.dev/pkg/apis"
 
+	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/authpolicy"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/constant"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/handlers"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/logger"
@@ -1733,4 +1735,149 @@ type spyModelsMetrics struct {
 
 func (s *spyModelsMetrics) RecordRejection(reason string) {
 	s.rejections = append(s.rejections, reason)
+}
+
+// subscriptionInState returns a subscription owned by the "owners" group, with phase and the matching Ready condition.
+// An empty phase leaves the status out, as before the first reconciliation. The CRD allows Pending, but the
+// controller doesn't set it.
+func subscriptionInState(t *testing.T, name, phase string, modelRefs []any) *unstructured.Unstructured {
+	t.Helper()
+	readyByPhase := map[string]map[string]any{
+		"Active":   {"type": "Ready", "status": "True", "reason": "Reconciled"},
+		"Degraded": {"type": "Ready", "status": "False", "reason": "PartialFailure"},
+		"Failed":   {"type": "Ready", "status": "False", "reason": "ReconcileFailed"},
+		"Pending":  {"type": "Ready", "status": "Unknown", "reason": "Unknown"},
+	}
+
+	sub := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{
+			"owner":     map[string]any{"groups": []any{map[string]any{"name": "owners"}}},
+			"modelRefs": modelRefs,
+		},
+	}}
+	sub.SetName(name)
+	sub.SetNamespace(fixtures.TestNamespace)
+	if phase != "" {
+		ready, ok := readyByPhase[phase]
+		require.True(t, ok, "unknown phase %q", phase)
+		sub.Object["status"] = map[string]any{"phase": phase, "conditions": []any{ready}}
+	}
+	return sub
+}
+
+type failingSubscriptionLister struct{}
+
+func (failingSubscriptionLister) List() ([]*unstructured.Unstructured, error) {
+	return nil, errors.New("informer cache unavailable")
+}
+
+// denyAllModels is an access checker for a user whose access policies allow no model.
+type denyAllModels struct{}
+
+func (denyAllModels) AuthorizedModels([]string, string) (map[authpolicy.ModelKey]bool, error) {
+	return map[authpolicy.ModelKey]bool{}, nil
+}
+
+func TestListModels_SubscriptionReadiness(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		notReadyBody     = `{"error":{"message":"subscription is not ready","type":"permission_error"}}`
+		accessDeniedBody = `{"error":{"message":"access denied to requested subscription","type":"permission_error"}}`
+	)
+
+	log := logger.New(false)
+	manager, err := models.NewManager(log, 15, "", false, 0, nil)
+	require.NoError(t, err)
+
+	refs := fakeMaaSModelRefLister{"ns": {
+		maasModelRefUnstructured("model-active", "ns", "https://gateway.example.com/ns/active", true, nil),
+		maasModelRefUnstructured("model-degraded", "ns", "https://gateway.example.com/ns/degraded", true, nil),
+		maasModelRefUnstructured("model-pending", "ns", "https://gateway.example.com/ns/pending", true, nil),
+		maasModelRefUnstructured("model-failed", "ns", "https://gateway.example.com/ns/failed", true, nil),
+		maasModelRefUnstructured("model-unreconciled", "ns", "https://gateway.example.com/ns/unreconciled", true, nil),
+	}}
+	modelRef := func(name string) []any {
+		return []any{map[string]any{"name": name, "namespace": "ns"}}
+	}
+	subs := &fakeSubscriptionListerWithMeta{subscriptions: []*unstructured.Unstructured{
+		subscriptionInState(t, "active", "Active", modelRef("model-active")),
+		subscriptionInState(t, "degraded", "Degraded", modelRef("model-degraded")),
+		subscriptionInState(t, "pending", "Pending", modelRef("model-pending")),
+		subscriptionInState(t, "failed", "Failed", modelRef("model-failed")),
+		subscriptionInState(t, "unreconciled", "", modelRef("model-unreconciled")),
+	}}
+
+	list := func(t *testing.T, selector *subscription.Selector, authorization, group, subscriptionName string) *httptest.ResponseRecorder {
+		t.Helper()
+		handler := handlers.NewModelsHandler(log, manager, selector, refs, nil)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("user", &token.UserContext{Username: "alice", Groups: []string{group}, Tenant: fixtures.TestTenant})
+		c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/models", nil)
+		c.Request.Header.Set("Authorization", authorization)
+		if subscriptionName != "" {
+			c.Request.Header.Set("X-Maas-Subscription", subscriptionName)
+		}
+		handler.ListLLMs(c)
+		return w
+	}
+	requireModels := func(t *testing.T, w *httptest.ResponseRecorder, want ...string) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var page pagination.Page[models.Model]
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &page))
+		got := make([]string, 0, len(page.Data))
+		for _, model := range page.Data {
+			got = append(got, model.ID)
+		}
+		assert.ElementsMatch(t, want, got)
+	}
+
+	selector := subscription.NewSelector(log, subs, refs, nil)
+
+	for _, name := range []string{"failed", "unreconciled"} {
+		for _, authorization := range []string{"Bearer user-token", "Bearer sk-oai-key"} {
+			t.Run(name+" is not ready for its owner/"+authorization, func(t *testing.T) {
+				w := list(t, selector, authorization, "owners", name)
+				assert.Equal(t, http.StatusForbidden, w.Code)
+				assert.JSONEq(t, notReadyBody, w.Body.String())
+			})
+		}
+
+		t.Run(name+" looks unknown to anyone else", func(t *testing.T) {
+			w := list(t, selector, "Bearer user-token", "strangers", name)
+			unknown := list(t, selector, "Bearer user-token", "strangers", "no-such-subscription")
+			assert.Equal(t, http.StatusForbidden, w.Code)
+			assert.JSONEq(t, accessDeniedBody, w.Body.String())
+			assert.Equal(t, unknown.Code, w.Code)
+			assert.Equal(t, unknown.Body.String(), w.Body.String())
+		})
+	}
+
+	for _, name := range []string{"active", "degraded", "pending"} {
+		t.Run(name+" lists its models", func(t *testing.T) {
+			requireModels(t, list(t, selector, "Bearer user-token", "owners", name), "model-"+name)
+		})
+	}
+
+	t.Run("lookup failure stays a server error", func(t *testing.T) {
+		broken := subscription.NewSelector(log, failingSubscriptionLister{}, refs, nil)
+		w := list(t, broken, "Bearer user-token", "owners", "failed")
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+		assert.JSONEq(t, `{"error":{"message":"Failed to select subscription","type":"server_error"}}`, w.Body.String())
+	})
+
+	t.Run("default listing uses Active and Degraded only", func(t *testing.T) {
+		requireModels(t, list(t, selector, "Bearer user-token", "owners", ""), "model-active", "model-degraded")
+	})
+
+	t.Run("owner without access to any model", func(t *testing.T) {
+		restricted := subscription.NewSelector(log, subs, refs, denyAllModels{})
+		requireModels(t, list(t, restricted, "Bearer user-token", "owners", "active"))
+
+		w := list(t, restricted, "Bearer user-token", "owners", "failed")
+		assert.Equal(t, http.StatusForbidden, w.Code)
+		assert.JSONEq(t, notReadyBody, w.Body.String())
+	})
 }

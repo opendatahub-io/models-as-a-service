@@ -150,9 +150,9 @@ paths:
                     description: |
                         Forbidden. Subscription access error. Possible cases:
                         - API key has no subscription bound (invalid state)
-                        - Access denied to the subscription bound to the API key
-                        - Subscription not found
-                        - User has no accessible subscriptions
+                        - Access denied to the requested or bound subscription, or no such subscription. Both return the same message, so callers can't check whether a subscription exists.
+                        - The caller owns the subscription, but it is `Failed` or not reconciled yet
+                        - A subscription was requested, but the tenant has no subscriptions at all
                     content:
                         application/json:
                             schema:
@@ -165,22 +165,22 @@ paths:
                                             message: "API key has no subscription bound"
                                             type: "permission_error"
                                 access_denied:
-                                    summary: Access denied to subscription
+                                    summary: Access denied or subscription not found
                                     value:
                                         error:
-                                            message: "access denied to subscription"
+                                            message: "access denied to requested subscription"
                                             type: "permission_error"
-                                not_found:
-                                    summary: Subscription not found
+                                not_ready:
+                                    summary: Subscription is Failed or not reconciled yet
                                     value:
                                         error:
-                                            message: "subscription not found"
+                                            message: "subscription is not ready"
                                             type: "permission_error"
                                 no_subscription:
-                                    summary: No accessible subscriptions
+                                    summary: The tenant has no subscriptions
                                     value:
                                         error:
-                                            message: "no subscription found for user"
+                                            message: "no matching subscription found for user"
                                             type: "permission_error"
                 "200":
                     description: OK response.
