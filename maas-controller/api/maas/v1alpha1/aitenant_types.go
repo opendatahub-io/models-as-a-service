@@ -258,21 +258,22 @@ type AITenantDataPlaneStatus struct {
 	// +required
 	Mode AITenantDataPlaneMode `json:"mode"`
 
-	// ObservedGeneration is the AITenant generation the mode was decided for.
+	// ObservedGeneration is the AITenant generation the mode was decided for. It
+	// does not cover the rest of the status, which maas-controller writes
+	// independently.
 	// +required
 	// +kubebuilder:validation:Minimum=1
 	ObservedGeneration int64 `json:"observedGeneration"`
 
 	// ObservedGateway is the tenant Gateway the mode was decided for, not the
 	// address of the data plane. The generation does not show every change: the
-	// Gateway namespace is controller configuration, and a Gateway can be
-	// recreated under the same name.
+	// Gateway namespace is controller configuration, and replacing a Gateway does
+	// not change the AITenant.
 	// +required
 	ObservedGateway AITenantObservedGateway `json:"observedGateway"`
 }
 
-// AITenantObservedGateway identifies one Gateway object. A Gateway recreated
-// under the same name has another UID.
+// AITenantObservedGateway identifies one Gateway object.
 type AITenantObservedGateway struct {
 	// Namespace of the Gateway.
 	// +required
@@ -286,7 +287,10 @@ type AITenantObservedGateway struct {
 	// +kubebuilder:validation:MaxLength=63
 	Name string `json:"name"`
 
-	// UID of the Gateway.
+	// UID of the Gateway. A Gateway recreated under the same name can have other
+	// listeners, and the mode was not decided for it. Only the UID shows that:
+	// GatewayClaimed goes by namespace and name, and Praxis cannot be withdrawn.
+	// Editing a Gateway does not change its UID.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128

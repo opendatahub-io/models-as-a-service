@@ -138,7 +138,11 @@ When a tenant moves from `gw-a` to a missing `gw-b`, it keeps its claim on `gw-a
 | `EnvoyExtProc` | The tenant is not delegated. The Gateway's Envoy routes each request through the HTTPRoute of its model and calls external processors for the payload (`praxis-extproc` or the legacy payload processor). Route owners manage their inference routes on the Gateway. This is informational: it does not confirm that an upgrade to standalone Praxis has not started, and is no reason to attach a route again that was detached for `Praxis`. |
 | `Praxis` | The tenant's standalone Praxis proxy routes requests. Route owners detach their managed inference routes from the Gateway. Gateway replicas can still be serving the detached routes for a while. The mode is final: the API server rejects a status that changes or removes it. |
 
-Act on `mode` only while `observedGeneration` matches `metadata.generation`, `observedGateway` matches the live Gateway, and `GatewayClaimed` is `True` for the same generation. The generation alone is not enough: the Gateway namespace is controller configuration, and a Gateway can be recreated under the same name.
+Act on `mode` only while `observedGeneration` matches `metadata.generation`, `observedGateway` matches the live Gateway, and `GatewayClaimed` is `True` for the same generation. Otherwise leave the tenant's routes as they are.
+
+- `observedGeneration` is part of `dataPlane` because `maas-controller` and `ai-gateway-controller` write this status independently. One generation for the whole status would not say which of them has seen a change.
+- `observedGateway` is needed because the generation does not show every change. The Gateway namespace is controller configuration, and replacing a Gateway does not change the `AITenant`.
+- `uid` shows that a Gateway was deleted and created again under the same name, possibly with other listeners. `GatewayClaimed` can stay `True` in that case because the claim goes by namespace and name, and `Praxis` cannot be withdrawn. The `uid` does not change when a Gateway is edited.
 
 Once a tenant reports `Praxis`, do not roll `maas-controller` back to a version without `status.dataPlane`. That version writes the whole status. If the `AITenant` CRD is rolled back with it, the mode is no longer reported and the next status update removes it, without an error. If the CRD stays, the API server rejects those status updates: the status stops changing, and the deletion of a tenant stops before its API keys are revoked.
 

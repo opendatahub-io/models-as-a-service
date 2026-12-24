@@ -401,8 +401,8 @@ spec:
                     description: |-
                       ObservedGateway is the tenant Gateway the mode was decided for, not the
                       address of the data plane. The generation does not show every change: the
-                      Gateway namespace is controller configuration, and a Gateway can be
-                      recreated under the same name.
+                      Gateway namespace is controller configuration, and replacing a Gateway does
+                      not change the AITenant.
                     properties:
                       name:
                         description: Name of the Gateway.
@@ -415,7 +415,11 @@ spec:
                         minLength: 1
                         type: string
                       uid:
-                        description: UID of the Gateway.
+                        description: |-
+                          UID of the Gateway. A Gateway recreated under the same name can have other
+                          listeners, and the mode was not decided for it. Only the UID shows that:
+                          GatewayClaimed goes by namespace and name, and Praxis cannot be withdrawn.
+                          Editing a Gateway does not change its UID.
                         maxLength: 128
                         minLength: 1
                         type: string
@@ -425,8 +429,10 @@ spec:
                     - uid
                     type: object
                   observedGeneration:
-                    description: ObservedGeneration is the AITenant generation the
-                      mode was decided for.
+                    description: |-
+                      ObservedGeneration is the AITenant generation the mode was decided for. It
+                      does not cover the rest of the status, which maas-controller writes
+                      independently.
                     format: int64
                     minimum: 1
                     type: integer
