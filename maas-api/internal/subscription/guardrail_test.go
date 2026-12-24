@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/pkg/guardrail"
+	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller/pkg/guardrail"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
