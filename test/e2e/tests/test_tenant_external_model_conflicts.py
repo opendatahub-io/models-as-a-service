@@ -71,7 +71,7 @@ from test_helper import _delete_cr
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("tenant_ipp_ext_conflicts")
+pytestmark = [pytest.mark.xdist_group("tenant_ipp_ext_conflicts"), pytest.mark.smoke]
 
 
 def _conflict_cr_name() -> str:
