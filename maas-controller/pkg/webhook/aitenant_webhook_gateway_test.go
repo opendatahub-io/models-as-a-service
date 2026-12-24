@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -29,10 +28,7 @@ import (
 )
 
 func TestAITenantValidator_ValidateCreate_GatewayConflict(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := maasv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add scheme: %v", err)
-	}
+	scheme := tenantWebhookScheme(t)
 
 	tests := []struct {
 		name             string
@@ -228,10 +224,24 @@ func TestAITenantValidator_ValidateCreate_GatewayConflict(t *testing.T) {
 }
 
 func TestAITenantValidator_ValidateUpdate_GatewayConflict(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := maasv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add scheme: %v", err)
+	scheme := tenantWebhookScheme(t)
+
+	peer := &maasv1alpha1.AITenant{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-b", Namespace: "ai-tenants"},
+		Spec:       maasv1alpha1.AITenantSpec{Gateway: &maasv1alpha1.AITenantGatewayRef{Name: "team-a"}},
 	}
+	tenant := &maasv1alpha1.AITenant{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: "ai-tenants"},
+	}
+	withFinalizer := tenant.DeepCopy()
+	withFinalizer.Finalizers = []string{"maas.opendatahub.io/aitenant-cleanup"}
+	explicit := tenant.DeepCopy()
+	explicit.Spec.Gateway = &maasv1alpha1.AITenantGatewayRef{Name: tenant.Name}
+	now := metav1.Now()
+	terminating := withFinalizer.DeepCopy()
+	terminating.DeletionTimestamp = &now
+	moved := terminating.DeepCopy()
+	moved.Spec.Gateway = &maasv1alpha1.AITenantGatewayRef{Name: "other"}
 
 	tests := []struct {
 		name             string
@@ -242,6 +252,29 @@ func TestAITenantValidator_ValidateUpdate_GatewayConflict(t *testing.T) {
 		wantErr          bool
 		errContains      string
 	}{
+		{
+			name:             "allow adding a finalizer despite an existing duplicate",
+			existingTenants:  []client.Object{peer},
+			gatewayNamespace: "openshift-ingress",
+			oldTenant:        tenant,
+			newTenant:        withFinalizer,
+		},
+		{
+			name:             "allow making the default gateway explicit despite an existing duplicate",
+			existingTenants:  []client.Object{peer},
+			gatewayNamespace: "openshift-ingress",
+			oldTenant:        tenant,
+			newTenant:        explicit,
+		},
+		{
+			name:             "reject a new gateway conflict during deletion",
+			existingTenants:  []client.Object{peer},
+			gatewayNamespace: "openshift-ingress",
+			oldTenant:        moved,
+			newTenant:        terminating,
+			wantErr:          true,
+			errContains:      "is already in use by AITenant",
+		},
 		{
 			name:             "allow update when gateway unchanged",
 			existingTenants:  []client.Object{},

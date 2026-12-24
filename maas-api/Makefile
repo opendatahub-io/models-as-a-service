@@ -82,8 +82,13 @@ TEST_FLAGS ?= -race -coverprofile=coverage.out
 test-groupname-sync:
 	go test -race -count=1 -run TestGroupNamePatternCopiesInSync ./internal/api_keys/
 
+# Controller-only changes are invisible to the Go test cache in this module.
+.PHONY: test-ready-reasons-sync
+test-ready-reasons-sync:
+	go test -race -count=1 -run '^TestReadyReasonsInSync$$' ./internal/subscription/
+
 .PHONY: test
-test: test-groupname-sync ## Run Go tests
+test: test-groupname-sync test-ready-reasons-sync ## Run Go tests
 	@echo "Running tests in..."
 	go test -v $(TEST_FLAGS) $(PKGS)
 	@go tool cover -html=coverage.out -o coverage.html

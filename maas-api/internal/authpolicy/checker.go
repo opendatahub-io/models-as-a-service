@@ -87,6 +87,10 @@ func (c *Checker) AuthorizedModels(groups []string, username string) (map[ModelK
 
 	authorized := make(map[ModelKey]bool)
 	for _, policy := range policies {
+		// A finalizer can keep a deleted policy around. It must not grant access until then.
+		if policy.GetDeletionTimestamp() != nil {
+			continue
+		}
 		spec, ok := policy.Object["spec"].(map[string]any)
 		if !ok {
 			continue
@@ -152,6 +156,9 @@ func (c *Checker) ModelAccessSubjects(modelRefs []ModelKey, organizationID strin
 	organizationPrefix := organizationID + "/"
 
 	for _, policy := range policies {
+		if policy.GetDeletionTimestamp() != nil {
+			continue
+		}
 		spec, ok := policy.Object["spec"].(map[string]any)
 		if !ok {
 			continue

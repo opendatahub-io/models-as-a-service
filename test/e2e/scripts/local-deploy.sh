@@ -44,11 +44,6 @@ PAYLOAD_PROCESSING_COMMIT="${PAYLOAD_PROCESSING_COMMIT:-${IPP_IMAGE##*:}}"
 # Path to IPP repo (for arm64 image builds)
 IPP_REPO="${IPP_REPO:-$(cd "$PROJECT_ROOT/../ai-gateway-payload-processing" 2>/dev/null && pwd || echo "")}"
 
-# KServe (for LLMInferenceService / internal models)
-KSERVE_VERSION="${KSERVE_VERSION:-v0.15.2}"
-KSERVE_COMMIT="47894470ea49"  # opendatahub fork commit pinned in maas-controller go.mod
-LLMISVC_IMAGE="quay.io/opendatahub/odh-kserve-llmisvc-controller:odh-stable"
-
 ARCH="$(uname -m)"
 # Docker platform string (arm64 stays arm64, x86_64 becomes amd64)
 DOCKER_PLATFORM="linux/$(if [[ "$ARCH" == "x86_64" ]]; then echo amd64; else echo "$ARCH"; fi)"
@@ -84,7 +79,7 @@ ensure_ipp_repo() {
   fi
   if [[ ! -d "$IPP_REPO/.git" ]]; then
     echo "  Cloning ai-gateway-payload-processing..."
-    gh repo clone opendatahub-io/ai-gateway-payload-processing "$IPP_REPO"
+    git clone https://github.com/opendatahub-io/ai-gateway-payload-processing.git "$IPP_REPO"
   fi
   local current
   current="$(git -C "$IPP_REPO" rev-parse HEAD 2>/dev/null || echo "")"
@@ -443,7 +438,7 @@ fi
 
 # Required tools
 MISSING=()
-for tool in kind kubectl kustomize helm jq python3 gh; do
+for tool in kind kubectl kustomize helm jq python3 curl git; do
   if ! command -v "$tool" &>/dev/null; then
     MISSING+=("$tool")
   fi
@@ -492,6 +487,46 @@ EOF
 fi
 
 kubectl config use-context "kind-${KIND_CLUSTER_NAME}"
+
+# Check both APIs before changing a reused cluster. Leave existing CRDs and
+# their stored objects alone if the cluster needs a KServe upgrade.
+LLMISVC_CRDS=(llminferenceservices.serving.kserve.io llminferenceserviceconfigs.serving.kserve.io)
+installed_crds=0
+for crd in "${LLMISVC_CRDS[@]}"; do
+  definition=$(kubectl get crd "$crd" --ignore-not-found -o json)
+  [[ -n "$definition" ]] || continue
+  if ! jq -e 'any(.spec.versions[]; .name == "v1alpha2" and .served)' <<<"$definition" >/dev/null; then
+    fail "$crd does not serve v1alpha2. Use a fresh kind cluster for the E2E fixtures."
+    exit 1
+  fi
+  installed_crds=$((installed_crds + 1))
+done
+llmisvc_controller=$(kubectl get deployment llmisvc-controller-manager -n kserve --ignore-not-found -o json)
+if [[ $installed_crds -eq 1 || ( $installed_crds -eq 0 && -n "$llmisvc_controller" ) ]]; then
+  fail "Incomplete KServe installation. Use a fresh kind cluster for the E2E fixtures."
+  exit 1
+fi
+
+pin=$(awk '$1 == "replace" && $2 == "github.com/kserve/kserve" && $4 == "github.com/opendatahub-io/kserve" {
+  sub(/^.*-/, "", $5); print $5
+}' "$PROJECT_ROOT/maas-controller/go.mod")
+if [[ ! "$pin" =~ ^[0-9a-f]{12}$ ]]; then
+  fail "Cannot find the ODH KServe revision in maas-controller/go.mod"
+  exit 1
+fi
+if ! KSERVE_COMMIT=$(curl -fsSL "https://api.github.com/repos/opendatahub-io/kserve/commits/$pin" | jq -er '.sha') ||
+   [[ ! "$KSERVE_COMMIT" =~ ^[0-9a-f]{40}$ || "$KSERVE_COMMIT" != "$pin"* ]]; then
+  fail "Could not resolve the pinned KServe revision $pin"
+  exit 1
+fi
+LLMISVC_IMAGE="localhost/llmisvc-controller-manager:${KSERVE_COMMIT}"
+if [[ -n "$llmisvc_controller" ]]; then
+  installed_image=$(jq -r '.spec.template.spec.containers[] | select(.name == "manager") | .image' <<<"$llmisvc_controller")
+  if [[ "$installed_image" != "$LLMISVC_IMAGE" ]]; then
+    fail "Installed LLMIS controller image is $installed_image, expected $LLMISVC_IMAGE. Use a fresh kind cluster."
+    exit 1
+  fi
+fi
 
 # ─── Step 2: Gateway API CRDs ──────────────────────────────────────────────
 
@@ -902,16 +937,25 @@ else
   ok "MaaS CRDs installed"
 fi
 
-# KServe LLMInferenceService CRD — required by maas-controller at startup
-if kubectl get crd llminferenceservices.serving.kserve.io &>/dev/null; then
-  ok "KServe CRDs already installed"
-else
-  kubectl apply --server-side -f \
-    "https://raw.githubusercontent.com/opendatahub-io/kserve/${KSERVE_COMMIT}/config/crd/full/serving.kserve.io_llminferenceservices.yaml"
-  kubectl apply --server-side -f \
-    "https://raw.githubusercontent.com/opendatahub-io/kserve/${KSERVE_COMMIT}/config/crd/full/serving.kserve.io_llminferenceserviceconfigs.yaml"
-  kubectl wait --for=condition=Established crd/llminferenceservices.serving.kserve.io --timeout=60s
+TEMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TEMP_DIR"' EXIT
+
+# Reuse the pinned checkout for the CRDs, controller and templates.
+KSERVE_CLONE="$TEMP_DIR/kserve"
+echo "  Fetching opendatahub-io/kserve at $KSERVE_COMMIT..."
+git init -q "$KSERVE_CLONE"
+git -C "$KSERVE_CLONE" fetch -q --depth 1 https://github.com/opendatahub-io/kserve.git "$KSERVE_COMMIT"
+git -C "$KSERVE_CLONE" checkout -q --detach FETCH_HEAD
+
+if [[ $installed_crds -eq 0 ]]; then
+  # The bundle adds conversion webhooks that the individual CRD files omit.
+  kustomize build "$KSERVE_CLONE/config/crd/full/llmisvc" | kubectl apply --server-side -f -
+  for crd in "${LLMISVC_CRDS[@]}"; do
+    kubectl wait --for=condition=Established "crd/$crd" --timeout=60s
+  done
   ok "KServe CRDs installed"
+else
+  ok "KServe CRDs already serve v1alpha2"
 fi
 
 # ─── Step 7b: KServe controller (for LLMInferenceService / internal models) ─
@@ -932,46 +976,52 @@ else
 fi
 
 # LLMInferenceService controller — separate binary in the opendatahub kserve fork
-if kubectl get deployment llmisvc-controller-manager -n kserve &>/dev/null; then
-  ok "LLMIS controller already installed"
-else
-  # Clone opendatahub kserve fork to get the deployment manifests
-  KSERVE_CLONE="/tmp/opendatahub-kserve"
-  if [[ ! -d "$KSERVE_CLONE" ]]; then
-    echo "  Cloning opendatahub-io/kserve..."
-    gh repo clone opendatahub-io/kserve "$KSERVE_CLONE" -- --depth 1 2>&1 | tail -1
-  fi
+if [[ -z "$llmisvc_controller" ]]; then
+  # The published ODH image enables OpenShift watches that the vanilla
+  # controller role does not cover. Build the default controller on both architectures.
+  echo "  Building llmisvc-controller for $ARCH..."
+  (cd "$KSERVE_CLONE" && docker buildx build --platform "$DOCKER_PLATFORM" --load \
+    -f llmisvc-controller.Dockerfile \
+    -t "$LLMISVC_IMAGE" . 2>&1 | tail -3)
+  kind load docker-image --name "$KIND_CLUSTER_NAME" "$LLMISVC_IMAGE"
 
-  # Build arm64 image if needed
-  if [[ "$ARCH" == "arm64" ]]; then
-    echo "  Building llmisvc-controller for arm64..."
-    (cd "$KSERVE_CLONE" && docker buildx build --platform "$DOCKER_PLATFORM" --load \
-      -f llmisvc-controller.Dockerfile \
-      -t "$LLMISVC_IMAGE" . 2>&1 | tail -3)
-    kind load docker-image "$LLMISVC_IMAGE" --name "$KIND_CLUSTER_NAME"
-  fi
-
-  # Deploy the llmisvc controller via kustomize (this also installs CRDs for LLMInferenceServiceConfig)
-  kustomize build "$KSERVE_CLONE/config/llmisvc/" | kubectl apply --server-side -f - 2>&1 | tail -5
-  kubectl rollout status deployment/llmisvc-controller-manager -n kserve --timeout=120s
-
-  # Apply LLMInferenceServiceConfig templates AFTER the CRD and webhook are ready.
-  # These templates tell the LLMIS controller how to create pods, routes, etc.
-  kubectl wait --for=condition=Established crd/llminferenceserviceconfigs.serving.kserve.io --timeout=30s
-  echo "  Waiting for LLMIS webhook to be ready..."
-  _retries=0
-  while [[ $_retries -lt 12 ]]; do
-    if kubectl apply -f "$KSERVE_CLONE/config/llmisvcconfig/config-llm-template.yaml" -n kserve 2>/dev/null; then
-      break
-    fi
-    sleep 5
-    _retries=$((_retries + 1))
-  done
-  for f in "$KSERVE_CLONE"/config/llmisvcconfig/config-*.yaml; do
-    kubectl apply -f "$f" -n kserve
-  done
-  ok "LLMIS controller installed"
+  # The upstream manifest uses :latest and always pulls, even for a locally loaded image.
+  cat > "$KSERVE_CLONE/kustomization.yaml" <<EOF
+resources:
+- config/llmisvc
+patches:
+- patch: |
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: llmisvc-controller-manager
+      namespace: kserve
+    spec:
+      template:
+        spec:
+          containers:
+          - name: manager
+            image: $LLMISVC_IMAGE
+            imagePullPolicy: Never
+EOF
+  kustomize build "$KSERVE_CLONE" | kubectl apply --server-side -f - 2>&1 | tail -5
 fi
+
+# A previous run may have stopped after creating the Deployment or partway
+# through installing templates. Finish both steps on every run.
+kubectl rollout status deployment/llmisvc-controller-manager -n kserve --timeout=120s
+echo "  Waiting for the LLMIS webhook and applying templates..."
+for attempt in {1..12}; do
+  if kubectl apply -k "$KSERVE_CLONE/config/llmisvcconfig" -n kserve; then
+    break
+  fi
+  if [[ $attempt -eq 12 ]]; then
+    fail "Could not apply the LLMIS templates"
+    exit 1
+  fi
+  sleep 5
+done
+ok "LLMIS controller and templates installed"
 
 # ─── Step 8: Gateway ───────────────────────────────────────────────────────
 
@@ -1094,9 +1144,6 @@ kubectl create namespace "$SUBSCRIPTION_NAMESPACE" --dry-run=client -o yaml | ku
 
 # Build a small local kustomize wrapper for maas-controller only.
 # The controller then reconciles maas-api and payload-processing via Tenant.
-TEMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TEMP_DIR"' EXIT
-
 # Symlink deployment dir so kustomize can reference it with relative paths.
 ln -s "$PROJECT_ROOT/deployment" "$TEMP_DIR/deployment"
 
@@ -1263,7 +1310,7 @@ if kubectl get llminferenceservice sim-internal -n "$INTERNAL_MODEL_NAMESPACE" &
 else
   echo "  Deploying internal model (llm-d simulator)..."
   kubectl apply -f - <<EOF
-apiVersion: serving.kserve.io/v1alpha1
+apiVersion: serving.kserve.io/v1alpha2
 kind: LLMInferenceService
 metadata:
   name: sim-internal

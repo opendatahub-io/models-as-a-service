@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/authpolicy"
@@ -26,7 +27,41 @@ const (
 	PhaseActive   = "Active"
 	PhaseDegraded = "Degraded"
 	PhaseFailed   = "Failed"
+	PhaseInvalid  = "Invalid"
 )
+
+// MaaSModelRef spec.modelRef.kind values.
+// modelRefLLMISvcLegacy is the pre-rename spelling; objects created before the
+// rename keep it, and the controller still registers a handler for it.
+const (
+	modelRefLLMISvc       = "LLMInferenceService"
+	modelRefLLMISvcLegacy = "llmisvc"
+	modelRefExternalModel = "ExternalModel"
+)
+
+// phaseFromReady preserves the phase used by the gateway and error responses.
+// Only Ready=False distinguishes failures by reason. Missing status means
+// unreconciled, while Unknown and unfamiliar reasons map to Pending.
+func phaseFromReady(status metav1.ConditionStatus, reason string) string {
+	switch status {
+	case "":
+		return ""
+	case metav1.ConditionTrue:
+		return PhaseActive
+	case metav1.ConditionUnknown:
+		return PhasePending
+	case metav1.ConditionFalse:
+		switch reason {
+		case "PartialFailure":
+			return PhaseDegraded
+		case "ReconcileFailed":
+			return PhaseFailed
+		case "InvalidSpec":
+			return PhaseInvalid
+		}
+	}
+	return PhasePending
+}
 
 // Lister provides access to MaaSSubscription resources from an informer cache.
 type Lister interface {
@@ -129,42 +164,99 @@ func (s *Selector) buildModelIndex() map[string]*unstructured.Unstructured {
 	return index
 }
 
-// resolveModelAlias maps a body-based-routing model identity (e.g. publisher ID
-// or targetModel) back to canonical "namespace/name" using MaaSModelRef
-// status.resolvedModelAlias. Returns the input unchanged when no alias matches,
-// or when several MaaSModelRefs carry the alias: a shared model has one
-// modelRef per tenant in the model's namespace, and distinct models may share
-// a client-facing name across namespaces — rewriting to an arbitrary carrier
-// would fail every other tenant's subscription matching. The raw name is left
-// for findModelRef to match against the caller's own subscription, which is
-// the tenant-scoped disambiguator.
-func (s *Selector) resolveModelAlias(requestedModel string) string {
-	if s.modelLister == nil || requestedModel == "" {
-		return requestedModel
+// A model can have a different MaaSModelRef in each subscription. Keep the
+// caller's spelling for denials and resolve service paths before filtering refs.
+type modelRequest struct {
+	client          string
+	model           string
+	serviceRefs     map[string]string // namespace/ref to resolved tenant for this service
+	externalTenants map[string]bool   // tenants serving an ExternalModel at this path
+}
+
+// resolveModelRequest uses the same snapshot as subscription enrichment.
+// Body aliases can contain slashes. A known alias, even a shared one, must
+// never be reinterpreted as a service path.
+func resolveModelRequest(index map[string]*unstructured.Unstructured, client string) modelRequest {
+	req := modelRequest{client: client, model: client}
+	if client == "" {
+		return req
 	}
-	items, err := s.modelLister.List()
-	if err != nil {
-		return requestedModel
+	ns, service, pair := strings.Cut(client, "/")
+	pair = pair && ns != "" && service != "" && !strings.Contains(service, "/")
+	if pair {
+		req.serviceRefs = make(map[string]string)
+		req.externalTenants = make(map[string]bool)
 	}
-	resolved := ""
-	for _, u := range items {
-		alias, found, _ := unstructured.NestedString(u.Object, "status", "resolvedModelAlias")
-		if !found || alias != requestedModel {
+	var resolved string
+	for key, u := range index {
+		alias, _, _ := unstructured.NestedString(u.Object, "status", "resolvedModelAlias")
+		if alias == client {
+			if resolved != "" {
+				// Leave shared aliases to findModelRef in the caller's subscription.
+				return modelRequest{client: client, model: client}
+			}
+			resolved = key
+		}
+		if !pair || resolved != "" || u.GetNamespace() != ns {
 			continue
 		}
-		if resolved != "" {
-			// The alias is shared by several MaaSModelRefs (per-tenant
-			// modelRefs for one shared model, or distinct models with one
-			// client-facing name): leave the raw name so findModelRef
-			// matches it against the caller's own subscription.
-			return requestedModel
+		kind, _, _ := unstructured.NestedString(u.Object, "spec", "modelRef", "kind")
+		switch kind {
+		case modelRefLLMISvc, modelRefLLMISvcLegacy:
+			name, _, _ := unstructured.NestedString(u.Object, "spec", "modelRef", "name")
+			if name == service {
+				tenant, _, _ := unstructured.NestedString(u.Object, "status", "resolvedTenantRef")
+				req.serviceRefs[key] = tenant
+			}
+		case modelRefExternalModel:
+			// An external route can claim the same path even when the
+			// subscription does not include its ref. The cache spans tenants.
+			if alias == service {
+				tenant, _, _ := unstructured.NestedString(u.Object, "status", "resolvedTenantRef")
+				req.externalTenants[tenant] = true
+			}
 		}
-		resolved = u.GetNamespace() + "/" + u.GetName()
 	}
 	if resolved != "" {
-		return resolved
+		return modelRequest{client: client, model: resolved}
 	}
-	return requestedModel
+	return req
+}
+
+// forSubscription returns false on a conflicting path. Filtering first
+// could make an ambiguous pair look unique to a less privileged caller.
+func (req modelRequest) forSubscription(sub *subscription) (string, bool) {
+	if len(req.serviceRefs) == 0 {
+		return req.model, true
+	}
+	ns, name, _ := strings.Cut(req.model, "/")
+	var match string
+	for _, ref := range sub.ModelRefs {
+		if ref.Namespace != ns {
+			continue
+		}
+		key := ns + "/" + ref.Name
+		if _, ok := req.serviceRefs[key]; !ok {
+			continue
+		}
+		if match != "" && match != key {
+			return "", false
+		}
+		match = key
+	}
+	if match == "" || match == req.model {
+		return req.model, true
+	}
+	if req.externalTenants[req.serviceRefs[match]] {
+		return "", false
+	}
+	// A different ref already claiming this path cannot be substituted.
+	for _, ref := range sub.ModelRefs {
+		if ref.Namespace == ns && (ref.Name == name || ref.ModelName == name) && ns+"/"+ref.Name != match {
+			return "", false
+		}
+	}
+	return match, true
 }
 
 // subscription represents a parsed MaaSSubscription for selection.
@@ -178,13 +270,14 @@ type subscription struct {
 	Users                    []string
 	Priority                 int32
 	MaxLimit                 int64
+	InferencePriorityClass   string
 	AssociatedOrganizationID string
 	OrganizationID           string
 	CostCenter               string
 	Labels                   map[string]string
 	Headers                  map[string][]string
 	ModelRefs                []ModelRefInfo
-	Phase                    string                 // status.phase: "Active", "Failed", "Pending", or ""
+	Phase                    string                 // derived from the Ready condition, see phaseFromReady
 	Ready                    bool                   // computed from status.conditions Ready condition
 	DeletionTimestamp        *string                // metadata.deletionTimestamp (set when being deleted)
 	TokenRateLimitStatuses   []TokenRateLimitStatus // per-model TRLP status from status.tokenRateLimitStatuses
@@ -210,8 +303,7 @@ func (s *Selector) GetAllAccessible(groups []string, username string) ([]*Select
 			continue
 		}
 
-		// Allowlist: only include Active and Degraded subscriptions
-		// Exclude Failed, Pending, empty (unreconciled), unknown phases, and deleting subscriptions
+		// Only Active and Degraded subscriptions contribute to the default model list.
 		if sub.Phase != PhaseActive && sub.Phase != PhaseDegraded {
 			continue
 		}
@@ -616,42 +708,30 @@ func authorizedSelectionSubscription(sub *subscription, authorizedSet map[authpo
 func (s *Selector) selectExplicit(
 	ctx context.Context,
 	subscriptions []subscription,
-	requestedSubscription, requestedModel, clientModel, username string,
+	requestedSubscription string,
+	req modelRequest,
+	username string,
 	groups []string,
 	authorizedSet map[authpolicy.ModelKey]bool,
 ) (*SelectResponse, error) {
 	for _, sub := range subscriptions {
-		qualifiedName := fmt.Sprintf("%s/%s", sub.Namespace, sub.Name)
-		if qualifiedName == requestedSubscription {
-			if subscriptionIsDeleting(&sub) {
-				continue
-			}
-			if !userHasAccess(&sub, username, groups) {
-				return nil, &AccessDeniedError{Subscription: requestedSubscription}
-			}
-			if requestedModel != "" && authorizedSet == nil && !subscriptionIncludesModel(&sub, requestedModel) {
-				return nil, &ModelNotInSubscriptionError{Subscription: requestedSubscription, Model: requestedModel}
-			}
-			return s.completeSelection(ctx, &sub, requestedSubscription, requestedModel, clientModel, authorizedSet)
+		if sub.Name != requestedSubscription && sub.Namespace+"/"+sub.Name != requestedSubscription {
+			continue
 		}
-	}
-
-	if !strings.Contains(requestedSubscription, "/") {
-		for _, sub := range subscriptions {
-			if sub.Name != requestedSubscription {
-				continue
-			}
-			if subscriptionIsDeleting(&sub) {
-				continue
-			}
-			if !userHasAccess(&sub, username, groups) {
-				return nil, &AccessDeniedError{Subscription: requestedSubscription}
-			}
-			if requestedModel != "" && authorizedSet == nil && !subscriptionIncludesModel(&sub, requestedModel) {
-				return nil, &ModelNotInSubscriptionError{Subscription: requestedSubscription, Model: requestedModel}
-			}
-			return s.completeSelection(ctx, &sub, requestedSubscription, requestedModel, clientModel, authorizedSet)
+		if subscriptionIsDeleting(&sub) {
+			continue
 		}
+		if !userHasAccess(&sub, username, groups) {
+			return nil, &AccessDeniedError{Subscription: requestedSubscription}
+		}
+		model, ok := req.forSubscription(&sub)
+		if !ok {
+			return nil, &ModelAccessDeniedError{Subscription: requestedSubscription, Model: req.client}
+		}
+		if model != "" && authorizedSet == nil && !subscriptionIncludesModel(&sub, model) {
+			return nil, &ModelNotInSubscriptionError{Subscription: requestedSubscription, Model: req.client}
+		}
+		return s.completeSelection(ctx, &sub, requestedSubscription, model, req.client, authorizedSet)
 	}
 
 	return nil, &SubscriptionNotFoundError{Subscription: requestedSubscription}
@@ -670,12 +750,9 @@ func (s *Selector) SelectWithContext(ctx context.Context, groups []string, usern
 		return nil, errors.New("either groups or username must be provided")
 	}
 
-	// Denials echo the model as the caller sent it: the alias-resolved
-	// identity names a MaaSModelRef the caller may not be authorized for.
-	clientModel := requestedModel
-	requestedModel = s.resolveModelAlias(requestedModel)
-
-	subscriptions, err := s.loadSubscriptions()
+	index := s.buildModelIndex()
+	req := resolveModelRequest(index, requestedModel)
+	subscriptions, err := s.loadSubscriptionsWithIndex(index)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load subscriptions: %w", err)
 	}
@@ -692,55 +769,43 @@ func (s *Selector) SelectWithContext(ctx context.Context, groups []string, usern
 	}
 
 	if requestedSubscription != "" {
-		return s.selectExplicit(ctx, subscriptions, requestedSubscription, requestedModel, clientModel, username, groups, authorizedSet)
+		return s.selectExplicit(ctx, subscriptions, requestedSubscription, req, username, groups, authorizedSet)
 	}
 
-	// Auto-selection
-	var accessibleSubs []subscription
-	for _, sub := range subscriptions {
-		if subscriptionIsDeleting(&sub) {
+	// Auto-selection may resolve the same path to a different ref in each subscription.
+	var selected *subscription
+	var selectedModel string
+	var subNames []string
+	modelMatched := false
+	for i := range subscriptions {
+		sub := &subscriptions[i]
+		if subscriptionIsDeleting(sub) || !userHasAccess(sub, username, groups) {
 			continue
 		}
-		if userHasAccess(&sub, username, groups) {
-			// The unfiltered view can be ambiguous (several refs sharing a
-			// client-facing name in one namespace) while the authorized
-			// subset is not: admit the subscription when either view
-			// includes the model and let the authorization filter decide.
-			if requestedModel != "" &&
-				!subscriptionIncludesModel(&sub, requestedModel) &&
-				!subscriptionIncludesModel(authorizedSelectionSubscription(&sub, authorizedSet), requestedModel) {
-				continue
-			}
-			accessibleSubs = append(accessibleSubs, sub)
+		model, ok := req.forSubscription(sub)
+		if !ok {
+			continue
 		}
+		// Shared aliases may only be unambiguous in the authorized subset.
+		if model != "" && !subscriptionIncludesModel(sub, model) &&
+			!subscriptionIncludesModel(authorizedSelectionSubscription(sub, authorizedSet), model) {
+			continue
+		}
+		modelMatched = true
+		if model != "" && authorizedSet != nil && !isResolvedModelAuthorized(sub, model, authorizedSet) {
+			continue
+		}
+		selected, selectedModel = sub, model
+		subNames = append(subNames, sub.Name)
 	}
-
-	// Filter auto-selection candidates by model authorization before ambiguity check
-	modelMatched := len(accessibleSubs) > 0
-	if requestedModel != "" && authorizedSet != nil {
-		authorizedSubs := make([]subscription, 0, len(accessibleSubs))
-		for i := range accessibleSubs {
-			if isResolvedModelAuthorized(&accessibleSubs[i], requestedModel, authorizedSet) {
-				authorizedSubs = append(authorizedSubs, accessibleSubs[i])
-			}
-		}
-		if modelMatched && len(authorizedSubs) == 0 {
+	if selected == nil {
+		if modelMatched {
 			return nil, &AccessDeniedError{}
 		}
-		accessibleSubs = authorizedSubs
-	}
-
-	if len(accessibleSubs) == 0 {
 		return nil, &NoSubscriptionError{}
 	}
-
-	if len(accessibleSubs) == 1 {
-		return s.completeSelection(ctx, &accessibleSubs[0], accessibleSubs[0].Name, requestedModel, clientModel, authorizedSet)
-	}
-
-	subNames := make([]string, len(accessibleSubs))
-	for i, sub := range accessibleSubs {
-		subNames[i] = sub.Name
+	if len(subNames) == 1 {
+		return s.completeSelection(ctx, selected, selected.Name, selectedModel, req.client, authorizedSet)
 	}
 	return nil, &MultipleSubscriptionsError{Subscriptions: subNames}
 }
@@ -886,12 +951,14 @@ func subscriptionIsDeleting(sub *subscription) bool {
 
 // loadSubscriptions fetches and parses MaaSSubscription resources.
 func (s *Selector) loadSubscriptions() ([]subscription, error) {
+	return s.loadSubscriptionsWithIndex(s.buildModelIndex())
+}
+
+func (s *Selector) loadSubscriptionsWithIndex(modelIndex map[string]*unstructured.Unstructured) ([]subscription, error) {
 	objects, err := s.lister.List()
 	if err != nil {
 		return nil, err
 	}
-
-	modelIndex := s.buildModelIndex()
 
 	subscriptions := make([]subscription, 0, len(objects))
 	for _, obj := range objects {
@@ -927,9 +994,9 @@ func (s *Selector) enrichModelRefs(refs []ModelRefInfo, index map[string]*unstru
 			}
 			kind, _, _ := unstructured.NestedString(u.Object, "spec", "modelRef", "kind")
 			switch kind {
-			case "ExternalModel":
+			case modelRefExternalModel:
 				refs[i].Source = "external"
-			case "LLMInferenceService":
+			case modelRefLLMISvc, modelRefLLMISvcLegacy:
 				refs[i].Source = "internal"
 			}
 			if alias, ok, _ := unstructured.NestedString(u.Object, "status", "resolvedModelAlias"); ok && alias != "" {
@@ -1003,6 +1070,8 @@ func parseSubscription(obj *unstructured.Unstructured) (subscription, error) {
 		}
 	}
 
+	sub.InferencePriorityClass = parseInferencePriorityClass(spec)
+
 	// Parse modelRefs
 	if modelRefs, found, _ := unstructured.NestedSlice(spec, "modelRefs"); found {
 		for _, modelRef := range modelRefs {
@@ -1033,34 +1102,11 @@ func parseSubscription(obj *unstructured.Unstructured) (subscription, error) {
 		}
 	}
 
-	// Parse status.phase with validation
+	readyStatus, reason := models.ReadyCondition(obj)
+	sub.Ready = readyStatus == metav1.ConditionTrue
+	sub.Phase = phaseFromReady(readyStatus, reason)
+
 	if status, found, _ := unstructured.NestedMap(obj.Object, "status"); found {
-		if phase, ok := status["phase"].(string); ok {
-			// Normalize whitespace and validate against known phases
-			phase = strings.TrimSpace(phase)
-			switch phase {
-			case PhaseActive, PhaseDegraded, PhaseFailed, PhasePending:
-				sub.Phase = phase
-			default:
-				// Unknown phase value - keep raw for debugging but will be rejected by health checks
-				sub.Phase = phase
-			}
-		}
-
-		// Parse status.conditions to extract Ready condition
-		if conditions, found, _ := unstructured.NestedSlice(status, "conditions"); found {
-			for _, condRaw := range conditions {
-				if condMap, ok := condRaw.(map[string]any); ok {
-					condType, _ := condMap["type"].(string)
-					if condType == "Ready" {
-						condStatus, _ := condMap["status"].(string)
-						sub.Ready = condStatus == "True"
-						break
-					}
-				}
-			}
-		}
-
 		parseFlowControlStatuses(status, &sub)
 
 		// Parse status.tokenRateLimitStatuses to extract TRLP health
@@ -1288,26 +1334,17 @@ func findModelRef(sub *subscription, requestedModel string) *ModelRefInfo {
 	return nil
 }
 
-// checkModelHealth validates subscription phase and model health.
-// Returns error if subscription is not in Active/Degraded phase or if model is unhealthy in Degraded subscriptions.
-//
-// Two validation paths:
-// 1. API key creation (requestedModel=""): Allow Active/Degraded/Pending, block Failed/unreconciled.
-// Rationale: Users can create keys while subscription is setting up (Pending), but enforcement
-// happens at inference time. Failed subscriptions blocked to prevent key spam on broken subscriptions.
-// 2. Inference (requestedModel set): Strict allowlist of Active/Degraded only.
-// Blocks Pending/Failed/unreconciled at authorization time.
+// checkModelHealth allows named key creation and model listing for Active,
+// Degraded, Pending and Invalid subscriptions. Inference requires Active or
+// Degraded and checks the requested model's rate limits for Degraded.
 func checkModelHealth(sub *subscription, requestedModel string) error {
-	// API key creation path: Allow Active, Degraded, Pending
-	// Block Failed (prevents key spam on permanently broken subscriptions)
-	// Block unreconciled (empty phase)
 	if requestedModel == "" {
 		if sub.Phase == "" {
 			return &ModelUnhealthyError{
 				Subscription: sub.Name,
 				Phase:        sub.Phase,
 				Reason:       "SubscriptionNotReady",
-				Message:      "subscription is unreconciled (no status.phase set)",
+				Message:      "subscription is unreconciled (no Ready condition)",
 			}
 		}
 		if sub.Phase == PhaseFailed {
@@ -1318,11 +1355,9 @@ func checkModelHealth(sub *subscription, requestedModel string) error {
 				Message:      "subscription is in Failed phase (cannot create API keys)",
 			}
 		}
-		return nil // Allow Active, Degraded, Pending for API key creation
+		return nil
 	}
 
-	// Inference path: Allowlist only Active and Degraded subscriptions
-	// Reject Failed, Pending, unreconciled, and unknown phases
 	if sub.Phase != PhaseActive && sub.Phase != PhaseDegraded {
 		phaseDisplay := sub.Phase
 		if phaseDisplay == "" {
@@ -1540,6 +1575,8 @@ func (s *Selector) toResponseWithResolvedModel(sub *subscription, resolvedModel 
 	resp := toResponse(sub)
 	resp.ResolvedModel = resolvedModel
 	resp.FairnessID = s.tenantName
+	resp.PriorityClass = effectiveInferencePriorityClass(sub)
+	resp.IdentityResolutionOutcome = IdentityResolutionOutcomeSubscription
 	if sub == nil {
 		return resp
 	}
@@ -1556,6 +1593,27 @@ func (s *Selector) toResponseWithResolvedModel(sub *subscription, resolvedModel 
 		resp.RateLimitID = RateLimitIDFor(sub.Namespace, sub.Name, resolvedModel)
 	}
 	return resp
+}
+
+func parseInferencePriorityClass(spec map[string]any) string {
+	// Existing subscriptions predate this field and API-server defaulting may
+	// not have rewritten their persisted spec. Treat every value other than
+	// the explicit sheddable contract value as critical.
+	if class, found, _ := unstructured.NestedString(spec, "inferencePriorityClass"); found &&
+		class == InferencePriorityClassSheddable {
+		return InferencePriorityClassSheddable
+	}
+	return InferencePriorityClassCritical
+}
+
+// effectiveInferencePriorityClass mirrors the CRD default without importing
+// maas-controller's Go module. maas-api reads unstructured CRs, so an omitted
+// field must behave identically to an explicitly critical field.
+func effectiveInferencePriorityClass(sub *subscription) string {
+	if sub == nil || sub.InferencePriorityClass != InferencePriorityClassSheddable {
+		return InferencePriorityClassCritical
+	}
+	return InferencePriorityClassSheddable
 }
 
 // NoSubscriptionError indicates no matching subscription found.

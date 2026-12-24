@@ -17,7 +17,7 @@
 # GPU: add nodeSelector/tolerations and `nvidia.com/gpu` limits; switch image to vllm-cuda-rhel9.
 #
 # Requires: registry.redhat.io pull secret, AVX2 for CPU inference (see RHAII docs).
-apiVersion: serving.kserve.io/v1alpha1
+apiVersion: serving.kserve.io/v1alpha2
 kind: LLMInferenceService
 metadata:
   # With namePrefix in kustomization.yaml → LLMIS name granite-3-1-8b-rhelai-modelcar-single-node-cpu

@@ -236,7 +236,7 @@ flowchart TB
 ```
 
 - Single binary: **manager** runs four reconcilers (Tenant + three subscription reconcilers).
-- Registers **Kubernetes core**, **Gateway API**, **KServe (v1alpha1)**, and **MaaS (v1alpha1)** schemes; uses **unstructured** for Kuadrant resources.
+- Registers **Kubernetes core**, **Gateway API**, **KServe (v1alpha2)**, and **MaaS (v1alpha1)** schemes; uses **unstructured** for Kuadrant resources.
 - Reads/writes MaaS CRs, HTTPRoutes, Gateways, AuthPolicies, TokenRateLimitPolicies, and LLMInferenceServices (read-only for model metadata/routes).
 
 ---

@@ -17,6 +17,7 @@ limitations under the License.
 package maas
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,9 +38,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -63,6 +67,10 @@ import (
 type MaaSAuthPolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// apiReader checks live Gateway claims and legacy policy metadata.
+	apiReader client.Reader
+
 	// InfraNamespace is the infrastructure namespace where maas-api service is deployed.
 	// Used to construct the subscription selector endpoint URL.
 	InfraNamespace string
@@ -75,6 +83,9 @@ type MaaSAuthPolicyReconciler struct {
 	GatewayName string
 	// GatewayNamespace is the namespace of the Gateway used for model HTTPRoutes.
 	GatewayNamespace string
+
+	// AITenantNamespace is the infrastructure namespace where AITenant CRs live.
+	AITenantNamespace string
 
 	// TenantNamespaceDiscoveryEnabled enables AITenant-labeled tenant namespaces.
 	TenantNamespaceDiscoveryEnabled bool
@@ -103,6 +114,13 @@ type MaaSAuthPolicyReconciler struct {
 
 	// enqueueGuardrailPolicy is connected before controller workers start.
 	enqueueGuardrailPolicy func(reconcile.Request)
+
+	// accessEnforced is the source of AccessEnforced, so that a data plane without a gateway
+	// AuthPolicy can bring its own. Nil reads the gateway AuthPolicy.
+	accessEnforced func(context.Context, maasv1alpha1.TenantGatewayRef) (enforcement, error)
+
+	// clock measures the enforcement confirmation window. Nil uses wall time.
+	clock clock.PassiveClock
 }
 
 // oidcConfig holds resolved OIDC configuration from AITenant or a legacy Tenant CR.
@@ -180,7 +198,7 @@ func (r *MaaSAuthPolicyReconciler) fetchTenantPlatformContext(ctx context.Contex
 				return nil, allowErr
 			}
 			if allowed {
-				return nil, fmt.Errorf("MaasTenantConfig %s/%s not found; refusing to use default platform context for discovered tenant namespace", tenantNamespace, maasv1alpha1.MaasTenantConfigInstanceName)
+				return nil, fmt.Errorf("MaasTenantConfig %s/%s not found; refusing to use default platform context for discovered tenant namespace: %w", tenantNamespace, maasv1alpha1.MaasTenantConfigInstanceName, err)
 			}
 			platformContext := tenantreconcile.PlatformContext{
 				GatewayRef: fallbackTenantGatewayRef(r.GatewayName, r.GatewayNamespace),
@@ -327,32 +345,78 @@ func (r *MaaSAuthPolicyReconciler) targetMaaSAPIReady(ctx context.Context, tenan
 // data path for this tenant. The check covers all MaaSAuthPolicies in the tenant
 // namespace so one newly added policy cannot switch the shared gateway callbacks
 // while another policy still depends on the working legacy path.
-func (r *MaaSAuthPolicyReconciler) hasLegacyModelAuthPolicy(ctx context.Context, policyNamespace string) (bool, error) {
+// current is the policy a pass has read live, or nil. The cached list can miss a
+// model that was just added to it, and the pass would remove that model's rule.
+func (r *MaaSAuthPolicyReconciler) hasLegacyModelAuthPolicy(ctx context.Context, policyNamespace string, current *maasv1alpha1.MaaSAuthPolicy) (bool, error) {
 	policies := &maasv1alpha1.MaaSAuthPolicyList{}
 	if err := r.List(ctx, policies, client.InNamespace(policyNamespace)); err != nil {
 		return false, fmt.Errorf("list MaaSAuthPolicies for upgrade cutover: %w", err)
 	}
-
-	checkedModels := make(map[string]struct{})
+	if current != nil {
+		policies.Items = append(policies.Items, *current)
+	}
+	referenced := make(map[string]sets.Set[string])
 	for i := range policies.Items {
 		policy := &policies.Items[i]
 		if !policy.GetDeletionTimestamp().IsZero() {
 			continue
 		}
 		for _, ref := range policy.Spec.ModelRefs {
-			modelKey := ref.Namespace + "/" + ref.Name
-			if _, checked := checkedModels[modelKey]; checked {
+			key := modelAuthPolicyKey(ref.Namespace, ref.Name)
+			// Model references are only length-checked. An invalid key cannot
+			// match an existing policy and must not become an API request.
+			if len(validation.IsDNS1123Label(key.Namespace)) > 0 || len(validation.IsDNS1123Subdomain(key.Name)) > 0 {
 				continue
 			}
-			checkedModels[modelKey] = struct{}{}
-			exists, err := r.modelAuthPolicyExists(ctx, ref.Namespace, ref.Name)
-			if err != nil {
-				return false, err
+			if referenced[key.Namespace] == nil {
+				referenced[key.Namespace] = sets.New[string]()
 			}
-			if exists {
+			referenced[key.Namespace].Insert(key.Name)
+		}
+	}
+
+	// A legacy policy still gates cutover if its labels were removed.
+	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
+	for namespace, names := range referenced {
+		found, err := hasLegacyPolicyInNamespace(ctx, reader, namespace, names)
+		if err != nil || found {
+			return found, err
+		}
+	}
+	return false, nil
+}
+
+func hasLegacyPolicyInNamespace(ctx context.Context, reader client.Reader, namespace string, names sets.Set[string]) (bool, error) {
+	// Batch lookups for models in the same namespace. If unrelated policies
+	// fill as many pages as we have names, finish with exact reads.
+	opts := &client.ListOptions{Namespace: namespace, Limit: 500}
+	for page := 0; len(names) > 1 && page < len(names); page++ {
+		existing := &metav1.PartialObjectMetadataList{}
+		existing.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
+		if err := reader.List(ctx, existing, opts); err != nil {
+			return false, fmt.Errorf("list AuthPolicies for upgrade cutover: %w", err)
+		}
+		for i := range existing.Items {
+			if names.Has(existing.Items[i].Name) {
 				return true, nil
 			}
 		}
+		opts.Continue = existing.GetContinue()
+		if opts.Continue == "" {
+			return false, nil
+		}
+	}
+	for name := range names {
+		policy := &metav1.PartialObjectMetadata{}
+		policy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
+		key := client.ObjectKey{Namespace: namespace, Name: name}
+		if err := reader.Get(ctx, key, policy); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, fmt.Errorf("get AuthPolicy %s for upgrade cutover: %w", key, err)
+		}
+		return true, nil
 	}
 	return false, nil
 }
@@ -404,8 +468,6 @@ const (
 	celGroups = `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
 		`? (has(auth.metadata.apiKeyValidation.groups) ? auth.metadata.apiKeyValidation.groups : []) : ` +
 		celNonAPIKeyGroups
-	// celGroupsString is celGroups as one comma-separated string, the form metrics labels read.
-	celGroupsString           = `(` + celGroups + `).join(",")`
 	celAPIKeyGroupsHeaderJSON = `(has(auth.metadata.apiKeyValidation.groupsJSON) ` +
 		`? auth.metadata.apiKeyValidation.groupsJSON ` +
 		`: (has(auth.metadata.apiKeyValidation.groups) ` +
@@ -414,6 +476,7 @@ const (
 		`: '[]'))`
 
 	safeGroupNamePattern              = groupname.Pattern
+	safeRequestIDPattern              = `^[A-Za-z0-9._-]{1,128}$`
 	celOIDCGroupsSafe                 = `auth.identity.groups.all(g, type(g) == string && g.matches('` + safeGroupNamePattern + `'))`
 	celCanonicalOrganizationID        = `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
 	celCanonicalOrganizationIDPattern = celCanonicalOrganizationID + `$`
@@ -456,6 +519,12 @@ const (
 	celSubscription = `(has(auth.metadata) && has(auth.metadata.apiKeyValidation)) ` +
 		`? auth.metadata.apiKeyValidation.subscription : ` +
 		`("x-maas-subscription" in request.headers ? request.headers["x-maas-subscription"] : "")`
+	// Envoy can merge repeated request-ID headers into one comma-joined string.
+	// Forward the first bounded, safe value to maas-api; Envoy generates and
+	// normalizes the request ID before Authorino evaluates the expression.
+	celRequestIDValid = `("x-request-id" in request.headers && request.headers["x-request-id"].split(",")[0].matches('` +
+		safeRequestIDPattern + `'))`
+	celRequestID = `(` + celRequestIDValid + ` ? request.headers["x-request-id"].split(",")[0] : "")`
 
 	// celSubscriptionInfoPresent is true when the subscription-info metadata call ran and
 	// returned JSON. The call is skipped off model routes and for rejected API keys, and
@@ -520,6 +589,9 @@ const (
 // maasGatewayAuthPolicyName is the singleton AuthPolicy that targets the Gateway.
 // All MaaSAuthPolicy CRs share this one policy; model identity is resolved dynamically.
 const maasGatewayAuthPolicyName = "maas-gateway-auth"
+
+// tenantAuthPolicySuffix ends the name of the AuthPolicy on a tenant's own Gateway.
+const tenantAuthPolicySuffix = "-maas-auth"
 
 // legacyGatewayDefaultAuthPolicyName is the pre-#912 static deny AuthPolicy removed in
 // favor of maas-gateway-auth. Kept only for upgrade cleanup of stale cluster resources.
@@ -614,14 +686,27 @@ func (r *MaaSAuthPolicyReconciler) withMetadataCache(rule map[string]any, expres
 // Reconcile is part of the main kubernetes reconciliation loop
 const maasAuthPolicyFinalizer = "maas.opendatahub.io/authpolicy-cleanup"
 
+const (
+	pendingPollInterval = 10 * time.Second
+
+	// The engine has reported a policy state. Poll only as a safety net for missed events.
+	settledPollInterval = 5 * time.Minute
+
+	// Match the reason used by AITenant's GatewayClaimed condition.
+	reasonClaimedByAnotherTenant = "ClaimedByAnotherTenant"
+)
+
 func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	if req == guardrailPropagationRequest {
 		return ctrl.Result{}, r.propagateGuardrailChange(ctx)
 	}
 	log := logr.FromContextOrDiscard(ctx).WithValues("MaaSAuthPolicy", req.NamespacedName)
 
+	// The cache can lag behind the last status write. A pass that compares with an old status
+	// finds nothing to change and ends without a poll, which leaves the wrong status in place.
+	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
 	policy := &maasv1alpha1.MaaSAuthPolicy{}
-	if err := r.Get(ctx, req.NamespacedName, policy); err != nil {
+	if err := reader.Get(ctx, req.NamespacedName, policy); err != nil {
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
@@ -642,6 +727,11 @@ func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	if !isTenantNS {
 		log.V(1).Info("ignoring MaaSAuthPolicy in non-tenant namespace", "namespace", req.Namespace)
+		if apimeta.RemoveStatusCondition(&policy.Status.Conditions, maasv1alpha1.ConditionAccessEnforced) {
+			if err := r.Status().Update(ctx, policy); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to update MaaSAuthPolicy status: %w", err)
+			}
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -649,7 +739,7 @@ func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// No finalizer needed — there are no AuthPolicies to clean up.
 	if reflect.DeepEqual(policy.Spec, maasv1alpha1.MaaSAuthPolicySpec{}) {
 		statusSnapshot := policy.Status.DeepCopy()
-		return ctrl.Result{}, r.updateStatus(ctx, policy, maasv1alpha1.PhaseInvalid, "spec is required", statusSnapshot)
+		return r.updateStatus(ctx, policy, maasv1alpha1.PhaseInvalid, "spec is required", statusSnapshot)
 	}
 
 	// Add finalizer if not present
@@ -660,24 +750,32 @@ func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 	}
 
+	return r.reconcileAccess(ctx, log, policy)
+}
+
+// reconcileAccess brings the gateway policy, the legacy policies and the status of a live policy up to date.
+func (r *MaaSAuthPolicyReconciler) reconcileAccess(ctx context.Context, log logr.Logger, policy *maasv1alpha1.MaaSAuthPolicy) (ctrl.Result, error) {
+	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
 	statusSnapshot := policy.Status.DeepCopy()
 
 	// Track missing models to include in status even when reconciliation skips them
 	missingModels := r.findMissingModelRefs(ctx, policy)
 
-	oidc := r.fetchOIDCConfig(ctx, log, req.Namespace)
-	tenantID, err := r.fetchTenantIdentifier(ctx, log, req.Namespace)
+	oidc := r.fetchOIDCConfig(ctx, log, policy.Namespace)
+	tenantID, err := r.fetchTenantIdentifier(ctx, log, policy.Namespace)
 	if err != nil {
 		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to resolve tenant identifier: %v", err), statusSnapshot, err)
 	}
 	xAPIKeyEnabled := r.discoverXAPIKeyNeeded(ctx, log)
 
-	gatewayNs, gatewayName, err := r.fetchGatewayInfo(ctx, log, req.Namespace)
+	platform, err := r.fetchTenantPlatformContext(ctx, log, policy.Namespace)
 	if err != nil {
 		log.Error(err, "failed to fetch gateway info")
 		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to fetch gateway info: %v", err), statusSnapshot, err)
 	}
 
+	gateway := platform.GatewayRef
+	gatewayNs, gatewayName := gateway.Namespace, gateway.Name
 	// Reconcile the gateway-level AuthPolicy for this tenant's gateway.
 	// In single-tenant mode: creates AuthPolicy for the default gateway.
 	// In multi-tenant mode: creates AuthPolicy for each tenant's gateway.
@@ -690,15 +788,27 @@ func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if isNonDefaultTenant && isDefaultGateway {
 		log.Info("skipping gateway AuthPolicy reconciliation: non-default tenant falling back to default gateway",
 			"tenantID", tenantID,
-			"tenantNamespace", req.Namespace,
+			"tenantNamespace", policy.Namespace,
 			"gatewayNamespace", gatewayNs,
 			"gatewayName", gatewayName)
 		// Still mark the policy as Active since the model-level auth rules are aggregated correctly,
 		// even though we're not updating the gateway policy
-		return ctrl.Result{}, r.updateStatus(ctx, policy, maasv1alpha1.PhaseActive, "", statusSnapshot)
+		return r.updateStatus(ctx, policy, maasv1alpha1.PhaseActive, "", statusSnapshot)
 	}
 
-	legacyPolicyExists, err := r.hasLegacyModelAuthPolicy(ctx, policy.Namespace)
+	// A foreign policy's readiness cannot tell us whether this tenant is
+	// ready. The claim watch will wake both tenants on a transfer.
+	initialClaim, claimedByOther, claimErr := r.readGatewayClaim(ctx, reader, policy.Namespace, gateway)
+	if claimedByOther || claimErr != nil {
+		return r.waitForGatewayClaim(ctx, policy, statusSnapshot, gateway, claimedByOther, claimErr)
+	}
+	if err := r.checkGatewayUncontested(ctx, policy.Namespace, gateway, initialClaim); errors.Is(err, errGatewayContested) {
+		return r.waitUnconfirmed(ctx, policy, err.Error(), statusSnapshot)
+	} else if err != nil {
+		return r.reconcileFailed(ctx, log, policy, err.Error(), statusSnapshot, err)
+	}
+
+	legacyPolicyExists, err := r.hasLegacyModelAuthPolicy(ctx, policy.Namespace, policy)
 	if err != nil {
 		log.Error(err, "failed to check for legacy model AuthPolicy")
 		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to check upgrade cutover safety: %v", err), statusSnapshot, err)
@@ -720,40 +830,148 @@ func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 	}
 
-	gwChanged, reconcileErr := r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, req.Namespace, tenantID, gatewayNs, gatewayName)
+	writeRefused, reconcileErr := r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName)
+	if apierrors.IsAlreadyExists(reconcileErr) || apierrors.IsConflict(reconcileErr) {
+		// An event of the gateway policy starts a pass for every policy of the tenant, and only
+		// one of them can write it.
+		message := fmt.Sprintf("Waiting for gateway AuthPolicy %s/%s: it was changed in the meantime",
+			gatewayNs, r.gatewayAuthPolicyName(gatewayNs, gatewayName))
+		log.Info(message)
+		return r.reconcilePending(ctx, policy, message, statusSnapshot)
+	}
 	if reconcileErr != nil {
 		log.Error(reconcileErr, "failed to reconcile gateway AuthPolicy")
 		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile gateway AuthPolicy: %v", reconcileErr), statusSnapshot, reconcileErr)
 	}
-	if gwChanged || legacyPolicyExists || policy.Status.Phase != maasv1alpha1.PhaseActive {
-		gatewayPolicyReady, readinessMessage, readinessErr := r.gatewayAuthPolicyReady(ctx, gatewayNs, gatewayName)
-		if readinessErr != nil {
-			log.Error(readinessErr, "failed to check gateway AuthPolicy readiness")
-			return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to check gateway AuthPolicy readiness: %v", readinessErr), statusSnapshot, readinessErr)
+
+	conflictsChecked := r.checkConflicts(ctx, log, policy)
+
+	gatewayPolicy, gatewayPolicyReady, readinessMessage, readinessErr := r.gatewayAuthPolicyReady(ctx, gatewayNs, gatewayName)
+	if readinessErr != nil {
+		log.Error(readinessErr, "failed to check gateway AuthPolicy readiness")
+		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to check gateway AuthPolicy readiness: %v", readinessErr), statusSnapshot, readinessErr)
+	}
+	// A handoff can happen between the write and this read. The new holder's
+	// policy cannot confirm access or replace this tenant's legacy policies.
+	claim, claimedByOther, claimErr := r.readGatewayClaim(ctx, reader, policy.Namespace, gateway)
+	if claimedByOther || claimErr != nil {
+		return r.waitForGatewayClaim(ctx, policy, statusSnapshot, gateway, claimedByOther, claimErr)
+	}
+	if writeRefused || !sameGatewayClaim(initialClaim, claim) {
+		// We gained the claim after skipping the write. Reconcile our own
+		// callbacks before trusting the previous holder's ready policy.
+		return r.waitUnconfirmed(ctx, policy, "Waiting to reconcile the gateway AuthPolicy after a claim change", statusSnapshot)
+	}
+	access, accessErr := r.gatewayAccessForClaim(ctx, gateway, gatewayPolicy, claimedByOther, claimErr)
+	// A policy limited to one listener leaves the others to the legacy rules. Check the policy
+	// itself, because AccessEnforced can come from another source.
+	coverage := r.gatewayPolicyCoverage(gateway, gatewayPolicy)
+	coversGateway := coverage.Status == metav1.ConditionTrue
+	if gatewayPolicyReady && legacyPolicyExists && !coversGateway {
+		gatewayPolicyReady, readinessMessage = false, coverage.Message
+	}
+	if !gatewayPolicyReady {
+		message := fmt.Sprintf(
+			"Waiting for gateway AuthPolicy %s/%s to be accepted and enforced: %s",
+			gatewayNs,
+			r.gatewayAuthPolicyName(gatewayNs, gatewayName),
+			readinessMessage,
+		)
+		log.Info(message)
+		result, err := r.writeStatus(ctx, policy, maasv1alpha1.PhasePending, message, statusSnapshot, access, accessErr)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
-		if !gatewayPolicyReady {
-			message := fmt.Sprintf(
-				"Waiting for gateway AuthPolicy %s/%s to be accepted and enforced: %s",
-				gatewayNs,
-				r.gatewayAuthPolicyName(gatewayNs, gatewayName),
-				readinessMessage,
-			)
-			log.Info(message)
-			return r.reconcilePending(ctx, policy, message, statusSnapshot)
+		if conflictsChecked && gatewayPolicy != nil && access.Reason != maasv1alpha1.ReasonEnforcementUnconfirmed {
+			return pollBy(result, settledPollInterval), nil
 		}
+		return pollBy(result, pendingPollInterval), nil
 	}
 
-	refs, err := r.reconcileModelAuthPolicies(ctx, log, policy)
-
-	if err != nil {
-		log.Error(err, "failed to reconcile model group AuthPolicies")
-		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile: %v", err), statusSnapshot, err)
+	// A stale AITenant pass can see no claim twice during a handoff. Only a
+	// legacy tenant or the default Gateway may cut over without one.
+	var refs []authPolicyRef
+	if coversGateway && r.canCleanUpLegacyPolicies(platform, claim) {
+		refs, err = r.reconcileModelAuthPolicies(ctx, log, policy, claim)
+		if err != nil {
+			if legacyCleanupConflict(err) {
+				return r.reconcilePending(ctx, policy, "Waiting to retry legacy policy cleanup", statusSnapshot)
+			}
+			log.Error(err, "failed to reconcile model group AuthPolicies")
+			return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile: %v", err), statusSnapshot, err)
+		}
+	} else if legacyPolicyExists {
+		return r.reconcilePending(ctx, policy, "Waiting for a Gateway claim before removing legacy policies", statusSnapshot)
 	}
-
-	// Update per-AuthPolicy status
 	r.updateAuthPolicyRefStatus(ctx, log, policy, refs)
 
-	// Detect conflicting (non-MaaS) AuthPolicies on MaaS-managed HTTPRoutes
+	// Derive final phase based on model and AuthPolicy health
+	phase, message := r.deriveAuthPolicyPhase(policy, missingModels)
+	result, err := r.writeStatus(ctx, policy, phase, message, statusSnapshot, access, accessErr)
+	if err == nil && !conflictsChecked {
+		result = pollBy(result, pendingPollInterval)
+	}
+	return result, err
+}
+
+func (r *MaaSAuthPolicyReconciler) canCleanUpLegacyPolicies(platform *tenantreconcile.PlatformContext, claim *corev1.ConfigMap) bool {
+	ref := platform.GatewayRef
+	return claim != nil || platform.Source != "aitenant" || (ref.Namespace == r.GatewayNamespace && ref.Name == r.GatewayName)
+}
+
+func legacyCleanupConflict(err error) bool {
+	return apierrors.IsConflict(err) || apierrors.IsNotFound(err) || errors.Is(err, errLegacyDeleteInProgress)
+}
+
+// sameGatewayClaim ignores the resource version, which changes when another pass of this tenant
+// records a legacy delete. A handoff replaces the claim object.
+func sameGatewayClaim(before, after *corev1.ConfigMap) bool {
+	if before == nil || after == nil {
+		return before == after
+	}
+	return before.UID == after.UID
+}
+
+// checkGatewayUncontested returns errGatewayContested while several tenants request a Gateway that
+// none of them has claimed. Every write wakes the policies of all of them, and each would answer
+// with its own callbacks.
+func (r *MaaSAuthPolicyReconciler) checkGatewayUncontested(ctx context.Context, tenantNamespace string, gateway maasv1alpha1.TenantGatewayRef, claim *corev1.ConfigMap) error {
+	if claim != nil || (gateway.Namespace == r.GatewayNamespace && gateway.Name == r.GatewayName) {
+		return nil
+	}
+	tenants := &maasv1alpha1.AITenantList{}
+	if err := r.List(ctx, tenants, client.InNamespace(cmp.Or(r.AITenantNamespace, tenantreconcile.DefaultAITenantNamespace))); err != nil {
+		return fmt.Errorf("list AITenants for Gateway %s/%s: %w", gateway.Namespace, gateway.Name, err)
+	}
+	for _, tenant := range tenants.Items {
+		namespace := cmp.Or(tenant.Status.TenantNamespace, tenantreconcile.TenantNamespaceForAITenant(tenant.Name, r.TenantNamespace))
+		if tenant.Status.GatewayRef == gateway && namespace != tenantNamespace {
+			return fmt.Errorf("waiting for a claim on Gateway %s/%s: %w", gateway.Namespace, gateway.Name, errGatewayContested)
+		}
+	}
+	return nil
+}
+
+// waitUnconfirmed ends a pass that cannot judge the gateway policy yet.
+func (r *MaaSAuthPolicyReconciler) waitUnconfirmed(ctx context.Context, policy *maasv1alpha1.MaaSAuthPolicy, message string, snapshot *maasv1alpha1.MaaSAuthPolicyStatus) (ctrl.Result, error) {
+	access := enforcement{Status: metav1.ConditionUnknown, Reason: maasv1alpha1.ReasonEnforcementUnconfirmed, Message: message}
+	result, err := r.writeStatus(ctx, policy, maasv1alpha1.PhasePending, message, snapshot, access, nil)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return pollBy(result, pendingPollInterval), nil
+}
+
+func (r *MaaSAuthPolicyReconciler) waitForGatewayClaim(ctx context.Context, policy *maasv1alpha1.MaaSAuthPolicy,
+	snapshot *maasv1alpha1.MaaSAuthPolicyStatus, gateway maasv1alpha1.TenantGatewayRef, other bool, claimErr error,
+) (ctrl.Result, error) {
+	access, err := r.gatewayAccessForClaim(ctx, gateway, nil, other, claimErr)
+	return r.writeStatus(ctx, policy, maasv1alpha1.PhasePending, access.Message, snapshot, access, err)
+}
+
+// checkConflicts detects conflicting (non-MaaS) AuthPolicies on MaaS-managed HTTPRoutes.
+// It returns false when the check failed and has to run again.
+func (r *MaaSAuthPolicyReconciler) checkConflicts(ctx context.Context, log logr.Logger, policy *maasv1alpha1.MaaSAuthPolicy) bool {
 	prevConflict := apimeta.FindStatusCondition(policy.Status.Conditions, ConditionConflictingAuthPolicy)
 	conflicts, detectErr := r.detectConflictingAuthPolicies(ctx, log, policy)
 	if detectErr != nil {
@@ -790,10 +1008,7 @@ func (r *MaaSAuthPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		r.Recorder.Eventf(policy, nil, "Normal", "ConflictingAuthPolicyResolved", "DetectConflictingAuthPolicies",
 			"All conflicting AuthPolicies on MaaS auth surfaces have been resolved")
 	}
-
-	// Derive final phase based on model and AuthPolicy health
-	phase, message := r.deriveAuthPolicyPhase(policy, missingModels)
-	return ctrl.Result{}, r.updateStatus(ctx, policy, phase, message, statusSnapshot)
+	return detectErr == nil
 }
 
 // findMissingModelRefs returns a list of model refs that don't exist or couldn't be fetched.
@@ -923,7 +1138,8 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, 
 	apiKeyValidationURL := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/internal/v1/api-keys/validate", maasAPIServiceName, r.InfraNamespace)
 	subscriptionSelectorURL := fmt.Sprintf("https://%s.%s.svc.cluster.local:8443/internal/v1/subscriptions/select", maasAPIServiceName, r.InfraNamespace)
 
-	// subscription-info body: same fields as per-model, but requestedModel uses dynamic CEL
+	// subscription-info body: same fields as per-model, but requestedModel uses dynamic CEL.
+	// Keep this schema unchanged for older maas-api callbacks, which reject unknown fields.
 	subscriptionInfoBody := fmt.Sprintf(`{
   "groups": %s,
   "username": %s,
@@ -1281,6 +1497,11 @@ allow {
 					"body": map[string]any{
 						"expression": `{"key": auth.identity.replace("Bearer ", "")}`,
 					},
+					"headers": map[string]any{
+						"X-Request-ID": map[string]any{
+							"expression": celRequestID,
+						},
+					},
 				},
 				"metrics":  false,
 				"priority": int64(0),
@@ -1299,6 +1520,11 @@ allow {
 					"method":      "POST",
 					"body": map[string]any{
 						"expression": subscriptionInfoBody,
+					},
+					"headers": map[string]any{
+						"X-Request-ID": map[string]any{
+							"expression": celRequestID,
+						},
 					},
 				},
 				"metrics":  false,
@@ -1385,10 +1611,40 @@ allow {
 					// llm-d flow-control headers, canonical and legacy, from the subscription selected
 					// by maas-api. They are always set, empty when unknown, so client-supplied values
 					// never reach the scheduler. Keys are lowercase so they replace every client copy.
+					// Fairness and class use explicit unattributed/critical fallbacks for allowlisted
+					// routes that intentionally do not resolve a subscription.
 					"x-llm-d-inference-objective":     subscriptionInfoHeader("objective"),
 					"x-gateway-inference-objective":   subscriptionInfoHeader("objective"),
-					"x-llm-d-inference-fairness-id":   subscriptionInfoHeader("fairnessId"),
-					"x-gateway-inference-fairness-id": subscriptionInfoHeader("fairnessId"),
+					"x-llm-d-inference-fairness-id":   subscriptionInfoHeaderWithFallback("fairnessId", "unattributed"),
+					"x-gateway-inference-fairness-id": subscriptionInfoHeaderWithFallback("fairnessId", "unattributed"),
+					"x-llm-d-inference-priority-class": map[string]any{
+						"plain": map[string]any{
+							"expression": subscriptionInfoPriorityClassExpr(),
+						},
+						"metrics":  false,
+						"priority": int64(0),
+					},
+					"x-maas-identity-resolution-outcome": map[string]any{
+						"plain": map[string]any{
+							"expression": subscriptionInfoIdentityResolutionOutcomeExpr(),
+						},
+						"metrics":  false,
+						"priority": int64(0),
+					},
+					// Repeated X-Request-ID headers are normalized to the first safe value so
+					// maas-api, usage logs, and the EPP use one correlation key.
+					"x-request-id": map[string]any{
+						"when": []any{
+							map[string]any{
+								"predicate": celRequestIDValid,
+							},
+						},
+						"plain": map[string]any{
+							"expression": celRequestID,
+						},
+						"metrics":  false,
+						"priority": int64(0),
+					},
 					// Organization and cost center come from the resolved MaaSSubscription
 					// (subscription-info), not the client. Organization is always set, empty
 					// when unresolved, so a client-supplied value can never survive as
@@ -1410,7 +1666,7 @@ allow {
 						"json": map[string]any{
 							"properties": map[string]any{
 								"groups":     map[string]any{"expression": celGroups},
-								"groups_str": map[string]any{"expression": celGroupsString},
+								"groups_str": map[string]any{"expression": fmt.Sprintf(`(%s).join(",")`, celGroups)},
 								"userid": map[string]any{
 									"expression": celUsername,
 								},
@@ -1446,6 +1702,15 @@ allow {
 								"subscription_info": map[string]any{
 									"expression": subscriptionInfoHas("name") + ` ? auth.metadata["subscription-info"] : {}`,
 								},
+								"fairness_id": map[string]any{
+									"expression": subscriptionInfoFieldOrFallbackExpr("fairnessId", "unattributed"),
+								},
+								"priority_class": map[string]any{
+									"expression": subscriptionInfoPriorityClassExpr(),
+								},
+								"identity_resolution_outcome": map[string]any{
+									"expression": subscriptionInfoIdentityResolutionOutcomeExpr(),
+								},
 								"subscription_error": map[string]any{
 									"expression": subscriptionInfoFieldExpr("error"),
 								},
@@ -1455,38 +1720,6 @@ allow {
 							},
 						},
 						"metrics": true, "priority": int64(0),
-					},
-					// A Batch API request names no model, so the identity filter above is
-					// skipped and the batch creation limit (ensureBatchCreationLimits)
-					// would have no user to count. This entry publishes auth.identity on
-					// the requests that limit counts. The identity filter is not widened
-					// instead: it reads subscription-info, which these requests do not
-					// fetch. With a client-sent x-gateway-model-name the identity filter
-					// runs and this entry stays out of its way.
-					//
-					// userid is the counter. The other properties are the ones the tenant
-					// TelemetryPolicy labels read: Kuadrant evaluates those labels with
-					// every rate-limit request, and one that cannot be resolved drops the
-					// limit for that request. No subscription is selected on a batch path.
-					//
-					// It has a priority of its own because Authorino cancels the other
-					// response items of a priority when one of them fails.
-					"batch-identity": map[string]any{
-						"when": []any{
-							map[string]any{
-								"predicate": celBatchCreationRequest + ` && !` + celModelIdentityAvailable,
-							},
-						},
-						"key": "identity",
-						"json": map[string]any{
-							"properties": map[string]any{
-								"userid":                map[string]any{"expression": celUsername},
-								"groups_str":            map[string]any{"expression": celGroupsString},
-								"selected_subscription": map[string]any{"expression": `""`},
-								"subscription_info":     map[string]any{"expression": `{}`},
-							},
-						},
-						"metrics": false, "priority": int64(2),
 					},
 				},
 			},
@@ -1580,6 +1813,19 @@ func subscriptionInfoHeader(field string) map[string]any {
 	}
 }
 
+// subscriptionInfoHeaderWithFallback is subscriptionInfoHeader for contract
+// fields that have a defined value even when subscription selection did not
+// run (for example, an explicitly allowlisted unmapped route).
+func subscriptionInfoHeaderWithFallback(field, fallback string) map[string]any {
+	return map[string]any{
+		"plain": map[string]any{
+			"expression": subscriptionInfoFieldOrFallbackExpr(field, fallback),
+		},
+		"metrics":  false,
+		"priority": int64(0),
+	}
+}
+
 // selectedGuardrailHeader is set on model requests only. An allowed request that targets a
 // model has subscription-info: it runs under celModelIdentityAvailable, and
 // guardrail-checks-known, under the same guard and never cached, denies a request without a
@@ -1623,6 +1869,35 @@ func subscriptionInfoFieldExpr(field string) string {
 	return fmt.Sprintf(`%s ? auth.metadata["subscription-info"].%s : ""`, subscriptionInfoHas(field), field)
 }
 
+func subscriptionInfoFieldOrFallbackExpr(field, fallback string) string {
+	return fmt.Sprintf(
+		`%s ? auth.metadata["subscription-info"].%s : %q`,
+		subscriptionInfoHas(field), field, fallback,
+	)
+}
+
+// subscriptionInfoPriorityClassExpr keeps mixed-version rollout safe. An old
+// maas-api callback can select a subscription but omit priorityClass; emitting
+// the critical fallback then would promote a subscription that is explicitly
+// sheddable. A selected subscription without the field therefore gets no class
+// header, while an absent selection remains the documented unattributed case.
+func subscriptionInfoPriorityClassExpr() string {
+	return fmt.Sprintf(
+		`%s ? auth.metadata["subscription-info"].priorityClass : (%s ? "" : "critical")`,
+		subscriptionInfoHas("priorityClass"), subscriptionInfoHas("name"),
+	)
+}
+
+// subscriptionInfoIdentityResolutionOutcomeExpr preserves rollout compatibility:
+// an older maas-api response omits the new field but still proves a selected
+// subscription through its name. Only an absent selection is unattributed.
+func subscriptionInfoIdentityResolutionOutcomeExpr() string {
+	return fmt.Sprintf(
+		`%s ? auth.metadata["subscription-info"].identityResolutionOutcome : (%s ? "subscription" : "unattributed")`,
+		subscriptionInfoHas("identityResolutionOutcome"), subscriptionInfoHas("name"),
+	)
+}
+
 // subscriptionInfoHas is a CEL presence check for a subscription-info field. has() guards only
 // the last field, so has(auth.metadata["subscription-info"].x) fails with "no such key" whenever
 // subscription-info was not fetched. Authorino then drops the expression's value.
@@ -1636,12 +1911,13 @@ func (r *MaaSAuthPolicyReconciler) gatewayAuthPolicyName(gatewayNamespace, gatew
 	isTenantGateway := gatewayNamespace != r.GatewayNamespace || gatewayName != r.GatewayName
 	if isTenantGateway {
 		// This is a tenant-specific gateway, use dynamic naming
-		authPolicyName = fmt.Sprintf("%s-maas-auth", gatewayName)
+		authPolicyName = gatewayName + tenantAuthPolicySuffix
 	}
 	return authPolicyName
 }
 
-func (r *MaaSAuthPolicyReconciler) gatewayAuthPolicyReady(ctx context.Context, gatewayNamespace, gatewayName string) (bool, string, error) {
+// gatewayAuthPolicyReady returns the policy it has read too, nil when there is none.
+func (r *MaaSAuthPolicyReconciler) gatewayAuthPolicyReady(ctx context.Context, gatewayNamespace, gatewayName string) (*unstructured.Unstructured, bool, string, error) {
 	authPolicy := &unstructured.Unstructured{}
 	authPolicy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
 	key := client.ObjectKey{
@@ -1650,23 +1926,23 @@ func (r *MaaSAuthPolicyReconciler) gatewayAuthPolicyReady(ctx context.Context, g
 	}
 	if err := r.Get(ctx, key, authPolicy); err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, "AuthPolicy has not been created", nil
+			return nil, false, "AuthPolicy has not been created", nil
 		}
-		return false, "", fmt.Errorf("get gateway AuthPolicy %s: %w", key, err)
+		return nil, false, "", fmt.Errorf("get gateway AuthPolicy %s: %w", key, err)
 	}
 	if !isManaged(authPolicy) {
-		return false, "AuthPolicy is opted out of controller management", nil
+		return authPolicy, false, "AuthPolicy is opted out of controller management", nil
 	}
 
 	observedGeneration, found, err := unstructured.NestedInt64(authPolicy.Object, "status", "observedGeneration")
 	if err != nil {
-		return false, "", fmt.Errorf("read gateway AuthPolicy %s observed generation: %w", key, err)
+		return nil, false, "", fmt.Errorf("read gateway AuthPolicy %s observed generation: %w", key, err)
 	}
 	if !found {
-		return false, "AuthPolicy status has not reported an observed generation", nil
+		return authPolicy, false, "AuthPolicy status has not reported an observed generation", nil
 	}
 	if observedGeneration != authPolicy.GetGeneration() {
-		return false, fmt.Sprintf(
+		return authPolicy, false, fmt.Sprintf(
 			"AuthPolicy status observed generation %d, current generation is %d",
 			observedGeneration,
 			authPolicy.GetGeneration(),
@@ -1677,7 +1953,7 @@ func (r *MaaSAuthPolicyReconciler) gatewayAuthPolicyReady(ctx context.Context, g
 	if message == "" && !ready {
 		message = "Accepted and Enforced conditions are not both True"
 	}
-	return ready, message, nil
+	return authPolicy, ready, message, nil
 }
 
 // cachesRulesNotDesired reports whether a live policy retains a cache block
@@ -1815,12 +2091,17 @@ func isEmptyCollection(v any) bool {
 	}
 }
 
+var errGatewayClaimedByOther = errors.New("another tenant has claimed the Gateway")
+
+var errGatewayContested = errors.New("another tenant requests it too")
+
 // reconcileGatewayAuthPolicy creates or updates the singleton Gateway-level AuthPolicy in
 // the gateway namespace. All MaaSAuthPolicy reconciliations converge on this one resource.
+// It writes nothing and returns true when another tenant has claimed the Gateway.
 func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicy(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool, tenantNamespace, tenantID, gatewayNamespace, gatewayName string,
-) (bool, error) {
+) (claimedByOther bool, err error) {
 	headers, err := r.guardrailHeaders(ctx, tenantNamespace)
 	if err != nil {
 		return false, err
@@ -1837,7 +2118,7 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool,
 	tenantNamespace, tenantID, gatewayNamespace, gatewayName string, guardrailHeaders []guardrailHeader,
-) (bool, error) {
+) (claimedByOther bool, err error) {
 	log.Info("reconcileGatewayAuthPolicy entered", "gatewayNamespace", gatewayNamespace, "gatewayName", gatewayName, "tenantID", tenantID, "xAPIKeyEnabled", xAPIKeyEnabled)
 
 	// tenantID is the resource-naming identifier; subscriptions live in the tenant namespace.
@@ -1881,11 +2162,18 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 	// the Gateway lookup.
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(gwPolicy.GroupVersionKind())
-	err := r.Get(ctx, client.ObjectKeyFromObject(gwPolicy), existing)
+	err = r.Get(ctx, client.ObjectKeyFromObject(gwPolicy), existing)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return false, fmt.Errorf("failed to get gateway AuthPolicy: %w", err)
 	}
 	existingFound := err == nil
+
+	// Read the live claim after the target. Otherwise a former holder can
+	// overwrite the new holder's callbacks using its fresh resource version.
+	checkClaim := func() (bool, error) {
+		ref := maasv1alpha1.TenantGatewayRef{Namespace: gatewayNamespace, Name: gatewayName}
+		return r.gatewayClaimedByOther(ctx, tenantNamespace, ref)
+	}
 
 	// Fetch the Gateway so we can set an OwnerReference and delete stale managed
 	// AuthPolicies when the Gateway no longer exists. Tenant gateways must exist
@@ -1903,7 +2191,11 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 				// install the Gateway CR may not exist yet; in that case we must not delete the
 				// AuthPolicy we are about to create or update.
 				if isTenantGateway || hasGatewayOwnerReference(existing) {
-					if delErr := r.Delete(ctx, existing); delErr != nil {
+					if other, err := checkClaim(); other || err != nil {
+						return other, err
+					}
+					uid, version := existing.GetUID(), existing.GetResourceVersion()
+					if delErr := r.Delete(ctx, existing, client.Preconditions{UID: &uid, ResourceVersion: &version}); client.IgnoreNotFound(delErr) != nil {
 						return false, fmt.Errorf("failed to delete stale gateway AuthPolicy %s/%s: %w", gatewayNamespace, authPolicyName, delErr)
 					}
 					log.Info("deleted stale gateway AuthPolicy (Gateway no longer exists)", "name", authPolicyName, "namespace", gatewayNamespace)
@@ -1926,11 +2218,14 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 		if err := unstructured.SetNestedMap(gwPolicy.Object, spec, "spec"); err != nil {
 			return false, fmt.Errorf("failed to set gateway AuthPolicy spec: %w", err)
 		}
+		if other, err := checkClaim(); other || err != nil {
+			return other, err
+		}
 		if err := r.Create(ctx, gwPolicy); err != nil {
 			return false, fmt.Errorf("failed to create gateway AuthPolicy: %w", err)
 		}
 		log.Info("gateway AuthPolicy created", "name", authPolicyName, "namespace", gatewayNamespace)
-		return true, nil
+		return false, nil
 	}
 
 	if !isManaged(existing) {
@@ -1939,7 +2234,18 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 	}
 
 	currentSpec, _, _ := unstructured.NestedMap(existing.Object, "spec")
-	if err := unstructured.SetNestedMap(existing.Object, spec, "spec"); err != nil {
+	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) &&
+		(guardrailHeaders != nil || !basePolicyHasStaleGuardrailFields(currentSpec)) &&
+		!basePolicyHasStaleSubscriptionHeaderFields(currentSpec, subscriptionHeaders) {
+		// specMatchesDesired ignores extra fields. Remove only the obsolete batch
+		// filter when the rest matches so Kuadrant's defaults stay intact.
+		path := []string{"spec", "defaults", "rules", "response", "success", "filters", "batch-identity"}
+		if _, found, _ := unstructured.NestedFieldNoCopy(existing.Object, path...); !found {
+			log.Info("gateway AuthPolicy unchanged, skipping update", "name", authPolicyName)
+			return false, nil
+		}
+		unstructured.RemoveNestedField(existing.Object, path...)
+	} else if err := unstructured.SetNestedMap(existing.Object, spec, "spec"); err != nil {
 		return false, fmt.Errorf("failed to set gateway AuthPolicy spec for update: %w", err)
 	}
 	// Ensure OwnerReferences are set on existing gateway AuthPolicies when the
@@ -1947,37 +2253,26 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 	if gateway != nil {
 		setGatewayOwnerReference(gateway, existing)
 	}
-	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) &&
-		(guardrailHeaders != nil || !basePolicyHasStaleGuardrailFields(currentSpec)) &&
-		!basePolicyHasStaleSubscriptionHeaderFields(currentSpec, subscriptionHeaders) {
-		log.Info("gateway AuthPolicy unchanged, skipping update", "name", authPolicyName)
-		return false, nil
+	if other, err := checkClaim(); other || err != nil {
+		return other, err
 	}
 	if err := r.Update(ctx, existing); err != nil {
 		return false, fmt.Errorf("failed to update gateway AuthPolicy: %w", err)
 	}
 	log.Info("gateway AuthPolicy updated", "name", authPolicyName, "namespace", gatewayNamespace)
-	return true, nil
+	return false, nil
 }
 
-// reconcileModelAuthPolicies creates or updates the per-model group-membership AuthPolicy for
-// each model referenced by the given MaaSAuthPolicy. These lightweight policies use the Kuadrant
-// `defaults` strategy so they chain with the singleton gateway-level AuthPolicy without replacing it.
-//
-// Each per-model policy contains ONLY the require-group-membership authorization rule, which enforces
-// the subject allowlist (groups/users) configured via MaaSAuthPolicy.Spec.Subjects. Auth, subscription
-// validation, and response shaping are all handled by the singleton gateway-level AuthPolicy.
-//
-// If a model has no subjects configured across ALL MaaSAuthPolicies that reference it, no per-model
-// group policy is created (or the existing one is deleted). The gateway policy alone is sufficient.
-func (r *MaaSAuthPolicyReconciler) reconcileModelAuthPolicies(ctx context.Context, log logr.Logger, policy *maasv1alpha1.MaaSAuthPolicy) ([]authPolicyRef, error) {
+// During upgrade, remove the legacy model rules only after confirming the
+// Gateway policy. The claim protects each delete against concurrent release.
+func (r *MaaSAuthPolicyReconciler) reconcileModelAuthPolicies(ctx context.Context, log logr.Logger, policy *maasv1alpha1.MaaSAuthPolicy, claim *corev1.ConfigMap) ([]authPolicyRef, error) {
 	var refs []authPolicyRef
 	for _, ref := range policy.Spec.ModelRefs {
 		httpRouteName, httpRouteNS, err := findHTTPRouteForModel(ctx, r.Client, ref.Namespace, ref.Name)
 		if err != nil {
 			if errors.Is(err, ErrModelNotFound) {
 				log.Info("model not found, cleaning up generated AuthPolicy", "model", ref.Namespace+"/"+ref.Name)
-				if delErr := r.deleteModelAuthPolicy(ctx, log, ref.Namespace, ref.Name); delErr != nil {
+				if delErr := r.deleteModelAuthPolicy(ctx, log, ref.Namespace, ref.Name, claim); delErr != nil {
 					return nil, fmt.Errorf("failed to clean up AuthPolicy for missing model %s/%s: %w", ref.Namespace, ref.Name, delErr)
 				}
 				continue
@@ -1996,7 +2291,7 @@ func (r *MaaSAuthPolicyReconciler) reconcileModelAuthPolicies(ctx context.Contex
 			return nil, fmt.Errorf("failed to check legacy group policy for model %s/%s: %w", ref.Namespace, ref.Name, err)
 		}
 		if exists {
-			if err := r.deleteModelAuthPolicy(ctx, log, httpRouteNS, ref.Name); err != nil {
+			if err := r.deleteModelAuthPolicy(ctx, log, httpRouteNS, ref.Name, claim); err != nil {
 				return nil, fmt.Errorf("failed to delete legacy group policy for model %s/%s: %w", ref.Namespace, ref.Name, err)
 			}
 			log.Info("deleted legacy per-model AuthPolicy", "model", ref.Namespace+"/"+ref.Name, "route", httpRouteName)
@@ -2006,19 +2301,22 @@ func (r *MaaSAuthPolicyReconciler) reconcileModelAuthPolicies(ctx context.Contex
 		log.V(1).Info("gateway policy-only mode: skipping per-model AuthPolicy generation", "model", ref.Namespace+"/"+ref.Name, "route", httpRouteName)
 		continue
 	}
-	if err := r.cleanupStaleAuthPolicies(ctx, log, policy); err != nil {
+	if err := r.cleanupStaleAuthPolicies(ctx, log, policy, claim); err != nil {
 		return nil, err
 	}
 
 	return refs, nil
 }
 
+func modelAuthPolicyKey(modelNamespace, modelName string) client.ObjectKey {
+	return client.ObjectKey{Namespace: modelNamespace, Name: "maas-auth-" + modelName}
+}
+
 func (r *MaaSAuthPolicyReconciler) modelAuthPolicyExists(ctx context.Context, modelNamespace, modelName string) (bool, error) {
 	authPolicy := &unstructured.Unstructured{}
 	authPolicy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
-	authPolicyName := fmt.Sprintf("maas-auth-%s", modelName)
 
-	err := r.Get(ctx, types.NamespacedName{Name: authPolicyName, Namespace: modelNamespace}, authPolicy)
+	err := r.Get(ctx, modelAuthPolicyKey(modelNamespace, modelName), authPolicy)
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
@@ -2028,26 +2326,34 @@ func (r *MaaSAuthPolicyReconciler) modelAuthPolicyExists(ctx context.Context, mo
 	return true, nil
 }
 
+func listManagedAuthPolicies(ctx context.Context, reader client.Reader) (*unstructured.UnstructuredList, error) {
+	allManaged := &unstructured.UnstructuredList{}
+	allManaged.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
+	if err := reader.List(ctx, allManaged, client.MatchingLabels{
+		"app.kubernetes.io/managed-by": "maas-controller",
+		"app.kubernetes.io/part-of":    "maas-auth-policy",
+	}); err != nil {
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
+			return allManaged, nil
+		}
+		return nil, fmt.Errorf("failed to list managed AuthPolicies for stale cleanup: %w", err)
+	}
+	return allManaged, nil
+}
+
 // cleanupStaleAuthPolicies deletes aggregated AuthPolicies for models that this
 // policy previously contributed to but no longer references in spec.modelRefs.
 // Generated AuthPolicies track contributing policies in the
 // "maas.opendatahub.io/auth-policies" annotation (namespace-qualified: "ns/name").
-func (r *MaaSAuthPolicyReconciler) cleanupStaleAuthPolicies(ctx context.Context, log logr.Logger, policy *maasv1alpha1.MaaSAuthPolicy) error {
+func (r *MaaSAuthPolicyReconciler) cleanupStaleAuthPolicies(ctx context.Context, log logr.Logger, policy *maasv1alpha1.MaaSAuthPolicy, claim *corev1.ConfigMap) error {
 	currentModels := make(map[string]bool, len(policy.Spec.ModelRefs))
 	for _, ref := range policy.Spec.ModelRefs {
 		currentModels[ref.Namespace+"/"+ref.Name] = true
 	}
 
-	allManaged := &unstructured.UnstructuredList{}
-	allManaged.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
-	if err := r.List(ctx, allManaged, client.MatchingLabels{
-		"app.kubernetes.io/managed-by": "maas-controller",
-		"app.kubernetes.io/part-of":    "maas-auth-policy",
-	}); err != nil {
-		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to list managed AuthPolicies for stale cleanup: %w", err)
+	allManaged, err := listManagedAuthPolicies(ctx, r.Client)
+	if err != nil {
+		return err
 	}
 
 	for i := range allManaged.Items {
@@ -2064,13 +2370,11 @@ func (r *MaaSAuthPolicyReconciler) cleanupStaleAuthPolicies(ctx context.Context,
 		if currentModels[modelKey] {
 			continue
 		}
-		owners := ap.GetAnnotations()["maas.opendatahub.io/auth-policies"]
-		if !annotationListContains(owners, qualifiedName(policy.Namespace, policy.Name)) &&
-			!annotationListContains(owners, policy.Name) {
+		if !referencesAuthPolicy(ap, policy) {
 			continue
 		}
 		log.Info("Cleaning up stale AuthPolicy for removed modelRef", "model", modelKey, "authPolicy", ap.GetName())
-		if err := r.deleteModelAuthPolicy(ctx, log, modelNamespace, modelName); err != nil {
+		if err := r.deleteModelAuthPolicy(ctx, log, modelNamespace, modelName, claim); err != nil {
 			return fmt.Errorf("failed to clean up stale AuthPolicy for removed model %s: %w", modelKey, err)
 		}
 	}
@@ -2078,7 +2382,7 @@ func (r *MaaSAuthPolicyReconciler) cleanupStaleAuthPolicies(ctx context.Context,
 }
 
 // deleteModelAuthPolicy deletes the aggregated AuthPolicy for a model in the given namespace.
-func (r *MaaSAuthPolicyReconciler) deleteModelAuthPolicy(ctx context.Context, log logr.Logger, modelNamespace, modelName string) error {
+func (r *MaaSAuthPolicyReconciler) deleteModelAuthPolicy(ctx context.Context, log logr.Logger, modelNamespace, modelName string, claim *corev1.ConfigMap) error {
 	// Always delete the aggregated AuthPolicy so remaining MaaSAuthPolicies rebuild it
 	// without the subjects from the deleted policy. If we skip deletion, the aggregated
 	// AuthPolicy will contain stale subjects from the deleted MaaSAuthPolicy.
@@ -2097,6 +2401,9 @@ func (r *MaaSAuthPolicyReconciler) deleteModelAuthPolicy(ctx context.Context, lo
 	}
 	for i := range policyList.Items {
 		p := &policyList.Items[i]
+		if !p.GetDeletionTimestamp().IsZero() {
+			continue
+		}
 		if labeledModelNamespace := p.GetLabels()["maas.opendatahub.io/model-namespace"]; labeledModelNamespace != "" && labeledModelNamespace != modelNamespace {
 			continue
 		}
@@ -2105,7 +2412,7 @@ func (r *MaaSAuthPolicyReconciler) deleteModelAuthPolicy(ctx context.Context, lo
 			continue
 		}
 		log.Info("Deleting AuthPolicy (no remaining parent policies)", "name", p.GetName(), "namespace", p.GetNamespace(), "model", modelNamespace+"/"+modelName)
-		if err := r.Delete(ctx, p); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.deleteLegacyPolicy(ctx, p, claim); err != nil {
 			return fmt.Errorf("failed to delete AuthPolicy %s/%s: %w", p.GetNamespace(), p.GetName(), err)
 		}
 	}
@@ -2113,88 +2420,152 @@ func (r *MaaSAuthPolicyReconciler) deleteModelAuthPolicy(ctx context.Context, lo
 }
 
 func (r *MaaSAuthPolicyReconciler) handleDeletion(ctx context.Context, log logr.Logger, policy *maasv1alpha1.MaaSAuthPolicy) (ctrl.Result, error) {
-	if controllerutil.ContainsFinalizer(policy, maasAuthPolicyFinalizer) {
-		for _, ref := range policy.Spec.ModelRefs {
-			log.Info("Deleting model group AuthPolicy so remaining policies can rebuild it", "model", ref.Namespace+"/"+ref.Name)
-			if err := r.deleteModelAuthPolicy(ctx, log, ref.Namespace, ref.Name); err != nil {
-				log.Error(err, "failed to clean up group AuthPolicy, will retry", "model", ref.Namespace+"/"+ref.Name)
-				return ctrl.Result{}, err
-			}
-		}
-		// Also clean up stale group AuthPolicies from modelRefs that were removed
-		// before the CR was deleted (edge case: edit + delete before reconcile).
-		if err := r.cleanupStaleAuthPolicies(ctx, log, policy); err != nil {
-			return ctrl.Result{}, err
-		}
+	if !controllerutil.ContainsFinalizer(policy, maasAuthPolicyFinalizer) {
+		return ctrl.Result{}, nil
+	}
 
-		// If this is the last MaaSAuthPolicy, reset the singleton gateway-level AuthPolicy
-		// to its default-deny base version.
-		remaining := &maasv1alpha1.MaaSAuthPolicyList{}
-		if err := r.List(ctx, remaining, client.InNamespace(policy.Namespace)); err != nil {
-			log.Error(err, "failed to list remaining MaaSAuthPolicies for gateway cleanup check")
-			return ctrl.Result{}, err
-		}
-		// Count policies not being deleted and not the current one
-		liveCount := 0
-		for _, p := range remaining.Items {
-			if p.Name == policy.Name && p.Namespace == policy.Namespace {
-				continue
-			}
-			if p.GetDeletionTimestamp().IsZero() {
-				liveCount++
-			}
-		}
-		if liveCount == 0 {
-			tenantID, err := r.fetchTenantIdentifier(ctx, log, policy.Namespace)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			gatewayNs, gatewayName, err := r.fetchGatewayInfo(ctx, log, policy.Namespace)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
+	// A forced release can leave a terminating policy behind. Finalize it
+	// without touching the successor's rules if the tenant or claim is gone.
+	platform, err := r.fetchTenantPlatformContext(ctx, log, policy.Namespace)
+	if apierrors.IsNotFound(err) {
+		return r.finishUnclaimedDeletion(ctx, policy)
+	}
+	if errors.Is(err, tenantreconcile.ErrAITenantGatewayNotReady) {
+		return r.finishDeletionWithoutClaim(ctx, policy, "Waiting for the tenant's Gateway before removing legacy policies")
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if platform.Source == "default" && r.TenantNamespace != "" && policy.Namespace != r.TenantNamespace {
+		return r.finishUnclaimedDeletion(ctx, policy)
+	}
+	reader := cmp.Or[client.Reader](r.apiReader, r.Client)
+	claim, foreign, err := r.readGatewayClaim(ctx, reader, policy.Namespace, platform.GatewayRef)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if foreign {
+		return r.finishUnclaimedDeletion(ctx, policy)
+	}
+	if !r.canCleanUpLegacyPolicies(platform, claim) {
+		return r.finishDeletionWithoutClaim(ctx, policy, fmt.Sprintf("Waiting for a claim on Gateway %s/%s before removing legacy policies",
+			platform.GatewayRef.Namespace, platform.GatewayRef.Name))
+	}
 
-			// Guard: when MaasTenantConfig is already gone (AITenant cascade cleanup),
-			// fetchTenantIdentifier returns "" and fetchGatewayInfo falls back to the
-			// default gateway. Without this check, the controller misidentifies the
-			// deleted non-default tenant as the default tenant and resets the default
-			// gateway's maas-gateway-auth to empty model access.
-			isDefaultTenantNamespace := r.TenantNamespace == "" || policy.Namespace == r.TenantNamespace
-			isDefaultGateway := gatewayNs == r.GatewayNamespace && gatewayName == r.GatewayName
-			isNonDefaultTenant := tenantID != ""
-
-			if isNonDefaultTenant && isDefaultGateway {
-				log.Info("skipping gateway AuthPolicy reset: non-default tenant using shared default gateway",
-					"tenantID", tenantID,
-					"tenantNamespace", policy.Namespace,
-					"gatewayNamespace", gatewayNs,
-					"gatewayName", gatewayName)
-			} else if !isDefaultTenantNamespace && !isNonDefaultTenant && isDefaultGateway {
-				log.Info("skipping gateway AuthPolicy reset: policy namespace differs from default tenant namespace (MaasTenantConfig likely already deleted)",
-					"policyNamespace", policy.Namespace,
-					"defaultTenantNamespace", r.TenantNamespace,
-					"gatewayNamespace", gatewayNs,
-					"gatewayName", gatewayName)
-			} else {
-				oidc := r.fetchOIDCConfig(ctx, log, policy.Namespace)
-				xAPIKeyEnabled := r.discoverXAPIKeyNeeded(ctx, log)
-				if _, err := r.reconcileGatewayAuthPolicyWithHeaders(
-					ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName, nil,
-				); err != nil {
-					log.Error(err, "failed to reset gateway auth to base version")
-					return ctrl.Result{}, err
-				}
-				log.Info("reset maas-gateway-auth to base version",
-					"gatewayNamespace", gatewayNs, "gatewayName", gatewayName)
+	for _, ref := range policy.Spec.ModelRefs {
+		log.Info("Deleting model group AuthPolicy so remaining policies can rebuild it", "model", ref.Namespace+"/"+ref.Name)
+		if err := r.deleteModelAuthPolicy(ctx, log, ref.Namespace, ref.Name, claim); err != nil {
+			if legacyCleanupConflict(err) {
+				return ctrl.Result{RequeueAfter: pendingPollInterval}, nil
 			}
-		}
-
-		controllerutil.RemoveFinalizer(policy, maasAuthPolicyFinalizer)
-		if err := r.Update(ctx, policy); err != nil {
+			log.Error(err, "failed to clean up group AuthPolicy, will retry", "model", ref.Namespace+"/"+ref.Name)
 			return ctrl.Result{}, err
 		}
 	}
-	return ctrl.Result{}, nil
+	// Also clean up stale group AuthPolicies from modelRefs that were removed
+	// before the CR was deleted (edge case: edit + delete before reconcile).
+	if err := r.cleanupStaleAuthPolicies(ctx, log, policy, claim); err != nil {
+		if legacyCleanupConflict(err) {
+			return ctrl.Result{RequeueAfter: pendingPollInterval}, nil
+		}
+		return ctrl.Result{}, err
+	}
+
+	// If this is the last MaaSAuthPolicy, reset the singleton gateway-level AuthPolicy
+	// to its default-deny base version.
+	// Read them live. When the last two are deleted together, the cache can still show each
+	// of them the other one as live, and neither would reset it.
+	remaining := &maasv1alpha1.MaaSAuthPolicyList{}
+	if err := reader.List(ctx, remaining, client.InNamespace(policy.Namespace)); err != nil {
+		log.Error(err, "failed to list remaining MaaSAuthPolicies for gateway cleanup check")
+		return ctrl.Result{}, err
+	}
+	// Count policies not being deleted and not the current one
+	liveCount := 0
+	for _, p := range remaining.Items {
+		if p.Name == policy.Name && p.Namespace == policy.Namespace {
+			continue
+		}
+		if p.GetDeletionTimestamp().IsZero() {
+			liveCount++
+		}
+	}
+	if liveCount == 0 {
+		tenantID, err := r.fetchTenantIdentifier(ctx, log, policy.Namespace)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		gatewayNs, gatewayName := platform.GatewayRef.Namespace, platform.GatewayRef.Name
+
+		// Guard: when MaasTenantConfig is already gone (AITenant cascade cleanup),
+		// fetchTenantIdentifier returns "" and fetchGatewayInfo falls back to the
+		// default gateway. Without this check, the controller misidentifies the
+		// deleted non-default tenant as the default tenant and resets the default
+		// gateway's maas-gateway-auth to empty model access.
+		isDefaultTenantNamespace := r.TenantNamespace == "" || policy.Namespace == r.TenantNamespace
+		isDefaultGateway := gatewayNs == r.GatewayNamespace && gatewayName == r.GatewayName
+		isNonDefaultTenant := tenantID != ""
+
+		if isNonDefaultTenant && isDefaultGateway {
+			log.Info("skipping gateway AuthPolicy reset: non-default tenant using shared default gateway",
+				"tenantID", tenantID,
+				"tenantNamespace", policy.Namespace,
+				"gatewayNamespace", gatewayNs,
+				"gatewayName", gatewayName)
+		} else if !isDefaultTenantNamespace && !isNonDefaultTenant && isDefaultGateway {
+			log.Info("skipping gateway AuthPolicy reset: policy namespace differs from default tenant namespace (MaasTenantConfig likely already deleted)",
+				"policyNamespace", policy.Namespace,
+				"defaultTenantNamespace", r.TenantNamespace,
+				"gatewayNamespace", gatewayNs,
+				"gatewayName", gatewayName)
+		} else {
+			oidc := r.fetchOIDCConfig(ctx, log, policy.Namespace)
+			xAPIKeyEnabled := r.discoverXAPIKeyNeeded(ctx, log)
+			if _, err := r.reconcileGatewayAuthPolicyWithHeaders(
+				ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName, nil,
+			); err != nil && !nothingToReset(err) {
+				log.Error(err, "failed to reset gateway auth to base version")
+				return ctrl.Result{}, err
+			}
+			log.Info("reset maas-gateway-auth to base version",
+				"gatewayNamespace", gatewayNs, "gatewayName", gatewayName)
+		}
+	}
+
+	return r.finishPolicyDeletion(ctx, policy)
+}
+
+// nothingToReset is true when the AuthPolicy, its CRD or the Gateway's namespace is gone.
+// The gateway policy can still hold old rules when anything else is missing.
+func nothingToReset(err error) bool {
+	if noKind, ok := errors.AsType[*apimeta.NoKindMatchError](err); ok {
+		return noKind.GroupKind == schema.GroupKind{Group: "kuadrant.io", Kind: "AuthPolicy"}
+	}
+	status, ok := errors.AsType[*apierrors.StatusError](err)
+	if !ok || !apierrors.IsNotFound(status) || status.ErrStatus.Details == nil {
+		return false
+	}
+	missing := schema.GroupResource{Group: status.ErrStatus.Details.Group, Resource: status.ErrStatus.Details.Kind}
+	return missing == schema.GroupResource{Group: "kuadrant.io", Resource: "authpolicies"} ||
+		missing == schema.GroupResource{Resource: "namespaces"}
+}
+
+// finishDeletionWithoutClaim keeps the policy while a live tenant still has legacy rules to
+// remove for it, and reports what the deletion waits for.
+func (r *MaaSAuthPolicyReconciler) finishDeletionWithoutClaim(ctx context.Context, policy *maasv1alpha1.MaaSAuthPolicy, waitMessage string) (ctrl.Result, error) {
+	wait, err := waitingForLegacyCleanupClaim(ctx, cmp.Or[client.Reader](r.apiReader, r.Client), policy)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if wait {
+		return r.waitUnconfirmed(ctx, policy, waitMessage, policy.Status.DeepCopy())
+	}
+	return r.finishUnclaimedDeletion(ctx, policy)
+}
+
+func (r *MaaSAuthPolicyReconciler) finishPolicyDeletion(ctx context.Context, policy *maasv1alpha1.MaaSAuthPolicy) (ctrl.Result, error) {
+	controllerutil.RemoveFinalizer(policy, maasAuthPolicyFinalizer)
+	return ctrl.Result{}, r.Update(ctx, policy)
 }
 
 // ensureGatewayAuthPolicy creates the gateway-level AuthPolicy when missing
@@ -2214,6 +2585,19 @@ func (r *MaaSAuthPolicyReconciler) ensureGatewayAuthPolicy(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool, tenantNamespace, tenantID, gatewayNamespace, gatewayName string,
 ) error {
+	// A matching or opted-out policy needs no write, but its holder still
+	// matters to the tenant's management endpoints.
+	ref := maasv1alpha1.TenantGatewayRef{Namespace: gatewayNamespace, Name: gatewayName}
+	claim, other, err := r.readGatewayClaim(ctx, cmp.Or[client.Reader](r.apiReader, r.Client), tenantNamespace, ref)
+	if err != nil {
+		return err
+	}
+	if other {
+		return errGatewayClaimedByOther
+	}
+	if err := r.checkGatewayUncontested(ctx, tenantNamespace, ref, claim); err != nil {
+		return err
+	}
 	authPolicyName := r.gatewayAuthPolicyName(gatewayNamespace, gatewayName)
 	if gatewayNamespace == r.GatewayNamespace && gatewayName == r.GatewayName {
 		r.deleteLegacyGatewayDefaultAuthPolicy(ctx, log)
@@ -2221,13 +2605,17 @@ func (r *MaaSAuthPolicyReconciler) ensureGatewayAuthPolicy(
 
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
-	err := r.Get(ctx, client.ObjectKey{Name: authPolicyName, Namespace: gatewayNamespace}, existing)
+	err = r.Get(ctx, client.ObjectKey{Name: authPolicyName, Namespace: gatewayNamespace}, existing)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to check gateway AuthPolicy %s/%s: %w", gatewayNamespace, authPolicyName, err)
+	}
+	var claimedByOther bool
 	if err == nil {
 		// Mirror the MaaSAuthPolicy reconcile's upgrade cutover gate: while a
 		// legacy route-level policy is still the working auth path, defer
 		// rewriting the gateway-wide callbacks until the replacement maas-api
 		// Service has a ready endpoint. Returning an error requeues the caller.
-		legacyPolicyExists, legacyErr := r.hasLegacyModelAuthPolicy(ctx, tenantNamespace)
+		legacyPolicyExists, legacyErr := r.hasLegacyModelAuthPolicy(ctx, tenantNamespace, nil)
 		if legacyErr != nil {
 			return fmt.Errorf("failed to check for legacy model AuthPolicy: %w", legacyErr)
 		}
@@ -2243,16 +2631,15 @@ func (r *MaaSAuthPolicyReconciler) ensureGatewayAuthPolicy(
 				)
 			}
 		}
-		_, err := r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName)
-		return err
+		claimedByOther, err = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName)
+	} else {
+		claimedByOther, err = r.reconcileGatewayAuthPolicyWithHeaders(
+			ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName, nil,
+		)
 	}
-	if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to check gateway AuthPolicy %s/%s: %w", gatewayNamespace, authPolicyName, err)
+	if claimedByOther {
+		return errGatewayClaimedByOther
 	}
-
-	_, err = r.reconcileGatewayAuthPolicyWithHeaders(
-		ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName, nil,
-	)
 	return err
 }
 
@@ -2452,8 +2839,8 @@ func getAuthPolicyReadyState(ap *unstructured.Unstructured) (ready bool, reason 
 	return false, maasv1alpha1.ReasonNotEnforced, enforcedMsg
 }
 
-// reconcileFailed records PhaseFailed and returns cause. A status write error is only logged:
-// cause already requeues the policy and is the more useful error to surface.
+// reconcileFailed normally returns cause for an error-driven retry. Backoff can
+// exceed the enforcement deadline, and controller-runtime ignores a delay on error.
 func (r *MaaSAuthPolicyReconciler) reconcileFailed(
 	ctx context.Context,
 	log logr.Logger,
@@ -2462,8 +2849,11 @@ func (r *MaaSAuthPolicyReconciler) reconcileFailed(
 	statusSnapshot *maasv1alpha1.MaaSAuthPolicyStatus,
 	cause error,
 ) (ctrl.Result, error) {
-	if statusErr := r.updateStatus(ctx, policy, maasv1alpha1.PhaseFailed, message, statusSnapshot); statusErr != nil {
-		log.Error(statusErr, "failed to persist reconcile failure")
+	result, statusErr := r.updateStatus(ctx, policy, maasv1alpha1.PhaseFailed, message, statusSnapshot)
+	if statusErr != nil {
+		log.Error(statusErr, "failed to update status after reconcile failure")
+	} else if result.RequeueAfter > 0 {
+		return pollBy(result, pendingPollInterval), nil
 	}
 	return ctrl.Result{}, cause
 }
@@ -2471,16 +2861,45 @@ func (r *MaaSAuthPolicyReconciler) reconcileFailed(
 // reconcilePending records PhasePending and polls again after 10s. A status write error
 // replaces the poll so the write is retried through the error-driven requeue.
 func (r *MaaSAuthPolicyReconciler) reconcilePending(ctx context.Context, policy *maasv1alpha1.MaaSAuthPolicy, message string, statusSnapshot *maasv1alpha1.MaaSAuthPolicyStatus) (ctrl.Result, error) {
-	if err := r.updateStatus(ctx, policy, maasv1alpha1.PhasePending, message, statusSnapshot); err != nil {
+	result, err := r.updateStatus(ctx, policy, maasv1alpha1.PhasePending, message, statusSnapshot)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	return pollBy(result, pendingPollInterval), nil
 }
 
-// updateStatus returns the status write error so Reconcile can hand it to controller-runtime.
-// The For() watch drops status-only events, so a failed write is only retried through that
-// error-driven requeue.
-func (r *MaaSAuthPolicyReconciler) updateStatus(ctx context.Context, policy *maasv1alpha1.MaaSAuthPolicy, phase maasv1alpha1.Phase, message string, statusSnapshot *maasv1alpha1.MaaSAuthPolicyStatus) error {
+// pollBy keeps an earlier enforcement deadline even when the pass also needs a poll.
+func pollBy(result ctrl.Result, interval time.Duration) ctrl.Result {
+	if result.RequeueAfter == 0 || result.RequeueAfter > interval {
+		result.RequeueAfter = interval
+	}
+	return result
+}
+
+// updateStatus writes the status of a pass that ends before it has read the gateway policy.
+func (r *MaaSAuthPolicyReconciler) updateStatus(
+	ctx context.Context,
+	policy *maasv1alpha1.MaaSAuthPolicy,
+	phase maasv1alpha1.Phase,
+	message string,
+	statusSnapshot *maasv1alpha1.MaaSAuthPolicyStatus,
+) (ctrl.Result, error) {
+	access, accessErr := r.checkAccessEnforced(ctx, policy.Namespace)
+	return r.writeStatus(ctx, policy, phase, message, statusSnapshot, access, accessErr)
+}
+
+// writeStatus returns the status write error so Reconcile can hand it to controller-runtime.
+// A failed write causes no event, so it is only retried through that error-driven requeue.
+// The requeue of access and accessErr are returned as well.
+func (r *MaaSAuthPolicyReconciler) writeStatus(
+	ctx context.Context,
+	policy *maasv1alpha1.MaaSAuthPolicy,
+	phase maasv1alpha1.Phase,
+	message string,
+	statusSnapshot *maasv1alpha1.MaaSAuthPolicyStatus,
+	access enforcement,
+	accessErr error,
+) (ctrl.Result, error) {
 	policy.Status.Phase = phase
 
 	var status metav1.ConditionStatus
@@ -2511,14 +2930,85 @@ func (r *MaaSAuthPolicyReconciler) updateStatus(ctx context.Context, policy *maa
 		ObservedGeneration: policy.GetGeneration(),
 	})
 
-	if equality.Semantic.DeepEqual(*statusSnapshot, policy.Status) {
-		return nil
-	}
+	apimeta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		Type:               maasv1alpha1.ConditionAccessEnforced,
+		Status:             access.Status,
+		Reason:             access.Reason,
+		Message:            access.Message,
+		ObservedGeneration: policy.GetGeneration(),
+	})
 
-	if err := r.Status().Update(ctx, policy); err != nil {
-		return fmt.Errorf("failed to update MaaSAuthPolicy status: %w", err)
+	if !equality.Semantic.DeepEqual(*statusSnapshot, policy.Status) {
+		if err := r.Status().Update(ctx, policy); err != nil {
+			return ctrl.Result{}, errors.Join(fmt.Errorf("failed to update MaaSAuthPolicy status: %w", err), accessErr)
+		}
 	}
-	return nil
+	return ctrl.Result{RequeueAfter: access.RetryAfter}, accessErr
+}
+
+// checkAccessEnforced reads the enforcement state for the Gateway of the tenant in tenantNamespace.
+func (r *MaaSAuthPolicyReconciler) checkAccessEnforced(ctx context.Context, tenantNamespace string) (enforcement, error) {
+	gatewayNamespace, gatewayName, err := r.fetchGatewayInfo(ctx, logr.FromContextOrDiscard(ctx), tenantNamespace)
+	if err != nil {
+		return enforcement{
+			Status:  metav1.ConditionUnknown,
+			Reason:  string(maasv1alpha1.ReasonGetFailed),
+			Message: fmt.Sprintf("resolve the tenant Gateway: %v", err),
+		}, err
+	}
+	gateway := maasv1alpha1.TenantGatewayRef{Namespace: gatewayNamespace, Name: gatewayName}
+	return r.gatewayAccess(ctx, tenantNamespace, gateway, nil)
+}
+
+// gatewayAccess checks the tenant's claim before using the gateway policy.
+func (r *MaaSAuthPolicyReconciler) gatewayAccess(ctx context.Context, tenantNamespace string, gateway maasv1alpha1.TenantGatewayRef, gatewayPolicy *unstructured.Unstructured) (enforcement, error) {
+	claimedByOther, claimErr := r.gatewayClaimedByOther(ctx, tenantNamespace, gateway)
+	return r.gatewayAccessForClaim(ctx, gateway, gatewayPolicy, claimedByOther, claimErr)
+}
+
+// gatewayAccessForClaim reuses the claim checked for cutover and the policy read for Ready.
+// A different holder's policy cannot confirm access.
+func (r *MaaSAuthPolicyReconciler) gatewayAccessForClaim(ctx context.Context, gateway maasv1alpha1.TenantGatewayRef, gatewayPolicy *unstructured.Unstructured, claimedByOther bool, claimErr error) (enforcement, error) {
+	switch {
+	case claimErr != nil:
+		return enforcement{Status: metav1.ConditionUnknown, Reason: string(maasv1alpha1.ReasonGetFailed), Message: claimErr.Error()}, claimErr
+	case claimedByOther:
+		return enforcement{
+			Status:  metav1.ConditionUnknown,
+			Reason:  reasonClaimedByAnotherTenant,
+			Message: fmt.Sprintf("another tenant has claimed Gateway %s/%s", gateway.Namespace, gateway.Name),
+		}, nil
+	case r.accessEnforced != nil:
+		return r.accessEnforced(ctx, gateway)
+	case gatewayPolicy != nil:
+		return r.gatewayPolicyCoverage(gateway, gatewayPolicy), nil
+	}
+	return r.gatewayAccessEnforced(ctx, gateway)
+}
+
+// gatewayPolicyCoverage is True when the policy engine enforces the policy and no listener is
+// left out. A policy on a route can still override it there.
+func (r *MaaSAuthPolicyReconciler) gatewayPolicyCoverage(gateway maasv1alpha1.TenantGatewayRef, gatewayPolicy *unstructured.Unstructured) enforcement {
+	if gatewayPolicy == nil {
+		return enforcement{Status: metav1.ConditionFalse, Reason: string(maasv1alpha1.ReasonNotFound)}
+	}
+	return policyEnforcement(gatewayPolicy, gatewayTarget(gateway), r.enforcementNow())
+}
+
+// gatewayAccessEnforced counts a policy that is opted out of controller management too: its
+// rules decide who gets access, whoever wrote them.
+func (r *MaaSAuthPolicyReconciler) gatewayAccessEnforced(ctx context.Context, gateway maasv1alpha1.TenantGatewayRef) (enforcement, error) {
+	gvk := schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"}
+	key := client.ObjectKey{Namespace: gateway.Namespace, Name: r.gatewayAuthPolicyName(gateway.Namespace, gateway.Name)}
+	return fetchPolicyEnforcement(ctx, r.Client, gvk, key, gatewayTarget(gateway), r.enforcementNow())
+}
+
+func (r *MaaSAuthPolicyReconciler) enforcementNow() time.Time {
+	return cmp.Or[clock.PassiveClock](r.clock, clock.RealClock{}).Now()
+}
+
+func gatewayTarget(gateway maasv1alpha1.TenantGatewayRef) gatewayapiv1.LocalPolicyTargetReference {
+	return gatewayapiv1.LocalPolicyTargetReference{Group: gatewayapiv1.GroupName, Kind: "Gateway", Name: gatewayapiv1.ObjectName(gateway.Name)}
 }
 
 // ValidateCacheTTLs validates that cache TTL configuration is valid.
@@ -2530,7 +3020,14 @@ func (r *MaaSAuthPolicyReconciler) ValidateCacheTTLs() error {
 	return nil
 }
 
+// maasAuthPolicyChanged ignores the controller's own status writes.
+func maasAuthPolicyChanged(e event.UpdateEvent) bool {
+	return uidChanged(e) || deletionTimestampSet(e) || e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration()
+}
+
 func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
+
 	// Validate cache TTL configuration
 	log := ctrl.Log.WithName("maas-authpolicy-controller")
 
@@ -2540,6 +3037,14 @@ func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	// Reject negative TTL values
 	if err := r.ValidateCacheTTLs(); err != nil {
+		return err
+	}
+
+	// A terminating claim must be recoverable even after the tenant and
+	// all its policies have disappeared, including on controller restart.
+	if err := ctrl.NewControllerManagedBy(mgr).Named("gateway-claim-cleanup").
+		For(&corev1.ConfigMap{}, builder.WithPredicates(predicate.NewPredicateFuncs(r.protectedGatewayClaim))).
+		Complete(reconcile.Func(r.finishGatewayClaim)); err != nil {
 		return err
 	}
 
@@ -2553,10 +3058,7 @@ func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: max(1, r.MaxConcurrentReconciles)}).
-		For(&maasv1alpha1.MaaSAuthPolicy{}, builder.WithPredicates(predicate.Or(
-			predicate.GenerationChangedPredicate{},
-			predicate.Funcs{UpdateFunc: deletionTimestampSet},
-		))).
+		For(&maasv1alpha1.MaaSAuthPolicy{}, builder.WithPredicates(predicate.Funcs{UpdateFunc: maasAuthPolicyChanged})).
 		// Watch HTTPRoutes so we re-reconcile when KServe creates/updates a route
 		// (fixes race condition where MaaSAuthPolicy is created before HTTPRoute exists).
 		Watches(&gatewayapiv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(
@@ -2576,6 +3078,8 @@ func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&maasv1alpha1.AITenant{}, handler.EnqueueRequestsFromMapFunc(
 			r.mapAITenantToMaaSAuthPolicies,
 		)).
+		// A change of claim holder need not change the AITenant or AuthPolicy.
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapGatewayClaimToMaaSAuthPolicies)).
 		// Guardrail attachments can be configured on AITenant, MaasTenantConfig,
 		// MaaSSubscription, its model entry, and MaaSModelRef. Re-render the
 		// gateway policy when any catalog input changes.
@@ -2610,16 +3114,17 @@ func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Watch generated AuthPolicies — Kuadrant CRD must be present for this watch to succeed.
 	// If not yet registered at startup, the watch is added dynamically when the CRD appears.
 	const authPolicyCRD = "authpolicies.kuadrant.io"
+	authPolicyWatch := func() source.Source {
+		authPolicy := &unstructured.Unstructured{}
+		authPolicy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
+		return source.Kind[client.Object](mgr.GetCache(), authPolicy,
+			handler.EnqueueRequestsFromMapFunc(r.mapAuthPolicyToMaaSAuthPolicies),
+			// The annotations hold the opt-out of controller management.
+			predicate.Or(policyEnforcementChangedPredicate{}, predicate.AnnotationChangedPredicate{}))
+	}
 	authPolicyExists := crdExists(context.Background(), mgr.GetAPIReader(), authPolicyCRD)
 	if authPolicyExists {
-		generatedAuthPolicy := &unstructured.Unstructured{}
-		generatedAuthPolicy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
-		b = b.Watches(generatedAuthPolicy, handler.EnqueueRequestsFromMapFunc(
-			r.mapGeneratedAuthPolicyToParent,
-		), builder.WithPredicates(predicate.Or(
-			predicate.GenerationChangedPredicate{},
-			unstructuredConditionsChangedPredicate{},
-		)))
+		b = b.WatchesRawSource(authPolicyWatch())
 	} else {
 		ctrl.Log.Info("AuthPolicy CRD not yet registered; watch will be added dynamically when Kuadrant is ready")
 	}
@@ -2673,36 +3178,7 @@ func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	if !authPolicyExists {
-		if err := registerWatchWhenCRDAppears(c, mgr, authPolicyCRD, func() source.Source {
-			authPolicy := &unstructured.Unstructured{}
-			authPolicy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
-			return source.Kind(mgr.GetCache(), authPolicy,
-				handler.TypedFuncs[*unstructured.Unstructured, reconcile.Request]{
-					CreateFunc: func(ctx context.Context, e event.TypedCreateEvent[*unstructured.Unstructured], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-						for _, req := range r.mapGeneratedAuthPolicyToParent(ctx, e.Object) {
-							q.Add(req)
-						}
-					},
-					UpdateFunc: func(ctx context.Context, e event.TypedUpdateEvent[*unstructured.Unstructured], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-						if e.ObjectOld == nil || e.ObjectNew == nil {
-							return
-						}
-						if e.ObjectOld.GetGeneration() == e.ObjectNew.GetGeneration() &&
-							unstructuredConditionSignature(e.ObjectOld) == unstructuredConditionSignature(e.ObjectNew) {
-							return
-						}
-						for _, req := range r.mapGeneratedAuthPolicyToParent(ctx, e.ObjectNew) {
-							q.Add(req)
-						}
-					},
-					DeleteFunc: func(ctx context.Context, e event.TypedDeleteEvent[*unstructured.Unstructured], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-						for _, req := range r.mapGeneratedAuthPolicyToParent(ctx, e.Object) {
-							q.Add(req)
-						}
-					},
-				},
-			)
-		}); err != nil {
+		if err := registerWatchWhenCRDAppears(c, mgr, authPolicyCRD, authPolicyWatch); err != nil {
 			return fmt.Errorf("failed to register CRD watcher for AuthPolicy: %w", err)
 		}
 	}
@@ -2898,6 +3374,102 @@ func (r *MaaSAuthPolicyReconciler) findAnyAuthPolicyForModel(ctx context.Context
 		return nil
 	}
 	return &policies[0]
+}
+
+func (r *MaaSAuthPolicyReconciler) mapAuthPolicyToMaaSAuthPolicies(ctx context.Context, obj client.Object) []reconcile.Request {
+	return append(r.mapGeneratedAuthPolicyToParent(ctx, obj), r.mapGatewayAuthPolicyToMaaSAuthPolicies(ctx, obj)...)
+}
+
+// A claim transfer affects both tenants, even the one whose policy events are now filtered.
+func (r *MaaSAuthPolicyReconciler) mapGatewayClaimToMaaSAuthPolicies(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj.GetNamespace() != cmp.Or(r.AITenantNamespace, tenantreconcile.DefaultAITenantNamespace) ||
+		!strings.HasPrefix(obj.GetName(), "gateway-claim-") {
+		return nil
+	}
+	return r.policiesOnGateway(ctx, func(_ string, gateway maasv1alpha1.TenantGatewayRef) bool {
+		return (gateway.Namespace != r.GatewayNamespace || gateway.Name != r.GatewayName) && obj.GetName() == gatewayClaimName(gateway)
+	})
+}
+
+// Match by name because an opted-out policy may have lost its labels.
+func (r *MaaSAuthPolicyReconciler) mapGatewayAuthPolicyToMaaSAuthPolicies(ctx context.Context, obj client.Object) []reconcile.Request {
+	// Skip the policies of other owners before resolving every tenant's Gateway.
+	if name := obj.GetName(); name != maasGatewayAuthPolicyName && !strings.HasSuffix(name, tenantAuthPolicySuffix) {
+		return nil
+	}
+	return r.policiesOnGateway(ctx, func(ns string, gateway maasv1alpha1.TenantGatewayRef) bool {
+		if obj.GetNamespace() != gateway.Namespace || obj.GetName() != r.gatewayAuthPolicyName(gateway.Namespace, gateway.Name) {
+			return false
+		}
+		// On a read error let Reconcile report Unknown and retry.
+		_, claimedByOther, err := r.readGatewayClaim(ctx, r.Client, ns, gateway)
+		return err != nil || !claimedByOther
+	})
+}
+
+func (r *MaaSAuthPolicyReconciler) policiesOnGateway(ctx context.Context, match func(string, maasv1alpha1.TenantGatewayRef) bool) []reconcile.Request {
+	log := ctrl.LoggerFrom(ctx)
+	var policies maasv1alpha1.MaaSAuthPolicyList
+	if err := r.List(ctx, &policies); err != nil {
+		log.Error(err, "failed to list MaaSAuthPolicy resources for gateway AuthPolicy change")
+		return nil
+	}
+
+	var requests []reconcile.Request
+	onGateway := map[string]bool{}
+	for _, policy := range filterAuthPoliciesByTenantNamespace(ctx, r.Client, policies.Items, r.TenantNamespace, r.TenantNamespaceDiscoveryEnabled) {
+		matches, known := onGateway[policy.Namespace]
+		if !known {
+			// Without a resolvable Gateway the tenant is reconciled again when its AITenant or
+			// tenant config changes.
+			gatewayNamespace, gatewayName, err := r.fetchGatewayInfo(ctx, log, policy.Namespace)
+			matches = err == nil && match(policy.Namespace, maasv1alpha1.TenantGatewayRef{Namespace: gatewayNamespace, Name: gatewayName})
+			onGateway[policy.Namespace] = matches
+		}
+		if matches {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&policy)})
+		}
+	}
+	return requests
+}
+
+// Reconciliation verifies the live holder. Event mapping can use the cache
+// because a claim change independently wakes both tenants.
+func (r *MaaSAuthPolicyReconciler) gatewayClaimedByOther(ctx context.Context, tenantNamespace string, gateway maasv1alpha1.TenantGatewayRef) (bool, error) {
+	_, other, err := r.readGatewayClaim(ctx, cmp.Or[client.Reader](r.apiReader, r.Client), tenantNamespace, gateway)
+	return other, err
+}
+
+// The default Gateway can be shared. Legacy tenants can have no claim at all.
+func (r *MaaSAuthPolicyReconciler) readGatewayClaim(ctx context.Context, reader client.Reader, tenantNamespace string, gateway maasv1alpha1.TenantGatewayRef) (*corev1.ConfigMap, bool, error) {
+	if gateway.Namespace == r.GatewayNamespace && gateway.Name == r.GatewayName {
+		return nil, false, nil
+	}
+	claim := &corev1.ConfigMap{}
+	key := client.ObjectKey{Namespace: cmp.Or(r.AITenantNamespace, tenantreconcile.DefaultAITenantNamespace), Name: gatewayClaimName(gateway)}
+	if err := reader.Get(ctx, key, claim); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("get Gateway claim %s: %w", key, err)
+	}
+
+	if !claim.DeletionTimestamp.IsZero() {
+		return nil, false, fmt.Errorf("gateway claim %s is being released", key)
+	}
+
+	// Check the controller UID as well as the name for a recreated AITenant.
+	tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace}}
+	if owner := metav1.GetControllerOf(claim); owner != nil {
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: owner.Name}, tenant); err != nil {
+			return nil, false, fmt.Errorf("get holder of Gateway claim %s: %w", key, err)
+		}
+	}
+	holder := gatewayClaimHolder(claim, tenant, gateway)
+	if holder == "" {
+		return nil, false, fmt.Errorf("cannot verify the holder of Gateway claim %s", key)
+	}
+	return claim, tenantreconcile.TenantNamespaceForAITenant(holder, r.TenantNamespace) != tenantNamespace, nil
 }
 
 // mapGeneratedAuthPolicyToParent maps a generated AuthPolicy back to any

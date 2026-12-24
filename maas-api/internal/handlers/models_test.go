@@ -49,6 +49,9 @@ func maasModelRefUnstructured(name, namespace, endpoint string, ready bool, anno
 	_ = unstructured.SetNestedField(u.Object, endpoint, "status", "endpoint")
 	if ready {
 		_ = unstructured.SetNestedField(u.Object, "Ready", "status", "phase")
+		_ = unstructured.SetNestedSlice(u.Object, []any{
+			map[string]any{"type": "Ready", "status": "True"},
+		}, "status", "conditions")
 	}
 	_ = unstructured.SetNestedField(u.Object, "llmisvc", "spec", "modelRef", "kind")
 	if len(annotations) > 0 {
@@ -114,7 +117,6 @@ func (f *fakeSubscriptionLister) List() ([]*unstructured.Unstructured, error) {
 		_ = unstructured.SetNestedSlice(sub.Object, f.modelRefs, "spec", "modelRefs")
 	}
 
-	// Set status.phase to Active (required for subscription filtering)
 	_ = unstructured.SetNestedField(sub.Object, "Active", "status", "phase")
 	_ = unstructured.SetNestedSlice(sub.Object, []any{
 		map[string]any{"type": "Ready", "status": "True"},
@@ -196,7 +198,6 @@ func (f fakeMultiSubscriptionLister) List() ([]*unstructured.Unstructured, error
 			_ = unstructured.SetNestedSlice(sub.Object, refs, "spec", "modelRefs")
 		}
 
-		// Set status.phase to Active (required for subscription filtering)
 		_ = unstructured.SetNestedField(sub.Object, "Active", "status", "phase")
 		_ = unstructured.SetNestedSlice(sub.Object, []any{
 			map[string]any{"type": "Ready", "status": "True"},
@@ -789,7 +790,6 @@ func TestListModels_ReturnAllModels(t *testing.T) {
 			sub.SetAnnotations(annotations)
 		}
 
-		// Set status.phase to Active (required for subscription filtering)
 		_ = unstructured.SetNestedField(sub.Object, "Active", "status", "phase")
 		_ = unstructured.SetNestedSlice(sub.Object, []any{
 			map[string]any{"type": "Ready", "status": "True"},
@@ -943,6 +943,45 @@ func (f *fakeSubscriptionListerWithMeta) List() ([]*unstructured.Unstructured, e
 	return f.subscriptions, nil
 }
 
+func TestListModelsUsesLastReportedReady(t *testing.T) {
+	log := logger.New(false)
+	manager, err := models.NewManager(log, 15, "", false, 0, nil)
+	require.NoError(t, err)
+	ref := maasModelRefUnstructured("model-a", "ns", "https://gateway.example.com/ns/backend", true, nil)
+	refs := fakeMaaSModelRefLister{"ns": {ref}}
+	subs, err := (&fakeSubscriptionLister{modelRefs: modelRefsFor(refs)}).List()
+	require.NoError(t, err)
+	for _, obj := range []*unstructured.Unstructured{ref, subs[0]} {
+		unstructured.RemoveNestedField(obj.Object, "status", "phase")
+		require.NoError(t, unstructured.SetNestedSlice(obj.Object, []any{
+			map[string]any{"type": "Ready", "status": "True", "reason": "Reconciled", "observedGeneration": int64(1)},
+		}, "status", "conditions"))
+	}
+	selector := subscription.NewSelector(log, &fakeSubscriptionListerWithMeta{subscriptions: subs}, refs, nil)
+	handler := handlers.NewModelsHandler(log, manager, selector, refs, nil)
+	list := func(generation int64) string {
+		t.Helper()
+		ref.SetGeneration(generation)
+		subs[0].SetGeneration(generation)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set("user", &token.UserContext{Username: "alice", Groups: []string{"free-users"}, Tenant: fixtures.TestTenant})
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		c.Request.Header.Set("Authorization", "Bearer valid-token")
+		handler.ListLLMs(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		return w.Body.String()
+	}
+
+	current := list(1)
+	require.JSONEq(t, `{"object":"list","data":[{
+		"id":"model-a","created":1700000000,"object":"model","owned_by":"ns/model-a",
+		"kind":"llmisvc","url":"https://gateway.example.com","ready":true,
+		"subscriptions":[{"name":"test-subscription"}]
+	}]}`, current)
+	assert.JSONEq(t, current, list(2))
+}
+
 func TestListModels_DeduplicationBySubscription(t *testing.T) {
 	testLogger := logger.Development()
 
@@ -984,7 +1023,6 @@ func TestListModels_DeduplicationBySubscription(t *testing.T) {
 			"modelRefs": modelRefsFor(lister),
 		}, "spec")
 
-		// Set status.phase to Active (required for subscription filtering)
 		_ = unstructured.SetNestedField(sub.Object, "Active", "status", "phase")
 		_ = unstructured.SetNestedSlice(sub.Object, []any{
 			map[string]any{"type": "Ready", "status": "True"},
@@ -1104,7 +1142,6 @@ func TestListModels_DifferentModelRefsWithSameModelID(t *testing.T) {
 			"modelRefs": modelRefsFor(lister),
 		}, "spec")
 
-		// Set status.phase to Active (required for subscription filtering)
 		_ = unstructured.SetNestedField(sub.Object, "Active", "status", "phase")
 		_ = unstructured.SetNestedSlice(sub.Object, []any{
 			map[string]any{"type": "Ready", "status": "True"},
@@ -1213,7 +1250,6 @@ func TestListModels_DifferentModelRefsWithSameURLAndModelID(t *testing.T) {
 			"modelRefs": modelRefsFor(lister),
 		}, "spec")
 
-		// Set status.phase to Active (required for subscription filtering)
 		_ = unstructured.SetNestedField(sub.Object, "Active", "status", "phase")
 		_ = unstructured.SetNestedSlice(sub.Object, []any{
 			map[string]any{"type": "Ready", "status": "True"},
@@ -1319,7 +1355,6 @@ func TestListModels_DifferentModelRefsWithSameModelIDAndDifferentSubscriptions(t
 			map[string]any{"name": "gpt-4-ref", "namespace": modelNamespace},
 		}, "spec", "modelRefs")
 
-		// Set status.phase to Active (required for subscription filtering)
 		_ = unstructured.SetNestedField(sub.Object, "Active", "status", "phase")
 		_ = unstructured.SetNestedSlice(sub.Object, []any{
 			map[string]any{"type": "Ready", "status": "True"},
@@ -1406,6 +1441,9 @@ func maasModelRefExternalModelUnstructured(name, namespace, modelRefName string,
 	u.SetCreationTimestamp(metav1.NewTime(time.Unix(1700000000, 0)))
 	if ready {
 		_ = unstructured.SetNestedField(u.Object, "Ready", "status", "phase")
+		_ = unstructured.SetNestedSlice(u.Object, []any{
+			map[string]any{"type": "Ready", "status": "True"},
+		}, "status", "conditions")
 	}
 	_ = unstructured.SetNestedField(u.Object, "ExternalModel", "spec", "modelRef", "kind")
 	_ = unstructured.SetNestedField(u.Object, modelRefName, "spec", "modelRef", "name")

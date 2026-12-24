@@ -25,7 +25,6 @@ patches:
   # merge patch would replace the whole args list instead of merging it.
   - target:
       group: serving.kserve.io
-      version: v1alpha1
       kind: LLMInferenceService
       name: echo-simulator
     patch: |-

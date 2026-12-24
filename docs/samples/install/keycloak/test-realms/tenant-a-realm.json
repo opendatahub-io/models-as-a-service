@@ -212,6 +212,7 @@
   "users": [
     {
       "username": "alice_lead",
+      "email": "alice_lead@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -220,6 +221,7 @@
     },
     {
       "username": "bob_sre",
+      "email": "bob_sre@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -228,6 +230,7 @@
     },
     {
       "username": "evil_user",
+      "email": "evil_user@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -236,6 +239,7 @@
     },
     {
       "username": "dave_noaccess",
+      "email": "dave_noaccess@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -244,6 +248,7 @@
     },
     {
       "username": "mixed_user",
+      "email": "mixed_user@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -252,6 +257,7 @@
     },
     {
       "username": "grid_admin",
+      "email": "grid_admin@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -273,6 +279,7 @@
     },
     {
       "username": "grid_admin_b",
+      "email": "grid_admin_b@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -294,6 +301,7 @@
     },
     {
       "username": "grid_non_admin",
+      "email": "grid_non_admin@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -315,6 +323,7 @@
     },
     {
       "username": "grid_no_org",
+      "email": "grid_no_org@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],
@@ -323,6 +332,7 @@
     },
     {
       "username": "grid_reserved_group",
+      "email": "grid_reserved_group@example.com",
       "enabled": true,
       "emailVerified": true,
       "requiredActions": [],

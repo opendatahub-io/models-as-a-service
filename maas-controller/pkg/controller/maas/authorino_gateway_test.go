@@ -435,9 +435,7 @@ func logConfigName(keysAndValues []any) string {
 // replaced authentication methods (OIDC, TokenReview) and is nil for API keys, which
 // authenticate as configured.
 type gatewayRequest struct {
-	path string
-	// method is the HTTP method, POST when empty.
-	method   string
+	path     string
 	headers  map[string]string
 	identity map[string]any
 	// authMethod is the authentication method that should authenticate the request. A
@@ -494,9 +492,13 @@ type authorinoGateway struct {
 // newAuthorinoGateway loads the rules of a generated gateway AuthPolicy into Authorino,
 // with maas-api answering from replies. Every CEL expression and predicate in the policy
 // must also compile on RHCL's Authorino. spec is left unchanged.
-func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIReplies) *authorinoGateway {
+func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIReplies, authConfigNames ...string) *authorinoGateway {
 	t.Helper()
 	assertAllAuthPolicyCEL_RHCLCompatible(t, spec)
+	authConfigName := "gateway"
+	if len(authConfigNames) > 0 {
+		authConfigName = authConfigNames[0]
+	}
 	log := &pipelineLog{
 		failingMetadata: map[string]bool{},
 		names:           map[auth.AuthConfigEvaluator]string{},
@@ -545,7 +547,7 @@ func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIRepli
 	}
 	authConfigSpec.Hosts = []string{gatewayTestHost}
 	authConfig := &authorinoapi.AuthConfig{
-		ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "gateway-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: authConfigName, Namespace: "gateway-ns"},
 		Spec:       authConfigSpec,
 	}
 
@@ -623,11 +625,7 @@ func (g *authorinoGateway) evaluateUnchecked(tb testing.TB, request gatewayReque
 	// Envoy's header map always carries the pseudo-headers, and the wasm-shim forwards the
 	// whole map; it refuses to build a CheckRequest from an empty one.
 	// https://github.com/Kuadrant/wasm-shim/blob/v0.12.1/src/kuadrant/resolver/wasm_host.rs#L32-L36
-	method := request.method
-	if method == "" {
-		method = http.MethodPost
-	}
-	headers := map[string]string{":authority": gatewayTestHost, ":method": method, ":path": request.path, ":scheme": "https"}
+	headers := map[string]string{":authority": gatewayTestHost, ":method": http.MethodPost, ":path": request.path, ":scheme": "https"}
 	maps.Copy(headers, request.headers)
 	if request.identity != nil {
 		if request.authMethod == "" {
@@ -639,7 +637,7 @@ func (g *authorinoGateway) evaluateUnchecked(tb testing.TB, request gatewayReque
 		Request: &envoyauth.AttributeContext_Request{Http: &envoyauth.AttributeContext_HttpRequest{
 			Host:    gatewayTestHost,
 			Path:    request.path,
-			Method:  method,
+			Method:  http.MethodPost,
 			Headers: headers,
 		}},
 	}}

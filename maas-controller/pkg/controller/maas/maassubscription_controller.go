@@ -72,6 +72,8 @@ type MaaSSubscriptionReconciler struct {
 	APIReader client.Reader
 	// AppNamespace is where per-tenant maas-api Services and cleanup Jobs run.
 	AppNamespace string
+	// IsXKS indicates that no OpenShift SCC assigns a UID to revocation Jobs.
+	IsXKS bool
 	// Recorder emits Kubernetes events for API-key cleanup and InferenceObjective failures.
 	Recorder events.EventRecorder
 
@@ -1506,7 +1508,7 @@ func (r *MaaSSubscriptionReconciler) ensureSubscriptionAPIKeysRevoked(ctx contex
 		if !apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("get subscription API-key cleanup Job %s/%s: %w", job.Namespace, job.Name, err)
 		}
-		if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
+		if err := createAPIKeyRevocationJob(ctx, r.Client, job, r.IsXKS); err != nil && !apierrors.IsAlreadyExists(err) {
 			return false, fmt.Errorf("create subscription API-key cleanup Job %s/%s: %w", job.Namespace, job.Name, err)
 		}
 		return false, nil
@@ -1574,6 +1576,8 @@ func subscriptionAPIKeyRevocationJobName(subscription *maasv1alpha1.MaaSSubscrip
 // updateStatus returns the status write error so Reconcile can hand it to controller-runtime.
 // The For() watch drops status-only events, so a failed write (typically a conflict with
 // scanForDuplicatePriority) is only retried through that error-driven requeue.
+// The controller upgrades before maas-api. Add support for new Ready reasons
+// in maas-api's phaseFromReady one release before emitting them here.
 func (r *MaaSSubscriptionReconciler) updateStatus(ctx context.Context, subscription *maasv1alpha1.MaaSSubscription, phase maasv1alpha1.Phase, message string, statusSnapshot *maasv1alpha1.MaaSSubscriptionStatus) error {
 	// Merge SpecPriorityDuplicate from the API server so we do not clobber the async duplicate-priority scan.
 	statusTarget := subscription
@@ -1588,6 +1592,18 @@ func (r *MaaSSubscriptionReconciler) updateStatus(ctx context.Context, subscript
 	}
 
 	subscription.Status.Phase = phase
+
+	if subscription.Spec.OrganizationID() == "" {
+		apimeta.SetStatusCondition(&subscription.Status.Conditions, metav1.Condition{
+			Type:               maasv1alpha1.ConditionBillingAttributionWarning,
+			Status:             metav1.ConditionTrue,
+			Reason:             "NoOrganization",
+			Message:            "spec.organization is not set; usage lacks a stable organization association for billing",
+			ObservedGeneration: subscription.GetGeneration(),
+		})
+	} else {
+		apimeta.RemoveStatusCondition(&subscription.Status.Conditions, maasv1alpha1.ConditionBillingAttributionWarning)
+	}
 
 	var status metav1.ConditionStatus
 	var reason maasv1alpha1.ConditionReason
@@ -1621,11 +1637,38 @@ func (r *MaaSSubscriptionReconciler) updateStatus(ctx context.Context, subscript
 		return nil
 	}
 
+	priorBillingWarning := apimeta.FindStatusCondition(
+		currentStatus.Conditions, maasv1alpha1.ConditionBillingAttributionWarning)
 	statusTarget.Status = subscription.Status
 	if err := r.Status().Update(ctx, statusTarget); err != nil {
 		return fmt.Errorf("failed to update MaaSSubscription status: %w", err)
 	}
+	r.recordBillingAttributionTransition(statusTarget, priorBillingWarning)
 	return nil
+}
+
+func (r *MaaSSubscriptionReconciler) recordBillingAttributionTransition(
+	subscription *maasv1alpha1.MaaSSubscription,
+	prior *metav1.Condition,
+) {
+	if r.Recorder == nil {
+		return
+	}
+	current := apimeta.FindStatusCondition(
+		subscription.Status.Conditions, maasv1alpha1.ConditionBillingAttributionWarning)
+	warning := current != nil && current.Status == metav1.ConditionTrue
+	wasWarning := prior != nil && prior.Status == metav1.ConditionTrue
+	if warning == wasWarning {
+		return
+	}
+
+	if warning {
+		r.Recorder.Eventf(subscription, nil, corev1.EventTypeWarning, current.Reason,
+			"ReconcileSubscription", "%s", current.Message)
+		return
+	}
+	r.Recorder.Eventf(subscription, nil, corev1.EventTypeNormal, "BillingAttributionRestored",
+		"ReconcileSubscription", "spec.organization provides a stable billing association")
 }
 
 // scanForDuplicatePriority lists live MaaSSubscriptions and sets SpecPriorityDuplicate

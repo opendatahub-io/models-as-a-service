@@ -14,7 +14,7 @@ Today’s pipeline does **not** drive TokenRateLimitPolicy by splitting group me
    
    with the caller’s groups, username, requested subscription header (when applicable), and model scope.
 
-2. **maas-api** resolves which **MaaSSubscription** applies (including validation, auto-selection when only one subscription applies, and error paths). Results are exposed to Authorino as **`subscription-info`** metadata. When a guardrail resolver is configured, a successful model selection also includes **`selectedGuardrailChecks`**, a sparse map whose keys are the shared SHA-256 check IDs and whose values are `true`. The map is `{}` when no guardrails apply; if a selected attachment cannot be resolved, the endpoint returns `guardrail_unavailable` and does not return a partial selection. The field carries selection state only; request headers are handled separately.
+2. **maas-api** resolves which **MaaSSubscription** applies (including validation, auto-selection when only one subscription applies, and error paths). Results are exposed to Authorino as **`subscription-info`** metadata, including the subscription's `fairnessId`, `priorityClass`, and `identityResolutionOutcome`. When a guardrail resolver is configured, a successful model selection also includes **`selectedGuardrailChecks`**, a sparse map whose keys are the shared SHA-256 check IDs and whose values are `true`. The map is `{}` when no guardrails apply; if a selected attachment cannot be resolved, the endpoint returns `guardrail_unavailable` and does not return a partial selection. The field carries selection state only; request headers are handled separately.
 
 3. **AuthPolicy `filters.identity`** copies resolved fields onto **`auth.identity`**, including:
    - **`selected_subscription_key`** — model-scoped key of the form  
@@ -97,6 +97,12 @@ The llm-d flow-control headers are:
 
 - **`x-llm-d-inference-objective`** and **`x-gateway-inference-objective`**: the `objective` returned by maas-api subscription selection, which is the requested model's `objectiveName` from the subscription's [`flowControlStatuses`](../reference/crds/maas-subscription.md#status-flowcontrolstatuses). Empty when the model has none (for example, an ExternalModel) or when another object holds the name, so the scheduler applies priority `0`.
 - **`x-llm-d-inference-fairness-id`** and **`x-gateway-inference-fairness-id`**: the `fairnessId` returned by maas-api, which is the tenant name of the maas-api instance.
+- **`x-llm-d-inference-priority-class`**: the `priorityClass` returned by maas-api, from `MaaSSubscription.spec.inferencePriorityClass`.
+- **`x-maas-identity-resolution-outcome`**: whether identity came from a selected subscription or the unattributed fallback; this is telemetry only and does not authorize access.
+
+All of these headers replace client-supplied values, including duplicate and case-variant copies. For an explicitly allowlisted route that intentionally permits authenticated traffic without a subscription, MaaS injects the RHAIRFE-2710 fallback: `fairnessId=unattributed`, `priorityClass=critical`, and `identityResolutionOutcome=unattributed`. Default-deny routes still reject such requests.
+
+The generated AuthPolicy forwards Envoy's current `X-Request-ID` to the maas-api subscription callback. maas-api includes this request ID in its access logs and tracing attributes; if W3C trace context is not propagated through the callback, the request ID is the correlation key. The gateway access-log schema and EPP logs use the same request ID.
 
 **MaaS API routes** use a separate static AuthPolicy that may inject headers required by maas-api middleware (trusted internal service).
 

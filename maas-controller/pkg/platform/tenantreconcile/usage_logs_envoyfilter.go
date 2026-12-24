@@ -3,6 +3,7 @@ package tenantreconcile
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -27,6 +28,46 @@ func PatchUsageLogsEnvoyFilterWorkloadSelector(ef *unstructured.Unstructured, ga
 	}
 	unstructured.RemoveNestedField(ef.Object, "spec", "targetRefs")
 	return nil
+}
+
+// PatchUsageLogsWasmPluginAnchor rewrites the Kuadrant WasmPlugin subFilter
+// anchor for a tenant gateway. Only WasmPlugin anchors are changed; the fixed
+// RHCL envoy.filters.http.wasm anchor must remain untouched.
+func PatchUsageLogsWasmPluginAnchor(ef *unstructured.Unstructured, gatewayNamespace, gatewayName string) error {
+	configPatches, found, err := unstructured.NestedSlice(ef.Object, "spec", "configPatches")
+	if err != nil {
+		return fmt.Errorf("read configPatches: %w", err)
+	}
+	if !found {
+		return errors.New("configPatches not found")
+	}
+
+	patched := false
+	anchor := wasmpluginAnchorName(gatewayNamespace, gatewayName)
+	for i, cp := range configPatches {
+		patch, ok := cp.(map[string]any)
+		if !ok {
+			continue
+		}
+		current, found, err := unstructured.NestedString(
+			patch, "match", "listener", "filterChain", "filter", "subFilter", "name")
+		if err != nil {
+			return fmt.Errorf("read configPatches[%d] subFilter.name: %w", i, err)
+		}
+		if !found || !strings.HasPrefix(current, "extensions.istio.io/wasmplugin/") {
+			continue
+		}
+		if err := unstructured.SetNestedField(
+			patch, anchor, "match", "listener", "filterChain", "filter", "subFilter", "name"); err != nil {
+			return fmt.Errorf("write configPatches[%d] subFilter.name: %w", i, err)
+		}
+		configPatches[i] = patch
+		patched = true
+	}
+	if !patched {
+		return errors.New("no WasmPlugin subFilter anchor found in configPatches")
+	}
+	return unstructured.SetNestedSlice(ef.Object, configPatches, "spec", "configPatches")
 }
 
 // PatchUsageLogsServiceNamespace appends the service.namespace resource attribute on the OTel
@@ -155,9 +196,9 @@ func appendUsageLogsResourceAttribute(accessLogEntry map[string]any, key, value 
 }
 
 type usageLogsIdentityCapture struct {
-	header        string
-	metadataKey   string
-	requestHeader string
+	header         string
+	metadataKey    string
+	fallbackHeader string
 }
 
 // PatchUsageLogsUserID injects user_id capture into an EnvoyFilter loaded from the
@@ -168,9 +209,11 @@ type usageLogsIdentityCapture struct {
 //     attributes list.
 func PatchUsageLogsUserID(ef *unstructured.Unstructured) error {
 	return patchUsageLogsIdentityCapture(ef, usageLogsIdentityCapture{
-		header:        "X-MaaS-Username",
-		metadataKey:   "user_id",
-		requestHeader: "x-maas-username",
+		header:      "X-MaaS-Username",
+		metadataKey: "user_id",
+		// Kuadrant's local 429 can skip the post-auth capture filter; Authorino
+		// has already injected the trusted identity by then.
+		fallbackHeader: "x-maas-username",
 	})
 }
 
@@ -178,9 +221,9 @@ func PatchUsageLogsUserID(ef *unstructured.Unstructured) error {
 // loaded from the base manifest (which omits organization_id by default).
 func PatchUsageLogsOrganizationID(ef *unstructured.Unstructured) error {
 	return patchUsageLogsIdentityCapture(ef, usageLogsIdentityCapture{
-		header:        "X-MaaS-Organization-Id",
-		metadataKey:   "organization_id",
-		requestHeader: "x-maas-organization-id",
+		header:         "X-MaaS-Organization-Id",
+		metadataKey:    "organization_id",
+		fallbackHeader: "x-maas-organization-id",
 	})
 }
 
@@ -204,10 +247,7 @@ func patchUsageLogsIdentityCapture(ef *unstructured.Unstructured, capture usageL
 	attr := map[string]any{
 		"key": capture.metadataKey,
 		"value": map[string]any{
-			"string_value": fmt.Sprintf(
-				`%%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["%s"] : request.headers["%s"])%%`,
-				capture.metadataKey, capture.requestHeader,
-			),
+			"string_value": usageLogsIdentityCEL(capture.metadataKey, capture.fallbackHeader),
 		},
 	}
 
@@ -265,6 +305,24 @@ func patchUsageLogsIdentityCapture(ef *unstructured.Unstructured, capture usageL
 	return unstructured.SetNestedSlice(ef.Object, configPatches, "spec", "configPatches")
 }
 
+func usageLogsIdentityCEL(metadataKey, fallbackHeader string) string {
+	fallback := `""`
+	if fallbackHeader != "" {
+		fallback = fmt.Sprintf(
+			`(response.code == 429 && "%[1]s" in request.headers && `+
+				`request.headers["%[1]s"] != "" ? request.headers["%[1]s"] : "")`,
+			fallbackHeader,
+		)
+	}
+	return fmt.Sprintf(
+		`%%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && `+
+			`"%[1]s" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && `+
+			`metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["%[1]s"] != "" ? `+
+			`metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["%[1]s"] : %[2]s)%%`,
+		metadataKey, fallback,
+	)
+}
+
 // PatchUsageLogsClusterAddress sets the collector address in the CLUSTER configPatch.
 // When the cluster carries a TLS transport socket, it also sets its SNI to the same
 // DNS name so the verified server name always matches the configured endpoint.
@@ -277,9 +335,9 @@ func PatchUsageLogsClusterAddress(ef *unstructured.Unstructured, address string)
 		return errors.New("configPatches not found or empty")
 	}
 
-	patch, ok := configPatches[0].(map[string]any)
-	if !ok {
-		return errors.New("configPatches[0] is not an object")
+	patch, clusterIndex, err := usageLogsClusterPatch(configPatches)
+	if err != nil {
+		return err
 	}
 
 	endpoints, found, err := unstructured.NestedSlice(patch, "patch", "value", "load_assignment", "endpoints")
@@ -328,8 +386,21 @@ func PatchUsageLogsClusterAddress(ef *unstructured.Unstructured, address string)
 		"patch", "value", "load_assignment", "endpoints"); err != nil {
 		return fmt.Errorf("write back endpoints: %w", err)
 	}
-	configPatches[0] = patch
+	configPatches[clusterIndex] = patch
 	return unstructured.SetNestedSlice(ef.Object, configPatches, "spec", "configPatches")
+}
+
+func usageLogsClusterPatch(configPatches []any) (map[string]any, int, error) {
+	for i, cp := range configPatches {
+		patch, ok := cp.(map[string]any)
+		if !ok {
+			continue
+		}
+		if applyTo, _, _ := unstructured.NestedString(patch, "applyTo"); applyTo == "CLUSTER" {
+			return patch, i, nil
+		}
+	}
+	return nil, -1, errors.New("CLUSTER configPatch not found")
 }
 
 // DisableUsageLogsClusterTLS removes the TLS transport socket from the CLUSTER
@@ -344,12 +415,12 @@ func DisableUsageLogsClusterTLS(ef *unstructured.Unstructured) error {
 		return errors.New("configPatches not found or empty")
 	}
 
-	patch, ok := configPatches[0].(map[string]any)
-	if !ok {
-		return errors.New("configPatches[0] is not an object")
+	patch, clusterIndex, err := usageLogsClusterPatch(configPatches)
+	if err != nil {
+		return err
 	}
 
 	unstructured.RemoveNestedField(patch, "patch", "value", "transport_socket")
-	configPatches[0] = patch
+	configPatches[clusterIndex] = patch
 	return unstructured.SetNestedSlice(ef.Object, configPatches, "spec", "configPatches")
 }

@@ -117,6 +117,8 @@ graph TB
 - MaaSModelRef changes (re-reconcile when model created/deleted)
 - HTTPRoute changes (re-reconcile when route appears)
 - Generated AuthPolicy changes (overwrite manual edits unless opted out)
+- Gateway AuthPolicy changes, including enforcement status and observed generation, trigger every policy of the tenant. On the default Gateway they trigger every tenant that uses it.
+- A Gateway claim transfer triggers policies of both the previous and current holders.
 
 **Opt-out annotation:**
 ```yaml

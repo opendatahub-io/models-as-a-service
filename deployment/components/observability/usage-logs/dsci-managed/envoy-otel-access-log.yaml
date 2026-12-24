@@ -2,11 +2,15 @@
 #
 # Emits structured usage logs for inference requests via OTel Access Log Service.
 #
-# Identity:  subscription, groups, key_name, and cost_center from
-#            X-MaaS-Subscription / X-MaaS-Group / X-MaaS-KeyName /
-#            X-MaaS-Cost-Center (still present on Limitador 429 local
-#            replies) or from header_to_metadata captured before
-#            payload-processing ext_proc strips the headers.
+# Identity:  subscription, groups, key_name, cost_center, fairness_id,
+#            priority_class, and identity_resolution_outcome from
+#            X-MaaS-* and llm-d contract headers from header_to_metadata
+#            captured before payload-processing ext_proc strips the headers.
+#            Contract identity fields fail closed to unattributed/critical
+#            when trusted metadata is unavailable and never fall back to raw
+#            client headers. request_id is captured from X-Request-ID after
+#            auth and falls back to the request header for local replies that
+#            skip the capture filter.
 #            user_id (X-MaaS-Username) is NOT captured by default; it is
 #            injected at runtime by the tenant reconciler when
 #            MaasTenantConfig.spec.telemetry.logs.captureUser is true.
@@ -20,7 +24,8 @@
 #            then overwrites from response body on 200 (authoritative).
 # Tokens:    json_to_metadata extracts usage.{total,prompt,completion}_tokens
 #            and usage.prompt_tokens_details.cached_tokens (OpenAI-compatible
-#            prefix-caching stat) from response body (application/json only).
+#            prefix-caching stat) and usage.prompt_tokens_details.created_cache_tokens
+#            from response body (application/json only).
 # Scope:     Composite filter path match + CEL access log filter both restrict
 #            to inference endpoints only.
 # Targeting: Gateway API targetRefs.
@@ -103,8 +108,10 @@ spec:
   # ── Identity header capture: header_to_metadata ───────────────────────────
   #
   # Captures X-MaaS-Username, X-MaaS-Subscription, X-MaaS-Group,
-  # X-MaaS-KeyName, X-MaaS-Organization-Id, and X-MaaS-Cost-Center into
-  # dynamic metadata BEFORE payload-processing ext_proc drops them.
+  # X-MaaS-KeyName, X-MaaS-Organization-Id, X-MaaS-Cost-Center,
+  # X-MaaS-Identity-Resolution-Outcome, llm-d contract headers, and
+  # X-Request-ID into dynamic metadata BEFORE payload-processing ext_proc
+  # drops them.
   # Username is injected at apply time when logs.captureUser is true.
   # Organization-Id is injected by default; omitted when
   # logs.captureOrganization is false.
@@ -162,6 +169,26 @@ spec:
               metadata_namespace: envoy.filters.http.header_to_metadata
               key: cost_center
               type: STRING
+          - header: X-LLM-D-Inference-Fairness-Id
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: fairness_id
+              type: STRING
+          - header: X-LLM-D-Inference-Priority-Class
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: priority_class
+              type: STRING
+          - header: X-MaaS-Identity-Resolution-Outcome
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: identity_resolution_outcome
+              type: STRING
+          - header: X-Request-ID
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: request_id
+              type: STRING
   # ODH/community Kuadrant injects auth via WasmPlugin (no envoy.filters.http.wasm).
   # Only one of this patch and the wasm INSERT_AFTER above matches per cluster.
   - applyTo: HTTP_FILTER
@@ -199,6 +226,26 @@ spec:
             on_header_present:
               metadata_namespace: envoy.filters.http.header_to_metadata
               key: cost_center
+              type: STRING
+          - header: X-LLM-D-Inference-Fairness-Id
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: fairness_id
+              type: STRING
+          - header: X-LLM-D-Inference-Priority-Class
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: priority_class
+              type: STRING
+          - header: X-MaaS-Identity-Resolution-Outcome
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: identity_resolution_outcome
+              type: STRING
+          - header: X-Request-ID
+            on_header_present:
+              metadata_namespace: envoy.filters.http.header_to_metadata
+              key: request_id
               type: STRING
 
   # ── Composite filter: json_to_metadata with path-based pattern matching ────
@@ -363,6 +410,20 @@ spec:
                                 key: tokens_cached
                                 value: "0"
                                 preserve_existing_metadata_value: true
+                            - selectors:
+                              - key: usage
+                              - key: prompt_tokens_details
+                              - key: created_cache_tokens
+                              on_present:
+                                key: tokens_cache_write
+                              on_missing:
+                                key: tokens_cache_write
+                                value: "0"
+                                preserve_existing_metadata_value: true
+                              on_error:
+                                key: tokens_cache_write
+                                value: "0"
+                                preserve_existing_metadata_value: true
                             # ── Authoritative model from response ──
                             # On 200 JSON: overwrites the request-extracted model with the
                             # response value (authoritative, not user-spoofable).
@@ -394,7 +455,9 @@ spec:
   #
   # bodyChunks() iterates SSE chunks as they arrive — zero buffering,
   # the client receives events in real-time. Token usage appears only
-  # in the final SSE event; last-seen values win across all chunks.
+  # in the final SSE event; last-seen values win across all events.
+  # Events split across chunks are reassembled (bounded buffer of the
+  # incomplete trailing event only) before fields are extracted.
   #
   # pcall wraps the bodyChunks() loop: if any chunk is malformed, the
   # error is caught and tokens fall back to "0" (never crashes the filter).
@@ -446,25 +509,104 @@ spec:
                 if not string.find(ct, "text/event-stream", 1, true) then return end
 
                 -- Iterate SSE chunks; pcall catches malformed data
-                local ok, total, prompt, completion, cached, model = pcall(function()
-                  local t, p, c, ca, m = "0", "0", "0", "0", nil
+                local ok, total, prompt, completion, cached, cache_write, model = pcall(function()
+                  local t, p, c, ca, cw, m = "0", "0", "0", "0", "0", nil
 
-                  for chunk in response_handle:bodyChunks() do
-                    local data = chunk:getBytes(0, chunk:length())
+                  -- carry: fields already read from the head of an oversized
+                  -- event that was cut to keep the buffer bounded.
+                  local carry = {}
 
-                    local tt = string.match(data, '"total_tokens"%s*:%s*(%d+)')
-                    if tt then
-                      t = tt
-                      p = string.match(data, '"prompt_tokens"%s*:%s*(%d+)') or "0"
-                      c = string.match(data, '"completion_tokens"%s*:%s*(%d+)') or "0"
-                      ca = string.match(data, '"cached_tokens"%s*:%s*(%d+)') or "0"
-                    end
-
-                    local mm = string.match(data, '"model"%s*:%s*"([^"]+)"')
-                    if mm then m = mm end
+                  -- Number after key. With strict, require a non-digit after
+                  -- the digits so a value cut off at the end of the text is
+                  -- never read as a shorter number.
+                  local function num(ev, key, strict)
+                    local pat = '"' .. key .. '"%s*:%s*(%d+)'
+                    if strict then pat = pat .. '[^%d]' end
+                    return string.match(ev, pat)
                   end
 
-                  return t, p, c, ca, m
+                  -- Scan one complete SSE event. Events are reassembled
+                  -- across chunk boundaries so a split event yields the
+                  -- same values as one delivered in a single chunk.
+                  local function scan(ev)
+                    local tt = num(ev, "total_tokens") or carry.t
+                    if tt then
+                      t = tt
+                      p = num(ev, "prompt_tokens") or carry.p or "0"
+                      c = num(ev, "completion_tokens") or carry.c or "0"
+                      ca = num(ev, "cached_tokens") or carry.ca or "0"
+                      cw = num(ev, "created_cache_tokens") or carry.cw or "0"
+                    end
+
+                    local mm = string.match(ev, '"model"%s*:%s*"([^"]+)"') or carry.m
+                    if mm then m = mm end
+                    carry = {}
+                  end
+
+                  -- SSE lines end in LF, CRLF or a bare CR. Normalize all to LF.
+                  -- A CR at the very end may be the first half of a CRLF split
+                  -- across chunks, so it is left as is until more data arrives
+                  -- (converting it now would turn CR|LF into a false blank line).
+                  local function normalize(s)
+                    s = string.gsub(s, "\r\n", "\n")
+                    local tail = ""
+                    if string.sub(s, -1) == "\r" then
+                      tail = "\r"
+                      s = string.sub(s, 1, -2)
+                    end
+                    s = string.gsub(s, "\r", "\n")
+                    return s .. tail
+                  end
+
+                  -- Only the incomplete trailing event is retained (capped);
+                  -- chunks are never held back from the client.
+                  local MAX_PENDING = 65536
+                  local OVERLAP = 128
+                  local pending = ""
+
+                  for chunk in response_handle:bodyChunks() do
+                    pending = pending .. chunk:getBytes(0, chunk:length())
+                    pending = normalize(pending)
+
+                    local start = 1
+                    while true do
+                      local s, e = string.find(pending, "\n\n", start, true)
+                      if not s then break end
+                      scan(string.sub(pending, start, s - 1))
+                      start = e + 1
+                    end
+                    pending = string.sub(pending, start)
+                    if #pending > MAX_PENDING then
+                      -- JSON whitespace around a token key's colon is
+                      -- insignificant but can be arbitrarily long. Squeeze it
+                      -- so a key and its value are always short enough for the
+                      -- overlap below to cover, wherever the cut lands.
+                      -- The trailing form covers whitespace still arriving
+                      -- before the colon. Only spaces and tabs are squeezed:
+                      -- LF and CR are SSE event separators and must survive.
+                      pending = string.gsub(pending, '(tokens")[ \t]*:[ \t]*', '%1: ')
+                      pending = string.gsub(pending, '(tokens")[ \t]+$', '%1 ')
+                    end
+                    if #pending > MAX_PENDING then
+                      -- Salvage usage fields from the part being discarded
+                      -- (plus a small overlap so a key at the cut is seen),
+                      -- then keep only the bounded tail.
+                      local cut = #pending - MAX_PENDING
+                      local head = string.sub(pending, 1, cut + OVERLAP)
+                      carry.t = num(head, "total_tokens", true) or carry.t
+                      carry.p = num(head, "prompt_tokens", true) or carry.p
+                      carry.c = num(head, "completion_tokens", true) or carry.c
+                      carry.ca = num(head, "cached_tokens", true) or carry.ca
+                      carry.cw = num(head, "created_cache_tokens", true) or carry.cw
+                      carry.m = string.match(head, '"model"%s*:%s*"([^"]+)"') or carry.m
+                      pending = string.sub(pending, cut + 1)
+                    end
+                  end
+
+                  -- Final event may lack a trailing blank line.
+                  if #pending > 0 then scan((string.gsub(pending, "\r", "\n"))) end
+
+                  return t, p, c, ca, cw, m
                 end)
 
                 -- Write to same metadata namespace as json_to_metadata
@@ -473,6 +615,7 @@ spec:
                 md:set(MD_NS, "tokens_prompt",      ok and prompt     or "0")
                 md:set(MD_NS, "tokens_completion",  ok and completion or "0")
                 md:set(MD_NS, "tokens_cached",      ok and cached     or "0")
+                md:set(MD_NS, "tokens_cache_write", ok and cache_write or "0")
                 if ok and model then md:set(MD_NS, "model", model) end
               end
 
@@ -515,6 +658,10 @@ spec:
                 string_value: "%RESPONSE_CODE% %REQ(:PATH)%"
               attributes:
                 values:
+                # ── Request ──
+                - key: id
+                  value:
+                    string_value: "%REQ(X-REQUEST-ID)%"
                 # ── Response ──
                 - key: response_code
                   value:
@@ -523,23 +670,36 @@ spec:
                   value:
                     string_value: '%CEL(response.code >= 200 && response.code < 300 ? "hit" : (response.code == 429 ? "rate_limit" : "error"))%'
                 # ── Identity ──
-                # Prefer metadata captured by header_to_metadata after auth.
-                # Fall back to request headers when metadata namespace is unavailable
-                # (e.g., Limitador 429 before header_to_metadata runs).
+                # Prefer metadata captured by header_to_metadata after auth. Kuadrant's
+                # local Limitador 429 short-circuits that capture filter, so on that one
+                # outcome read the headers Authorino already injected. Every other
+                # response fails closed to metadata or the contract defaults.
                 # user_id is injected here by the tenant reconciler when logs.captureUser=true.
                 - key: subscription
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] : request.headers["x-maas-subscription"])%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "subscription" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] : (response.code == 429 && "x-maas-subscription" in request.headers && request.headers["x-maas-subscription"] != "" ? request.headers["x-maas-subscription"] : ""))%'
                 - key: groups
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["groups"] : request.headers["x-maas-group"])%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "groups" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["groups"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["groups"] : (response.code == 429 && "x-maas-group" in request.headers && request.headers["x-maas-group"] != "" ? request.headers["x-maas-group"] : ""))%'
                 - key: key_name
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["key_name"] : request.headers["x-maas-keyname"])%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "key_name" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["key_name"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["key_name"] : (response.code == 429 && "x-maas-keyname" in request.headers && request.headers["x-maas-keyname"] != "" ? request.headers["x-maas-keyname"] : ""))%'
                 # organization_id is injected here by the tenant reconciler unless logs.captureOrganization=false.
                 - key: cost_center
                   value:
-                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["cost_center"] : request.headers["x-maas-cost-center"])%'
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "cost_center" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["cost_center"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["cost_center"] : (response.code == 429 && "x-maas-cost-center" in request.headers && request.headers["x-maas-cost-center"] != "" ? request.headers["x-maas-cost-center"] : ""))%'
+                - key: fairness_id
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "fairness_id" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["fairness_id"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["fairness_id"] : (response.code == 429 ? ("x-llm-d-inference-fairness-id" in request.headers && request.headers["x-llm-d-inference-fairness-id"] != "" ? request.headers["x-llm-d-inference-fairness-id"] : ("x-gateway-inference-fairness-id" in request.headers && request.headers["x-gateway-inference-fairness-id"] != "" ? request.headers["x-gateway-inference-fairness-id"] : "unattributed")) : "unattributed"))%'
+                - key: priority_class
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "priority_class" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["priority_class"] == "critical" ? "critical" : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "priority_class" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["priority_class"] == "sheddable" ? "sheddable" : (response.code == 429 && "x-llm-d-inference-priority-class" in request.headers && (request.headers["x-llm-d-inference-priority-class"] == "critical" || request.headers["x-llm-d-inference-priority-class"] == "sheddable") ? request.headers["x-llm-d-inference-priority-class"] : (response.code == 429 && "x-maas-identity-resolution-outcome" in request.headers && request.headers["x-maas-identity-resolution-outcome"] == "subscription" ? "unknown" : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "subscription" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] != "" ? "unknown" : "critical")))))%'
+                - key: identity_resolution_outcome
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "identity_resolution_outcome" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["identity_resolution_outcome"] == "subscription" ? "subscription" : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "identity_resolution_outcome" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["identity_resolution_outcome"] == "unattributed" ? "unattributed" : (response.code == 429 && "x-maas-identity-resolution-outcome" in request.headers && (request.headers["x-maas-identity-resolution-outcome"] == "subscription" || request.headers["x-maas-identity-resolution-outcome"] == "unattributed") ? request.headers["x-maas-identity-resolution-outcome"] : ("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "subscription" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["subscription"] != "" ? "subscription" : "unattributed"))))%'
+                - key: request_id
+                  value:
+                    string_value: '%CEL("envoy.filters.http.header_to_metadata" in metadata.filter_metadata && "request_id" in metadata.filter_metadata["envoy.filters.http.header_to_metadata"] && metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["request_id"] != "" ? metadata.filter_metadata["envoy.filters.http.header_to_metadata"]["request_id"] : ("x-request-id" in request.headers && request.headers["x-request-id"] != "" ? request.headers["x-request-id"] : ""))%'
                 # ── Tokens (json_to_metadata → dynamic metadata) ──
                 - key: tokens_total
                   value:
@@ -553,6 +713,9 @@ spec:
                 - key: tokens_cached
                   value:
                     string_value: "%DYNAMIC_METADATA(envoy.filters.http.json_to_metadata:tokens_cached)%"
+                - key: tokens_cache_write
+                  value:
+                    string_value: "%DYNAMIC_METADATA(envoy.filters.http.json_to_metadata:tokens_cache_write)%"
                 # ── Model (json_to_metadata → dynamic metadata) ──
                 - key: model
                   value:

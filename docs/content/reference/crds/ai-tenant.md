@@ -49,7 +49,7 @@ Set `maas.opendatahub.io/retain-api-keys-on-delete: "true"` to skip tenant-wide 
 
 `AITenant` owns derived platform context for AITenant-managed tenants:
 
-- Gateway context: `spec.gateway` intent and resolved `status.gatewayRef`
+- Gateway requested in `spec.gateway`, reported in `status.gatewayRef`
 - External OIDC context: `spec.oidc`
 - Tenant namespace metadata and tenant-admin Roles
 
@@ -64,6 +64,8 @@ The `MaasTenantConfig/default-tenant` object in each tenant namespace owns MaaS-
 | name | string | No | `metadata.name` | Name of the Gateway in the controller-configured Gateway namespace. |
 
 The Gateway namespace is controller configuration, not an `AITenant` spec field. The Gateway must already exist, normally after network or cluster administrator approval. The controller only reads the Gateway and reports the resolved reference in `status.gatewayRef`; it does not create, label, annotate, reconcile, adopt, or delete Gateway resources.
+
+When you change `spec.gateway.name`, the tenant keeps its claim on the previous Gateway until it claims the new one. If the new Gateway is missing, the webhook rejects attempts to assign the previous Gateway to another tenant. Create the missing Gateway or correct the first tenant's reference, then retry the assignment after the controller releases the previous claim. The first tenant can also switch back to its previous Gateway.
 
 ### Experimental large-response buffer
 
@@ -93,9 +95,28 @@ The controller creates tenant-admin Roles but does not create RoleBindings from 
 |-------|------|-------------|
 | phase | string | High-level lifecycle phase. One of `Pending`, `Active`, `Failed`, or `Terminating`. |
 | tenantNamespace | string | Reconciled tenant namespace. |
-| gatewayRef | TenantGatewayRef | Resolved reference to the tenant Gateway. |
-| conditions | []Condition | Latest observations. |
+| gatewayRef | TenantGatewayRef | The requested Gateway. It may be missing or held by another tenant. |
+| conditions | []Condition | Latest observations. See [GatewayClaimed](#gatewayclaimed) for the claim on the tenant Gateway. |
 | consumerPortal | AITenantConsumerPortalStatus | Where the tenant's consumer portal is served and how users sign in. Written by ai-gateway-controller while the portal is served; absent otherwise. Data only: the portal's readiness and the reason it is not served are on the `ConsumerPortalProxyReady` condition. |
+| dataPlane | AITenantDataPlaneStatus | Which data plane routes the tenant's inference requests. Reserved for ai-gateway-controller, and absent until it reports a mode. |
+
+### GatewayClaimed
+
+The controller sets `status.gatewayRef` before it claims the Gateway. Check `GatewayClaimed` to see whether this tenant holds the exclusive claim. Treat a missing condition or an `observedGeneration` that differs from `metadata.generation` as `Unknown`.
+
+Even at the current generation, `GatewayClaimed` reflects the controller's last observation. The controller does not watch claim ConfigMaps, so manual edits may go unnoticed until the next reconciliation. Downgrading to a controller that predates this condition leaves its last value in place.
+
+| Status | Reason | Meaning |
+|--------|--------|---------|
+| `True` | `Claimed` | This tenant holds the claim. |
+| `False` | `ClaimedByAnotherTenant` | Another tenant holds the claim. The message names it. The controller tries again every 30 seconds. |
+| `Unknown` | `ClaimPending` | `gatewayRef` has changed and the new Gateway is not claimed yet, for example because it does not exist. |
+| `Unknown` | `GetFailed` | The controller could not read or write the claim, the claim on the requested Gateway is still being released, or the record does not reliably identify the Gateway and its holder. |
+| `Unknown` | `Unknown` | The last reconciliation ended before the claim was checked. `Ready` has the cause. |
+
+Admission can reject a second tenant before it gets a status. If both tenants already exist, for example after concurrent requests or an upgrade, the one that loses the claim reports `False`.
+
+When a tenant moves from `gw-a` to a missing `gw-b`, it keeps its claim on `gw-a` and reports `Unknown` with reason `ClaimPending` for `gw-b`. Wait for the controller to release `gw-a` before assigning it to another tenant. If the new claim succeeds but releasing the old one fails, `GatewayClaimed` is `True` for `gw-b` while `Ready` is `False` with reason `GatewayClaimFailed`.
 
 ### AITenantConsumerPortalStatus
 
@@ -103,6 +124,29 @@ The controller creates tenant-admin Roles but does not create RoleBindings from 
 |-------|------|-------------|
 | url | string | Required. Public consumer portal URL (`https://`, at most 2048 characters), for example `https://maas.apps.example.com/maas-portal/`. |
 | authMode | string | Required. `OIDC` when users sign in with the tenant's `spec.oidc` provider; `OpenShift` when the tenant has no `spec.oidc` and users sign in with the cluster's OpenShift OAuth server. |
+
+### AITenantDataPlaneStatus
+
+| Field | Type | Description |
+|-------|------|-------------|
+| mode | string | Required. `EnvoyExtProc` or `Praxis`, see below. |
+| observedGeneration | int64 | Required. The `AITenant` generation the mode was decided for. |
+| observedGateway | AITenantObservedGateway | Required. The `namespace`, `name` and `uid` of the tenant Gateway the mode was decided for. It is not the address of the Praxis proxy. |
+
+| Mode | Meaning |
+|------|---------|
+| `EnvoyExtProc` | The tenant is not delegated. The Gateway's Envoy routes each request through the HTTPRoute of its model and calls external processors for the payload (`praxis-extproc` or the legacy payload processor). Route owners manage their inference routes on the Gateway. This is informational: it does not confirm that an upgrade to standalone Praxis has not started, and is no reason to attach a route again that was detached for `Praxis`. |
+| `Praxis` | The tenant's standalone Praxis proxy routes requests. Route owners detach their managed inference routes from the Gateway. Gateway replicas can still be serving the detached routes for a while. The mode is final: the API server rejects a status that changes or removes it. |
+
+Act on `mode` only while `observedGeneration` matches `metadata.generation`, `observedGateway` matches the live Gateway, and `GatewayClaimed` is `True` for the same generation. Otherwise leave the tenant's routes as they are.
+
+- `observedGeneration` is part of `dataPlane` because `maas-controller` and `ai-gateway-controller` write this status independently. One generation for the whole status would not say which of them has seen a change.
+- `observedGateway` is needed because the generation does not show every change. The Gateway namespace is controller configuration, and replacing a Gateway does not change the `AITenant`.
+- `uid` shows that a Gateway was deleted and created again under the same name, possibly with other listeners. `GatewayClaimed` can stay `True` in that case because the claim goes by namespace and name, and `Praxis` cannot be withdrawn. The `uid` does not change when a Gateway is edited.
+
+Once a tenant reports `Praxis`, do not roll `maas-controller` back to a version without `status.dataPlane`. That version writes the whole status. If the `AITenant` CRD is rolled back with it, the mode is no longer reported and the next status update removes it, without an error. If the CRD stays, the API server rejects those status updates: the status stops changing, and the deletion of a tenant stops before its API keys are revoked.
+
+An absent `dataPlane` is unknown, it does not default to `EnvoyExtProc`. No mode was reported yet, or the status was lost, for example in a restore. Neither detach a route nor restore a detached one because it is absent.
 
 ---
 
