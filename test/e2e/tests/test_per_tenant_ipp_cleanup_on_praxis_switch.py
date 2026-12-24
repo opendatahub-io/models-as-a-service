@@ -32,7 +32,7 @@ from tenant_external_model_helpers import _deployment_image, require_legacy_ipp_
 
 log = logging.getLogger(__name__)
 
-pytestmark = [pytest.mark.xdist_group("tenant_ipp"), pytest.mark.full_suite]
+pytestmark = [pytest.mark.xdist_group("tenant_ipp"), pytest.mark.full_suite, pytest.mark.smoke]
 
 # The handover (RHAI-48850) starts a Praxis standby, drains the legacy IPP for 2 minutes and
 # only then brings Praxis up under the tenant's own names, which is what these waits watch.

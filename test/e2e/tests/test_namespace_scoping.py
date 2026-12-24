@@ -48,7 +48,7 @@ from test_helper import (
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("security")
+pytestmark = [pytest.mark.xdist_group("security"), pytest.mark.smoke]
 
 
 @pytest.fixture(scope="module", autouse=True)

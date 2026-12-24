@@ -23,7 +23,7 @@ from test_helper import (
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("tenant_iso_discovery")
+pytestmark = [pytest.mark.xdist_group("tenant_iso_discovery"), pytest.mark.smoke]
 
 
 @pytest.fixture

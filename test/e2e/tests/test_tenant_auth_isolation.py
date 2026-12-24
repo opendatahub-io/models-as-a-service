@@ -33,7 +33,7 @@ from multitenancy_helpers import (
 )
 from test_helper import SUBSCRIPTION_TRLP_STATUS_TIMEOUT, _delete_cr, _delete_governance_and_wait, _get_cluster_token
 
-pytestmark = pytest.mark.xdist_group("tenant_iso_auth")
+pytestmark = [pytest.mark.xdist_group("tenant_iso_auth"), pytest.mark.smoke]
 
 
 def _mint_oidc_token_for_tenant(tenant: str) -> str:
