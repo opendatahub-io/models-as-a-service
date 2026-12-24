@@ -98,6 +98,7 @@ The controller creates tenant-admin Roles but does not create RoleBindings from 
 | gatewayRef | TenantGatewayRef | The requested Gateway. It may be missing or held by another tenant. |
 | conditions | []Condition | Latest observations. See [GatewayClaimed](#gatewayclaimed) for the claim on the tenant Gateway. |
 | consumerPortal | AITenantConsumerPortalStatus | Where the tenant's consumer portal is served and how users sign in. Written by ai-gateway-controller while the portal is served; absent otherwise. Data only: the portal's readiness and the reason it is not served are on the `ConsumerPortalProxyReady` condition. |
+| dataPlane | AITenantDataPlaneStatus | Which data plane routes the tenant's inference requests. Reserved for ai-gateway-controller, and absent until it reports a mode. |
 
 ### GatewayClaimed
 
@@ -123,6 +124,29 @@ When a tenant moves from `gw-a` to a missing `gw-b`, it keeps its claim on `gw-a
 |-------|------|-------------|
 | url | string | Required. Public consumer portal URL (`https://`, at most 2048 characters), for example `https://maas.apps.example.com/maas-portal/`. |
 | authMode | string | Required. `OIDC` when users sign in with the tenant's `spec.oidc` provider; `OpenShift` when the tenant has no `spec.oidc` and users sign in with the cluster's OpenShift OAuth server. |
+
+### AITenantDataPlaneStatus
+
+| Field | Type | Description |
+|-------|------|-------------|
+| mode | string | Required. `EnvoyExtProc` or `Praxis`, see below. |
+| observedGeneration | int64 | Required. The `AITenant` generation the mode was decided for. |
+| observedGateway | AITenantObservedGateway | Required. The `namespace`, `name` and `uid` of the tenant Gateway the mode was decided for. It is not the address of the Praxis proxy. |
+
+| Mode | Meaning |
+|------|---------|
+| `EnvoyExtProc` | The tenant is not delegated. The Gateway's Envoy routes each request through the HTTPRoute of its model and calls external processors for the payload (`praxis-extproc` or the legacy payload processor). Route owners manage their inference routes on the Gateway. This is informational: it does not confirm that an upgrade to standalone Praxis has not started, and is no reason to attach a route again that was detached for `Praxis`. |
+| `Praxis` | The tenant's standalone Praxis proxy routes requests. Route owners detach their managed inference routes from the Gateway. Gateway replicas can still be serving the detached routes for a while. The mode is final: the API server rejects a status that changes or removes it. |
+
+Act on `mode` only while `observedGeneration` matches `metadata.generation`, `observedGateway` matches the live Gateway, and `GatewayClaimed` is `True` for the same generation. Otherwise leave the tenant's routes as they are.
+
+- `observedGeneration` is part of `dataPlane` because `maas-controller` and `ai-gateway-controller` write this status independently. One generation for the whole status would not say which of them has seen a change.
+- `observedGateway` is needed because the generation does not show every change. The Gateway namespace is controller configuration, and replacing a Gateway does not change the `AITenant`.
+- `uid` shows that a Gateway was deleted and created again under the same name, possibly with other listeners. `GatewayClaimed` can stay `True` in that case because the claim goes by namespace and name, and `Praxis` cannot be withdrawn. The `uid` does not change when a Gateway is edited.
+
+Once a tenant reports `Praxis`, do not roll `maas-controller` back to a version without `status.dataPlane`. That version writes the whole status. If the `AITenant` CRD is rolled back with it, the mode is no longer reported and the next status update removes it, without an error. If the CRD stays, the API server rejects those status updates: the status stops changing, and the deletion of a tenant stops before its API keys are revoked.
+
+An absent `dataPlane` is unknown, it does not default to `EnvoyExtProc`. No mode was reported yet, or the status was lost, for example in a restore. Neither detach a route nor restore a detached one because it is absent.
 
 ---
 
