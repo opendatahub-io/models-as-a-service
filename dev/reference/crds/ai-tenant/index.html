@@ -3279,6 +3279,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#aitenantdataplanestatus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AITenantDataPlaneStatus
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3529,6 +3540,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#aitenantdataplanestatus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AITenantDataPlaneStatus
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3717,6 +3739,11 @@ For <code>spec.oidc</code> field semantics, including audience and access-token-
 <td>AITenantConsumerPortalStatus</td>
 <td>Where the tenant's consumer portal is served and how users sign in. Written by ai-gateway-controller while the portal is served; absent otherwise. Data only: the portal's readiness and the reason it is not served are on the <code>ConsumerPortalProxyReady</code> condition.</td>
 </tr>
+<tr>
+<td>dataPlane</td>
+<td>AITenantDataPlaneStatus</td>
+<td>Which data plane routes the tenant's inference requests. Reserved for ai-gateway-controller, and absent until it reports a mode.</td>
+</tr>
 </tbody>
 </table>
 <h3 id="gatewayclaimed">GatewayClaimed</h3>
@@ -3782,6 +3809,59 @@ For <code>spec.oidc</code> field semantics, including audience and access-token-
 </tr>
 </tbody>
 </table>
+<h3 id="aitenantdataplanestatus">AITenantDataPlaneStatus</h3>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Type</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>mode</td>
+<td>string</td>
+<td>Required. <code>EnvoyExtProc</code> or <code>Praxis</code>, see below.</td>
+</tr>
+<tr>
+<td>observedGeneration</td>
+<td>int64</td>
+<td>Required. The <code>AITenant</code> generation the mode was decided for.</td>
+</tr>
+<tr>
+<td>observedGateway</td>
+<td>AITenantObservedGateway</td>
+<td>Required. The <code>namespace</code>, <code>name</code> and <code>uid</code> of the tenant Gateway the mode was decided for. It is not the address of the Praxis proxy.</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>EnvoyExtProc</code></td>
+<td>The tenant is not delegated. The Gateway's Envoy routes each request through the HTTPRoute of its model and calls external processors for the payload (<code>praxis-extproc</code> or the legacy payload processor). Route owners manage their inference routes on the Gateway. This is informational: it does not confirm that an upgrade to standalone Praxis has not started, and is no reason to attach a route again that was detached for <code>Praxis</code>.</td>
+</tr>
+<tr>
+<td><code>Praxis</code></td>
+<td>The tenant's standalone Praxis proxy routes requests. Route owners detach their managed inference routes from the Gateway. Gateway replicas can still be serving the detached routes for a while. The mode is final: the API server rejects a status that changes or removes it.</td>
+</tr>
+</tbody>
+</table>
+<p>Act on <code>mode</code> only while <code>observedGeneration</code> matches <code>metadata.generation</code>, <code>observedGateway</code> matches the live Gateway, and <code>GatewayClaimed</code> is <code>True</code> for the same generation. Otherwise leave the tenant's routes as they are.</p>
+<ul>
+<li><code>observedGeneration</code> is part of <code>dataPlane</code> because <code>maas-controller</code> and <code>ai-gateway-controller</code> write this status independently. One generation for the whole status would not say which of them has seen a change.</li>
+<li><code>observedGateway</code> is needed because the generation does not show every change. The Gateway namespace is controller configuration, and replacing a Gateway does not change the <code>AITenant</code>.</li>
+<li><code>uid</code> shows that a Gateway was deleted and created again under the same name, possibly with other listeners. <code>GatewayClaimed</code> can stay <code>True</code> in that case because the claim goes by namespace and name, and <code>Praxis</code> cannot be withdrawn. The <code>uid</code> does not change when a Gateway is edited.</li>
+</ul>
+<p>Once a tenant reports <code>Praxis</code>, do not roll <code>maas-controller</code> back to a version without <code>status.dataPlane</code>. That version writes the whole status. If the <code>AITenant</code> CRD is rolled back with it, the mode is no longer reported and the next status update removes it, without an error. If the CRD stays, the API server rejects those status updates: the status stops changing, and the deletion of a tenant stops before its API keys are revoked.</p>
+<p>An absent <code>dataPlane</code> is unknown, it does not default to <code>EnvoyExtProc</code>. No mode was reported yet, or the status was lost, for example in a restore. Neither detach a route nor restore a detached one because it is absent.</p>
 <hr />
 <h2 id="example">Example</h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">maas.opendatahub.io/v1alpha1</span>
@@ -3831,7 +3911,7 @@ For <code>spec.oidc</code> field semantics, including audience and access-token-
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 23, 2026 13:50:47 UTC">December 23, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 24, 2026 12:47:30 UTC">December 24, 2026</span>
   </span>
 
     
