@@ -201,13 +201,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, fmt.Errorf("failed to create Service: %w", err)
 	}
 
-	// 2. ServiceEntry (registers external host in mesh)
-	se := buildServiceEntry(extModel.Spec.Endpoint, resourceName, ns, port, tls, labels)
-	if err := r.setUnstructuredOwner(extModel, se); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to set owner on ServiceEntry: %w", err)
-	}
-	if err := r.applyUnstructured(ctx, logger, se); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to create ServiceEntry: %w", err)
+	// 2. ServiceEntry registers a host Istio does not already know.
+	// A cluster-local Service is already in the registry. MESH_EXTERNAL for
+	// that host removes its cluster. Delete an entry left by an older reconcile.
+	var serviceEntry string
+	if isClusterLocalEndpoint(extModel.Spec.Endpoint) {
+		if err := r.deleteIfExists(ctx, logger, "ServiceEntry", resourceName, ns, schema.GroupVersionKind{
+			Group: "networking.istio.io", Version: "v1", Kind: "ServiceEntry",
+		}); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to delete in-cluster ServiceEntry: %w", err)
+		}
+	} else {
+		se := buildServiceEntry(extModel.Spec.Endpoint, resourceName, ns, port, tls, labels)
+		if err := r.setUnstructuredOwner(extModel, se); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to set owner on ServiceEntry: %w", err)
+		}
+		if err := r.applyUnstructured(ctx, logger, se); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to create ServiceEntry: %w", err)
+		}
+		serviceEntry = se.GetName()
 	}
 
 	// 3. DestinationRule (only if TLS; delete stale DR when TLS is disabled)
@@ -238,7 +250,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	logger.Info("ExternalModel resources reconciled successfully",
 		"service", svc.Name,
-		"serviceEntry", se.GetName(),
+		"serviceEntry", serviceEntry,
 		"httpRoute", hr.Name,
 		"namespace", ns,
 	)

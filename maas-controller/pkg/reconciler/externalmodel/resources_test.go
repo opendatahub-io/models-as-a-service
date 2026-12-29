@@ -53,6 +53,13 @@ func TestBuildServiceEntryNoTLS(t *testing.T) {
 	assert.Equal(t, "http", port["name"])
 }
 
+func TestIsClusterLocalEndpoint(t *testing.T) {
+	assert.True(t, isClusterLocalEndpoint("vllm-sim.models-as-a-service.svc.cluster.local"))
+	assert.True(t, isClusterLocalEndpoint("vllm-sim.models-as-a-service.svc"))
+	assert.False(t, isClusterLocalEndpoint("api.openai.com"))
+	assert.False(t, isClusterLocalEndpoint("vllm.internal"))
+}
+
 func TestBuildDestinationRule(t *testing.T) {
 	dr := buildDestinationRule("api.openai.com", "gpt-4o", "llm", commonLabels("gpt-4o"))
 

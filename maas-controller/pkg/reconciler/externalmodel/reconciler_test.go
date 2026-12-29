@@ -741,3 +741,29 @@ func TestReconcile_MigratedStaysSuperseded(t *testing.T) {
 		c.Get(context.Background(), types.NamespacedName{Name: resourceName, Namespace: ns}, &gatewayapiv1.HTTPRoute{})),
 		"a migrated legacy ExternalModel must not recreate its HTTPRoute")
 }
+
+func TestClusterLocalEndpointDeletesServiceEntry(t *testing.T) {
+	const (
+		name     = "sim-model"
+		ns       = "models-as-a-service"
+		endpoint = "vllm-sim.models-as-a-service.svc.cluster.local"
+	)
+	resourceName := modelnaming.ExternalModelResourceName(name)
+	existingSE := &unstructured.Unstructured{}
+	existingSE.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.istio.io", Version: "v1", Kind: "ServiceEntry"})
+	existingSE.SetName(resourceName)
+	existingSE.SetNamespace(ns)
+	_ = unstructured.SetNestedField(existingSE.Object, "MESH_EXTERNAL", "spec", "location")
+
+	em := newTestExternalModel(name, ns, endpoint, nil)
+	c := fake.NewClientBuilder().WithScheme(testScheme).WithObjects(em, existingSE).Build()
+	r := &Reconciler{Client: c, Scheme: testScheme, Log: ctrl.Log}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: ns}})
+	require.NoError(t, err)
+
+	got := &unstructured.Unstructured{}
+	got.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.istio.io", Version: "v1", Kind: "ServiceEntry"})
+	err = c.Get(context.Background(), types.NamespacedName{Name: resourceName, Namespace: ns}, got)
+	require.True(t, apierrors.IsNotFound(err))
+}
