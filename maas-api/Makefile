@@ -70,7 +70,7 @@ binary: $(BUILD_DIR)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-SRC_DIRS := $(PROJECT_DIR)/cmd $(PROJECT_DIR)/internal
+SRC_DIRS := $(PROJECT_DIR)/cmd $(PROJECT_DIR)/db $(PROJECT_DIR)/internal
 PKGS := $(foreach d,$(SRC_DIRS),$(d)/...)
 TEST_FLAGS ?= -race -coverprofile=coverage.out
 
