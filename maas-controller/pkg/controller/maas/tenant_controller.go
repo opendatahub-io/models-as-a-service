@@ -217,7 +217,7 @@ func (r *TenantReconciler) mapConfigToMaasTenantConfigs(ctx context.Context, _ c
 
 	var tenantList maasv1alpha1.MaasTenantConfigList
 	if err := r.List(ctx, &tenantList); err != nil {
-		oteljson.FromContext(ctx).Error(err, "failed to list MaasTenantConfigs for Config change mapping")
+		oteljson.FromContext(ctx).Error(err, "failed to list MaasTenantConfigs to enqueue all tenants")
 		return nil
 	}
 	requests := make([]reconcile.Request, 0, len(tenantList.Items))
@@ -298,6 +298,11 @@ func (r *TenantReconciler) mapNetworkPolicyToMaasTenantConfigs(ctx context.Conte
 	}
 	if !r.isTenantPlatformNamespace(np.GetNamespace()) || !isManagedTenantNetworkPolicyLabels(np.GetLabels()) {
 		return nil
+	}
+	// Any tenant can restore a shared policy. Enqueue all of them, because the default one
+	// may be deleted or Unmanaged and would then not apply it.
+	if tenantreconcile.IsSharedNetworkPolicyName(np.GetName()) {
+		return r.mapConfigToMaasTenantConfigs(ctx, obj)
 	}
 	return r.enqueueLabeledTenant(ctx, obj)
 }

@@ -38,6 +38,8 @@ labels:
   maas.opendatahub.io/tenant-namespace: models-as-a-service
 ```
 
+NetworkPolicies that all tenants share, and the `maas-api-metrics` Service and ServiceMonitor, carry no tracking labels, because each tenant's apply would overwrite them.
+
 The `maas-controller` Deployment in the application namespace is never given a controller owner reference to itself; it only receives the tracking labels above when present in the rendered manifests.
 
 ### Subscription model
