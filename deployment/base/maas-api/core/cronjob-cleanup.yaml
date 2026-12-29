@@ -30,12 +30,17 @@ spec:
             - |
               TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" && \
               curl -sf -X POST -H "Authorization: Bearer ${TOKEN}" http://maas-api:8080/internal/v1/api-keys/cleanup
+            # runc and the kernel cgroup charge (about 0.5Mi per node CPU) are
+            # counted against this limit before curl starts. 32Mi is used up on
+            # a large node, so the pod stays in CreateContainerError. The
+            # controller reapplies this manifest, which is why a live edit of
+            # the CronJob does not stay.
             resources:
               requests:
-                memory: "16Mi"
+                memory: "128Mi"
                 cpu: "10m"
               limits:
-                memory: "32Mi"
+                memory: "256Mi"
                 cpu: "50m"
             securityContext:
               allowPrivilegeEscalation: false
