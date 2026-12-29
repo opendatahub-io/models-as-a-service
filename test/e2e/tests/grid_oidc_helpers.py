@@ -8,7 +8,8 @@ import time
 import requests
 
 from conftest import TLS_VERIFY
-from test_helper import _request_with_gateway_retry
+from multitenancy_helpers import DEFAULT_AITENANT_NAME, oidc_username_claim
+from test_helper import _decode_jwt_payload, _request_with_gateway_retry
 
 
 def required_grid_env(name: str) -> str:
@@ -47,6 +48,14 @@ def request_tenant_b_token(username: str) -> str:
         username,
         token_url=required_grid_env("OIDC_TOKEN_URL_TENANT_B"),
     )
+
+
+def oidc_username(token: str, aitenant_name: str = DEFAULT_AITENANT_NAME) -> str:
+    """Return the name that MaaS gives the user of an OIDC token in an AITenant."""
+    claim = oidc_username_claim(aitenant_name)
+    claims = _decode_jwt_payload(token) or {}
+    assert claims.get(claim), f"OIDC token has no {claim} claim, got: {sorted(claims)}"
+    return claims[claim]
 
 
 def get_grid_subscriptions(maas_api_base_url: str, token: str) -> list[dict]:

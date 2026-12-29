@@ -5124,6 +5124,73 @@ func TestUpdateAITenantStatus_PreservesConsumerPortal(t *testing.T) {
 	}
 }
 
+// The OIDC identity mode is recorded once. A status computed from an older read, or a write
+// that arrives in between, must neither drop nor change it.
+func TestUpdateAITenantStatus_KeepsOIDCIdentityMode(t *testing.T) {
+	recorded := identityModeRecorded("NewTenant")
+	record := func(ctx context.Context, c client.Client, key client.ObjectKey) error {
+		tenant := &maasv1alpha1.AITenant{}
+		if err := c.Get(ctx, key, tenant); err != nil {
+			return err
+		}
+		apimeta.SetStatusCondition(&tenant.Status.Conditions, recorded)
+		return c.Status().Update(ctx, tenant)
+	}
+	for name, tc := range map[string]struct {
+		recordedBeforeWrite bool // rather than between its read and its patch
+		desired             []metav1.Condition
+	}{
+		"recorded since the pass started":              {recordedBeforeWrite: true},
+		"recorded while the pass writes":               {},
+		"recorded with another reason since the start": {recordedBeforeWrite: true, desired: []metav1.Condition{identityModeRecorded("PreExistingTenant")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+
+			// given a pass that has read the tenant without the condition
+			tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace}}
+			key := client.ObjectKeyFromObject(tenant)
+			recordNow := !tc.recordedBeforeWrite
+			cl := fake.NewClientBuilder().
+				WithScheme(aitenantTestScheme(t)).
+				WithStatusSubresource(&maasv1alpha1.AITenant{}).
+				WithObjects(tenant).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if recordNow {
+							recordNow = false
+							if err := record(ctx, c, key); err != nil {
+								return err
+							}
+						}
+						return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
+			r := &AITenantReconciler{Client: cl, APIReader: cl}
+			inReconcile := &maasv1alpha1.AITenant{}
+			g.Expect(cl.Get(ctx, key, inReconcile)).To(Succeed())
+			snapshot := inReconcile.Status.DeepCopy()
+			inReconcile.Status.Conditions = tc.desired
+			setAITenantPhase(inReconcile, "Active", "Reconciled", "done")
+			if tc.recordedBeforeWrite {
+				g.Expect(record(ctx, cl, key)).To(Succeed())
+			}
+
+			// when
+			g.Expect(r.updateAITenantStatus(ctx, inReconcile, snapshot)).To(Succeed())
+
+			// then
+			got := &maasv1alpha1.AITenant{}
+			g.Expect(cl.Get(ctx, key, got)).To(Succeed())
+			g.Expect(got.Status.Phase).To(Equal("Active"))
+			g.Expect(identityModeCondition(got)).To(And(Not(BeNil()), HaveField("Reason", recorded.Reason)))
+			g.Expect(got.Status.Conditions).To(HaveLen(2))
+		})
+	}
+}
+
 // status.dataPlane and status.consumerPortal belong to ai-gateway-controller.
 // The write must not carry them at all: a value this reconcile read earlier can
 // be older than the live one.

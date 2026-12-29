@@ -55,12 +55,22 @@ func newUpstream(t *testing.T, status int, body string) (*httptest.Server, *upst
 // URL to exercise base-path concatenation.
 func newRouter(t *testing.T, pathPrefix string) (*gin.Engine, *upstreamRecord) {
 	t.Helper()
+	return newRouterFor(t, pathPrefix, newTokenHandler())
+}
+
+// newTokenHandler returns the token handler of a tenant that identifies users by
+// their login name.
+func newTokenHandler() *token.Handler {
+	return token.NewHandler(logger.Production(), "test-tenant").WithIdentityMode(func() (bool, error) { return false, nil })
+}
+
+func newRouterFor(t *testing.T, pathPrefix string, tokenHandler *token.Handler) (*gin.Engine, *upstreamRecord) {
+	t.Helper()
 
 	gin.SetMode(gin.TestMode)
 
 	upstream, record := newUpstream(t, http.StatusOK, `{"status":"success"}`)
 
-	tokenHandler := token.NewHandler(logger.Production(), "test-tenant")
 	lokiHandler, err := lokiproxy.NewHandler(logger.Production(), upstream.URL+pathPrefix, "", "")
 	require.NoError(t, err)
 
@@ -299,6 +309,38 @@ func TestProxyOnlyUserInjectsUserAndOrganizationMatchers(t *testing.T) {
 	require.NotContains(t, matchers, `user_id="victim"`)
 }
 
+// Usage logs carry the user name that the gateway uses, so the matcher has to use the same.
+// The consumer portal sends the identity without it, and the tenant's setting decides.
+func TestProxyOnlyUserFollowsIdentityMode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		usesSubject bool
+		header      string
+		want        string
+	}{
+		"portal, tenant uses the login name":  {want: testUsername},
+		"portal, tenant uses the subject":     {usesSubject: true, want: "admin-subject"},
+		"gateway, tenant uses the login name": {header: testUsername, want: testUsername},
+		"gateway, tenant uses the subject":    {usesSubject: true, header: "admin-subject", want: "admin-subject"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tokenHandler := token.NewHandler(logger.Production(), "test-tenant").
+				WithIdentityMode(func() (bool, error) { return tc.usesSubject, nil })
+			router, record := newRouterFor(t, "", tokenHandler)
+			req := httptest.NewRequest(http.MethodGet, "/v1/logs/loki/api/v1/labels?only_user=true", nil)
+			req.Header.Set(constant.HeaderIdentity, userIdentity())
+			if tc.header != "" {
+				req.Header.Set(constant.HeaderUsername, tc.header)
+			}
+
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Contains(t, selectorMatchers(t, record.query.Get("query")), `user_id="`+tc.want+`"`)
+		})
+	}
+}
+
 func TestProxyOnlyUserInjectsSelectorWhenQueryAbsent(t *testing.T) {
 	router, record := newRouter(t, "")
 
@@ -389,7 +431,7 @@ func TestProxyPassesThroughUpstreamError(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	tokenHandler := token.NewHandler(logger.Production(), "test-tenant")
+	tokenHandler := newTokenHandler()
 	lokiHandler, err := lokiproxy.NewHandler(logger.Production(), upstream.URL, "", "")
 	require.NoError(t, err)
 
@@ -421,7 +463,7 @@ func TestProxyInjectsUpstreamBearerToken(t *testing.T) {
 
 	upstream, record := newUpstream(t, http.StatusOK, `{"status":"success"}`)
 
-	tokenHandler := token.NewHandler(logger.Production(), "test-tenant")
+	tokenHandler := newTokenHandler()
 	lokiHandler, err := lokiproxy.NewHandler(logger.Production(), upstream.URL, "sa-token-123", "")
 	require.NoError(t, err)
 
@@ -439,7 +481,7 @@ func TestProxyWithoutTokenSendsNoAuthorizationHeader(t *testing.T) {
 
 	upstream, record := newUpstream(t, http.StatusOK, `{"status":"success"}`)
 
-	tokenHandler := token.NewHandler(logger.Production(), "test-tenant")
+	tokenHandler := newTokenHandler()
 	lokiHandler, err := lokiproxy.NewHandler(logger.Production(), upstream.URL, "", "")
 	require.NoError(t, err)
 
@@ -486,7 +528,7 @@ func TestProxyCAAppendedToSystemPool(t *testing.T) {
 	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))
 
 	// Without the CA the TLS handshake fails and the proxy answers 502.
-	tokenHandler := token.NewHandler(logger.Production(), "test-tenant")
+	tokenHandler := newTokenHandler()
 	withoutCA, err := lokiproxy.NewHandler(logger.Production(), tlsServer.URL, "", "")
 	require.NoError(t, err)
 	router := gin.New()

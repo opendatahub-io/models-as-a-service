@@ -23,6 +23,7 @@ var (
 		"X-MaaS-Username",
 		"X-MaaS-Group",
 		"X-MaaS-Identity",
+		"X-MaaS-Display-Name",
 	}
 
 	// hmacKey is a per-process random key used to prevent rainbow table attacks

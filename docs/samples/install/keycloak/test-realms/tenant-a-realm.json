@@ -212,6 +212,8 @@
   "users": [
     {
       "username": "alice_lead",
+      "firstName": "Alice",
+      "lastName": "Lead",
       "email": "alice_lead@example.com",
       "enabled": true,
       "emailVerified": true,
@@ -221,6 +223,8 @@
     },
     {
       "username": "bob_sre",
+      "firstName": "Bob",
+      "lastName": "SRE",
       "email": "bob_sre@example.com",
       "enabled": true,
       "emailVerified": true,
@@ -230,6 +234,8 @@
     },
     {
       "username": "evil_user",
+      "firstName": "Evil",
+      "lastName": "User",
       "email": "evil_user@example.com",
       "enabled": true,
       "emailVerified": true,
@@ -239,6 +245,8 @@
     },
     {
       "username": "dave_noaccess",
+      "firstName": "Dave",
+      "lastName": "Noaccess",
       "email": "dave_noaccess@example.com",
       "enabled": true,
       "emailVerified": true,

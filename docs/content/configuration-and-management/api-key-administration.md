@@ -106,7 +106,7 @@ curl -sS -X POST "${MAAS_API_URL}/maas-api/v1/api-keys/bulk-revoke" \
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `username` | Optional (at least one of `username` or `subscription` must be provided) | Target user whose keys should be revoked. Regular users can only specify their own username; specifying another user requires platform-admin or organization-admin authorization. |
+| `username` | Optional (at least one of `username` or `subscription` must be provided) | Target user whose keys should be revoked, as in the `username` field of the keys. For external OIDC users this can be the `sub` claim, see [User identity](../advanced-administration/external-oidc.md#user-identity). Regular users can only specify their own username; specifying another user requires platform-admin or organization-admin authorization. |
 | `subscription` | Optional (at least one of `username` or `subscription` must be provided) | MaaSSubscription name or `namespace/name` alias whose bound keys should be revoked. Requires platform-admin authorization, or delegated authorization for that subscription. |
 | `dryRun` | Optional | When `true`, returns the count of keys that would be revoked without performing any mutation. Default: `false`. |
 

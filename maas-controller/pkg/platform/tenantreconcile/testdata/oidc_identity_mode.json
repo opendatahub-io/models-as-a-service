@@ -1,0 +1,201 @@
+[
+  {
+    "name": "not recorded",
+    "usesSubject": false,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants"
+      }
+    }
+  },
+  {
+    "name": "not recorded, annotation false",
+    "usesSubject": false,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants",
+        "annotations": {
+          "maas.opendatahub.io/use-oidc-sub": "false"
+        }
+      }
+    }
+  },
+  {
+    "name": "not recorded, annotation true",
+    "usesSubject": false,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants",
+        "annotations": {
+          "maas.opendatahub.io/use-oidc-sub": "true"
+        }
+      }
+    }
+  },
+  {
+    "name": "another condition",
+    "usesSubject": false,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants"
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "reason": "Reconciled",
+            "message": "done",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "recorded",
+    "usesSubject": true,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants"
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True",
+            "reason": "Reconciled",
+            "message": "done",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+          },
+          {
+            "type": "OIDCIdentityModeDefaulted",
+            "status": "True",
+            "reason": "NewTenant",
+            "message": "recorded",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "recorded, annotation false",
+    "usesSubject": false,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants",
+        "annotations": {
+          "maas.opendatahub.io/use-oidc-sub": "false"
+        }
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "OIDCIdentityModeDefaulted",
+            "status": "True",
+            "reason": "NewTenant",
+            "message": "recorded",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "recorded, annotation true",
+    "usesSubject": true,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants",
+        "annotations": {
+          "maas.opendatahub.io/use-oidc-sub": "true"
+        }
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "OIDCIdentityModeDefaulted",
+            "status": "True",
+            "reason": "NewTenant",
+            "message": "recorded",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "recorded, annotation with a typo",
+    "usesSubject": true,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants",
+        "annotations": {
+          "maas.opendatahub.io/use-oidc-sub": "no"
+        }
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "OIDCIdentityModeDefaulted",
+            "status": "True",
+            "reason": "NewTenant",
+            "message": "recorded",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "recorded, annotation without a value",
+    "usesSubject": true,
+    "aitenant": {
+      "apiVersion": "maas.opendatahub.io/v1alpha1",
+      "kind": "AITenant",
+      "metadata": {
+        "name": "redteam",
+        "namespace": "ai-tenants",
+        "annotations": {
+          "maas.opendatahub.io/use-oidc-sub": ""
+        }
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "OIDCIdentityModeDefaulted",
+            "status": "True",
+            "reason": "NewTenant",
+            "message": "recorded",
+            "lastTransitionTime": "2026-01-01T00:00:00Z"
+          }
+        ]
+      }
+    }
+  }
+]

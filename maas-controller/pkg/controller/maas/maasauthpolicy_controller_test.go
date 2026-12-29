@@ -1803,7 +1803,7 @@ func TestMaaSAuthPolicyReconciler_CacheKeyOrganizationIsolation(t *testing.T) {
 			"groups":             groups,
 		}}
 	}
-	expression := subscriptionGatewayCacheKeyExpression()
+	expression := subscriptionGatewayCacheKeyExpression(celTokenLoginName)
 	keyA := evaluateGatewayCELString(t, expression, makeAuth(organizationA, []any{"users"}))
 	keyB := evaluateGatewayCELString(t, expression, makeAuth(organizationB, []any{"users"}))
 	if keyA == keyB {
@@ -1827,7 +1827,7 @@ func TestSubscriptionCacheKeySeparatesOpaqueGroupsAndMatchingModes(t *testing.T)
 			}},
 		}
 	}
-	expression := subscriptionGatewayCacheKeyExpression()
+	expression := subscriptionGatewayCacheKeyExpression(celTokenLoginName)
 	// Same group count on both sides, so only the per-group length prefix keeps them apart.
 	for _, pair := range [][2][]any{
 		{{"a", "bc"}, {"ab", "c"}},
@@ -3542,7 +3542,7 @@ func TestMaaSAuthPolicyReconciler_TenantGateway_RemovesBatchIdentity(t *testing.
 		"key":      "identity",
 		"priority": int64(2),
 		"json": map[string]any{
-			"properties": map[string]any{"userid": map[string]any{"expression": celUsername}},
+			"properties": map[string]any{"userid": map[string]any{"expression": celUsername(celTokenLoginName)}},
 		},
 	}
 	if err := unstructured.SetNestedField(live.Object, filter, path...); err != nil {
@@ -4201,7 +4201,7 @@ func TestMaaSAuthPolicyReconciler_ReconcileErrorPreservedOnStatusFailure(t *test
 }
 
 func TestCacheKeyKeepsIdentityDiscriminatorsWithoutExactGroups(t *testing.T) {
-	cacheKeyExpression := subscriptionGatewayCacheKeyExpression()
+	cacheKeyExpression := subscriptionGatewayCacheKeyExpression(celTokenLoginName)
 
 	if !strings.Contains(cacheKeyExpression, `"api-key"`) {
 		t.Errorf("cache key missing identity-source discriminator (api-key): %s", cacheKeyExpression)

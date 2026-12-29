@@ -288,7 +288,7 @@ func addTestKey(t *testing.T, store *PostgresStore, name string) {
 	t.Helper()
 
 	require.NoError(t, store.AddKey(t.Context(), "alice", name, "hash-"+name, name, "",
-		[]string{"group1"}, "subscription1", migrationTestTenant, nil, false, nil))
+		[]string{"group1"}, "subscription1", migrationTestTenant, nil, false, nil, KeyOrigin{}))
 }
 
 func requireActiveKey(t *testing.T, store *PostgresStore, name string) {

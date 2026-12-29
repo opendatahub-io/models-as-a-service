@@ -89,7 +89,7 @@ func TestPostgresStoreFromURLs_APIKeyVerificationUsesReadPool(t *testing.T) {
 
 	keyHash := uuid.New().String()
 	require.NoError(t, store.AddKey(ctx, "integration-user", uuid.New().String(), keyHash,
-		"integration-key", "", nil, "integration-subscription", "test-tenant", nil, false, nil))
+		"integration-key", "", nil, "integration-subscription", "test-tenant", nil, false, nil, KeyOrigin{}))
 
 	waitForReadReplication(t, store, keyHash)
 
@@ -120,7 +120,7 @@ func TestPostgresStoreFromURLs_APIKeyVerificationFallsBackToWritePool(t *testing
 
 	keyHash := uuid.New().String()
 	require.NoError(t, store.AddKey(ctx, "integration-user", uuid.New().String(), keyHash,
-		"integration-key", "", nil, "integration-subscription", "test-tenant", nil, false, nil))
+		"integration-key", "", nil, "integration-subscription", "test-tenant", nil, false, nil, KeyOrigin{}))
 
 	require.NoError(t, store.readDB.Close())
 

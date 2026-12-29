@@ -71,10 +71,13 @@ func celTestSubscriptionInfo() map[string]any {
 	}
 }
 
+// celTestSubject is the sub claim of celTestOIDCClaims, whose login name is alice.
+const celTestSubject = "7d1f6a52-0b0c-4f43-9b52-4e3c7a0f8d11"
+
 func celTestOIDCClaims() map[string]any {
 	return map[string]any{
 		"iss":                "https://issuer.example.com/realms/test",
-		"sub":                "7d1f6a52-0b0c-4f43-9b52-4e3c7a0f8d11",
+		"sub":                celTestSubject,
 		"aud":                []any{"maas-api", "account"},
 		"azp":                "maas-client",
 		"token_use":          "access",
@@ -112,6 +115,12 @@ func celPolicyVariants() map[string]celPolicyVariant {
 			IssuerURL: "https://issuer.example.com/realms/test",
 			ClientID:  "maas-client",
 			TTL:       300,
+		}},
+		"oidc-subject": {guardrails: noGuardrails, oidc: &oidcConfig{
+			IssuerURL:  "https://issuer.example.com/realms/test",
+			ClientID:   "maas-client",
+			TTL:        300,
+			UseOIDCSub: true,
 		}},
 		"tenant-guardrails": {
 			tenantID:         "tenant-abc",
@@ -168,8 +177,10 @@ type gatewayPolicyCase struct {
 }
 
 func gatewayPolicyCases() []gatewayPolicyCase {
-	everyVariant := []string{"default", "x-api-key", "oidc-audience", "oidc-no-audience", "tenant-guardrails"}
+	everyVariant := []string{"default", "x-api-key", "oidc-audience", "oidc-no-audience", "oidc-subject", "tenant-guardrails"}
+	// oidcVariants identify users by their login name, oidc-subject by the subject.
 	oidcVariants := []string{"oidc-audience", "oidc-no-audience"}
+	keyMetadataHeaders := []string{"x-maas-display-name", "x-maas-issuer"}
 	accessDenied := `{"error":{"message":"Access denied","type":"authorization_error","code":403}}`
 	validateAndSelect := []string{validateEndpoint, selectEndpoint}
 	guardrailSubscription := celTestSubscriptionInfo()
@@ -487,11 +498,157 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 				"x-maas-organization-id": celTestOrganizationID,
 			},
 			// Organization-scoped tokens carry no group header.
-			wantNoHeaders:         []string{"x-maas-group"},
+			wantNoHeaders:         append([]string{"x-maas-group"}, keyMetadataHeaders...),
 			wantRateLimitIdentity: true,
 			wantRateLimitIdentityFields: map[string]any{
 				"userid": "alice",
 				"groups": []any{celTestOrganizationID + "/users"},
+			},
+		},
+		{
+			name:             "OIDC identity on a model route of a tenant that uses the subject",
+			variants:         []string{"oidc-subject"},
+			request:          oidcRequest(celTestModelPath, celTestOIDCClaims()),
+			maasAPI:          maasAPIReplies{selectEndpoint: celTestSubscriptionInfo()},
+			wantAllowed:      true,
+			wantMaaSAPICalls: []string{selectEndpoint},
+			wantSelectBody: map[string]any{
+				"groups":                []any{celTestOrganizationID + "/users"},
+				"username":              celTestSubject,
+				"requestedSubscription": "",
+				"requestedModel":        "llm/model-a",
+			},
+			wantHeaders:                 map[string]string{"x-maas-username": celTestSubject},
+			wantNoHeaders:               keyMetadataHeaders,
+			wantRateLimitIdentity:       true,
+			wantRateLimitIdentityFields: map[string]any{"userid": celTestSubject},
+		},
+		{
+			name:        "OIDC identity that creates an API key",
+			variants:    oidcVariants,
+			request:     oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) { claims["name"] = "Alice Łąka" })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-username": "alice", "x-maas-display-name": "Alice Łąka"},
+			// Without an issuer, maas-api stores a key as owned by a login name.
+			wantNoHeaders:      []string{"x-maas-issuer"},
+			wantIdentityClaims: map[string]any{"sub": celTestSubject, "preferred_username": "alice"},
+		},
+		{
+			name:        "OIDC identity that creates an API key in a tenant that uses the subject",
+			variants:    []string{"oidc-subject"},
+			request:     oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) { claims["name"] = "Alice Łąka" })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{
+				"x-maas-username":     celTestSubject,
+				"x-maas-display-name": "Alice Łąka",
+				"x-maas-issuer":       "https://issuer.example.com/realms/test",
+			},
+			// The envelope does not depend on the claim, /v1/me returns it.
+			wantIdentityClaims: map[string]any{"sub": celTestSubject, "preferred_username": "alice"},
+		},
+		{
+			name:     "OIDC identity whose name has a control character is shown by login name",
+			variants: append([]string{"oidc-subject"}, oidcVariants...),
+			request: oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) {
+				claims["name"] = "Alice\r\nX-MaaS-Issuer: https://other.example.com"
+			})),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-display-name": "alice"},
+		},
+		{
+			// maas-api refuses the envelope of such a token, but reads the headers of one without aud.
+			name:        "OIDC identity whose name is not text does not lose its other headers",
+			variants:    append([]string{"oidc-subject"}, oidcVariants...),
+			request:     oidcRequest("/v1/subscriptions", oidcClaims(func(claims map[string]any) { claims["name"] = map[string]any{"first": "Alice"} })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-display-name": "alice"},
+		},
+		{
+			name:             "OIDC identity with an empty login name is identified by the subject",
+			variants:         oidcVariants,
+			request:          oidcRequest(celTestModelPath, oidcClaims(func(claims map[string]any) { claims["preferred_username"] = "" })),
+			maasAPI:          maasAPIReplies{selectEndpoint: celTestSubscriptionInfo()},
+			wantAllowed:      true,
+			wantMaaSAPICalls: []string{selectEndpoint},
+			wantSelectBody: map[string]any{
+				"groups":                []any{celTestOrganizationID + "/users"},
+				"username":              celTestSubject,
+				"requestedSubscription": "",
+				"requestedModel":        "llm/model-a",
+			},
+			wantHeaders:                 map[string]string{"x-maas-username": celTestSubject},
+			wantRateLimitIdentity:       true,
+			wantRateLimitIdentityFields: map[string]any{"userid": celTestSubject},
+		},
+		{
+			name:        "OIDC identity with a null login name is identified by the subject",
+			variants:    oidcVariants,
+			request:     oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) { claims["preferred_username"] = nil })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-username": celTestSubject, "x-maas-display-name": ""},
+		},
+		{
+			name:        "OIDC identity whose login name is not text is identified by the subject",
+			variants:    oidcVariants,
+			request:     oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) { claims["preferred_username"] = []any{"bob"} })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-username": celTestSubject},
+		},
+		{
+			// A plain header carries "<nil>" for null, which is a user name to maas-api.
+			name:     "OIDC identity with a null subject has no user name",
+			variants: []string{"oidc-subject", "oidc-no-audience"},
+			request: oidcRequest("/maas-api/v1/api-keys", map[string]any{
+				"iss": "https://issuer.example.com/realms/test", "sub": nil, "azp": "maas-client",
+			}),
+			wantAllowed:   true,
+			wantHeaders:   map[string]string{"x-maas-username": ""},
+			wantNoHeaders: []string{"x-maas-identity"},
+		},
+		{
+			name:     "OIDC identity whose subject is not text has no user name",
+			variants: []string{"oidc-subject", "oidc-no-audience"},
+			request: oidcRequest("/maas-api/v1/api-keys", map[string]any{
+				"iss": "https://issuer.example.com/realms/test", "sub": []any{"alice"}, "azp": "maas-client",
+			}),
+			wantAllowed:   true,
+			wantHeaders:   map[string]string{"x-maas-username": ""},
+			wantNoHeaders: []string{"x-maas-identity"},
+		},
+		{
+			// A null claim made the group header fail, and Authorino then dropped others at random.
+			name:     "OIDC identity with null groups creates an API key like one without groups",
+			variants: append([]string{"oidc-subject"}, oidcVariants...),
+			request: oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) {
+				delete(claims, "org_id")
+				claims["groups"] = nil
+			})),
+			wantAllowed:        true,
+			wantHeaders:        map[string]string{"x-maas-group": `["system:authenticated"]`, "x-maas-display-name": "alice"},
+			wantIdentityClaims: map[string]any{"sub": celTestSubject, "groups": nil},
+		},
+		{
+			name:     "OIDC identity with null groups on a model route",
+			variants: append([]string{"oidc-subject"}, oidcVariants...),
+			// The organization does not make a difference.
+			request:               oidcRequest(celTestModelPath, oidcClaims(func(claims map[string]any) { claims["groups"] = nil })),
+			maasAPI:               maasAPIReplies{selectEndpoint: celTestSubscriptionInfo()},
+			wantAllowed:           true,
+			wantMaaSAPICalls:      []string{selectEndpoint},
+			wantRateLimitIdentity: true,
+			wantRateLimitIdentityFields: map[string]any{
+				"groups": []any{},
+			},
+		},
+		{
+			name:        "TokenReview identity that creates an API key has no name or issuer to store",
+			variants:    []string{"oidc-subject"},
+			request:     tokenReviewRequest("/maas-api/v1/api-keys", []string{"system:authenticated"}),
+			wantAllowed: true,
+			wantHeaders: map[string]string{
+				"x-maas-username":     "system:serviceaccount:ns:sa",
+				"x-maas-display-name": "",
+				"x-maas-issuer":       "",
 			},
 		},
 		{
@@ -903,6 +1060,49 @@ func assertDenyResponse(t *testing.T, outcome gatewayOutcome, wantBody, wantReas
 	}
 	if reason := outcome.headers["x-ext-auth-reason"]; reason != wantReason {
 		t.Errorf("x-ext-auth-reason = %q, want %q", reason, wantReason)
+	}
+}
+
+// maas-api takes user name and issuer together for the owner of an API key. A tenant that
+// uses the subject sends both with every request for keys, also for a token without aud,
+// which has no identity envelope. A tenant that uses the login name sends no issuer.
+func TestGatewayAuthPolicySendsKeyOwner(t *testing.T) {
+	variants := celPolicyVariants()
+	withoutAudience := celTestOIDCClaims()
+	delete(withoutAudience, "aud")
+	issuer, ok := celTestOIDCClaims()["iss"].(string)
+	if !ok {
+		t.Fatal("celTestOIDCClaims has no issuer")
+	}
+
+	for _, path := range []string{
+		"/maas-api/v1/api-keys",
+		"/maas-api/v1/api-keys/search",
+		"/maas-api/v1/api-keys/bulk-revoke",
+		"/maas-api/v1/api-keys/" + celTestKeyID,
+		"/v1/api-keys/search",
+	} {
+		for name, claims := range map[string]map[string]any{"token with aud": celTestOIDCClaims(), "token without aud": withoutAudience} {
+			t.Run(path+"/"+name, func(t *testing.T) {
+				// when
+				subject := newAuthorinoGateway(t, variants["oidc-subject"].spec(t), nil).evaluate(t, oidcRequest(path, claims))
+				loginName := newAuthorinoGateway(t, variants["oidc-no-audience"].spec(t), nil).evaluate(t, oidcRequest(path, claims))
+
+				// then
+				if _, hasAudience := claims["aud"]; hasAudience {
+					// The envelope has the same issuer, which maas-api compares with the header.
+					assertIdentityClaims(t, subject.headers["x-maas-identity"], map[string]any{"iss": issuer, "sub": celTestSubject})
+				}
+				if !subject.allowed || subject.headers["x-maas-username"] != celTestSubject || subject.headers["x-maas-issuer"] != issuer {
+					t.Errorf("tenant that uses the subject: allowed = %v, user name = %q, issuer = %q, want %q of %q",
+						subject.allowed, subject.headers["x-maas-username"], subject.headers["x-maas-issuer"], celTestSubject, issuer)
+				}
+				if got, sent := loginName.headers["x-maas-issuer"]; !loginName.allowed || loginName.headers["x-maas-username"] != "alice" || sent {
+					t.Errorf("tenant that uses the login name: allowed = %v, user name = %q, issuer = %q (sent: %v), want alice without issuer",
+						loginName.allowed, loginName.headers["x-maas-username"], got, sent)
+				}
+			})
+		}
 	}
 }
 

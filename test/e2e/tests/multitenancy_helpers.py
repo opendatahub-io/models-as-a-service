@@ -57,6 +57,8 @@ LABEL_TENANT_INSTANCE = "maas.opendatahub.io/tenant-instance"
 ANNOTATION_AITENANT_NAME = "maas.opendatahub.io/aitenant-name"
 ANNOTATION_AITENANT_NAMESPACE = "maas.opendatahub.io/aitenant-namespace"
 ANNOTATION_PAYLOAD_PROCESSING_TYPE = "maas.opendatahub.io/payload-processing-type"
+ANNOTATION_USE_OIDC_SUB = "maas.opendatahub.io/use-oidc-sub"
+CONDITION_OIDC_IDENTITY_MODE = "OIDCIdentityModeDefaulted"
 PAYLOAD_PROCESSING_TYPE_PRAXIS = "praxis"
 PAYLOAD_PROCESSING_TYPE_IPP = "ipp"
 
@@ -1358,6 +1360,21 @@ def get_cr_annotation(kind: str, name: str, namespace: str, key: str) -> str:
         return ""
     annotations = obj.get("metadata", {}).get("annotations") or {}
     return annotations.get(key, "") or ""
+
+
+def oidc_username_claim(aitenant_name: str = DEFAULT_AITENANT_NAME) -> str:
+    """Return the token claim that identifies OIDC users of an AITenant.
+
+    New tenants use `sub`. Tenants that existed before that default, or replaced a
+    legacy Tenant, have the annotation set to "false" and use the login name. So does
+    a tenant without a recorded identity mode.
+    """
+    tenant = get_json_or_none(AITENANT_KIND, aitenant_name, AITENANT_NAMESPACE) or {}
+    annotations = tenant.get("metadata", {}).get("annotations") or {}
+    conditions = tenant.get("status", {}).get("conditions") or []
+    recorded = any(c.get("type") == CONDITION_OIDC_IDENTITY_MODE for c in conditions)
+    uses_sub = recorded and annotations.get(ANNOTATION_USE_OIDC_SUB) != "false"
+    return "sub" if uses_sub else "preferred_username"
 
 
 def parse_annotation_list(value: str) -> list[str]:
