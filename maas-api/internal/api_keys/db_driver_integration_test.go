@@ -172,9 +172,7 @@ func TestPostgresStore_DirtyNewerSchemaFailsStartup(t *testing.T) {
 	_, err := NewPostgresStoreFromURL(t.Context(), logger.Development(), databaseURL, migrationTestTenant)
 
 	// then
-	var dirtyErr migrate.ErrDirty
-	require.ErrorAs(t, err, &dirtyErr)
-	assert.Equal(t, buildVersion+1, dirtyErr.Version)
+	require.ErrorContains(t, err, fmt.Sprintf("schema version %d is dirty and this build has no migration file for it", buildVersion+1))
 	requireMigrationLockFree(t, db)
 	version, dirty := schemaVersion(t, db)
 	assert.Equal(t, buildVersion+1, version)
