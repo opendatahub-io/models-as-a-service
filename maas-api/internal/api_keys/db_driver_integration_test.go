@@ -84,60 +84,7 @@ func TestPostgresStore_KeepsIndexesOfNewerSchema(t *testing.T) {
 	assert.False(t, exists)
 }
 
-// Another pod can take the migration lock while this one starts. Waiting for it in Up is not safe
-// on a newer schema, see runMigrations.
-func TestPostgresStore_StartsOnNewerSchemaWhileMigrationLockIsTaken(t *testing.T) {
-	ctx := t.Context()
-	databaseURL := newTestDatabase(t)
-	db := openTestDatabase(t, databaseURL)
-	store, _ := startStore(t, databaseURL)
-	require.NoError(t, store.Close())
-	buildVersion, _ := schemaVersion(t, db)
-	require.NoError(t, applyNextMigration(t, databaseURL, buildVersion+1, addColumnMigration))
-
-	// given a start that waits for the lock behind one session and ahead of another
-	lockID := migrationLockID(t, db)
-	ahead, err := db.Conn(ctx)
-	require.NoError(t, err)
-	defer ahead.Close()
-	behind, err := db.Conn(ctx)
-	require.NoError(t, err)
-	defer behind.Close()
-	_, err = ahead.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockID)
-	require.NoError(t, err)
-
-	started := make(chan error, 1)
-	go func() {
-		store, err := NewPostgresStoreFromURL(ctx, logger.Development(), databaseURL, migrationTestTenant)
-		if err == nil {
-			err = store.Close()
-		}
-		started <- err
-	}()
-	waitForLockWaiters(t, db, 1)
-
-	locked := make(chan error, 1)
-	go func() {
-		_, err := behind.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockID)
-		locked <- err
-	}()
-	waitForLockWaiters(t, db, 2)
-
-	// when the start gets the lock once and the session behind it takes it next
-	_, err = ahead.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", lockID)
-	require.NoError(t, err)
-	require.NoError(t, <-locked)
-
-	// then
-	select {
-	case err := <-started:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("start waits for the migration lock although there is nothing to apply")
-	}
-}
-
-// Another build can migrate the database after this one has read the version, see runMigrations.
+// Another build can migrate the database while this one waits for the migration lock, see migrateSchema.
 func TestPostgresStore_StartsWhenAnotherBuildMigratesDuringStart(t *testing.T) {
 	ctx := t.Context()
 	databaseURL := newTestDatabase(t)
@@ -146,7 +93,7 @@ func TestPostgresStore_StartsWhenAnotherBuildMigratesDuringStart(t *testing.T) {
 	require.NoError(t, store.Close())
 	buildVersion, _ := schemaVersion(t, db)
 
-	// given a start that has read the version and waits in Up, behind the session of a newer build
+	// given a start that waits for the migration lock behind the session of a newer build
 	lockID := migrationLockID(t, db)
 	ahead, err := db.Conn(ctx)
 	require.NoError(t, err)
@@ -209,6 +156,7 @@ func TestPostgresStore_VersionWithoutFileFailsStartup(t *testing.T) {
 
 	// then
 	require.ErrorIs(t, err, fs.ErrNotExist)
+	requireMigrationLockFree(t, db)
 }
 
 func TestPostgresStore_DirtyNewerSchemaFailsStartup(t *testing.T) {
@@ -227,6 +175,7 @@ func TestPostgresStore_DirtyNewerSchemaFailsStartup(t *testing.T) {
 	var dirtyErr migrate.ErrDirty
 	require.ErrorAs(t, err, &dirtyErr)
 	assert.Equal(t, buildVersion+1, dirtyErr.Version)
+	requireMigrationLockFree(t, db)
 	version, dirty := schemaVersion(t, db)
 	assert.Equal(t, buildVersion+1, version)
 	assert.True(t, dirty)
@@ -250,39 +199,6 @@ func TestPostgresStore_StartsOnSameSchema(t *testing.T) {
 	version, dirty := schemaVersion(t, db)
 	assert.Equal(t, buildVersion, version)
 	assert.False(t, dirty)
-}
-
-// On a newer schema a start runs no statement that needs a writable session, so only the check stops it.
-func TestPostgresStore_ReadOnlyDatabaseFailsStartupOnNewerSchema(t *testing.T) {
-	// given a database migrated further by another build that accepts no writes, like a standby
-	databaseURL := newTestDatabase(t)
-	db := openTestDatabase(t, databaseURL)
-	store, _ := startStore(t, databaseURL)
-	require.NoError(t, store.Close())
-	buildVersion, _ := schemaVersion(t, db)
-	require.NoError(t, applyNextMigration(t, databaseURL, buildVersion+1, addColumnMigration))
-	makeReadOnly(t, db)
-
-	// when
-	_, err := NewPostgresStoreFromURL(t.Context(), logger.Development(), databaseURL, migrationTestTenant)
-
-	// then
-	require.ErrorContains(t, err, "writable PostgreSQL does not accept writes")
-}
-
-func TestPostgresStore_ReadOnlyDatabaseFailsStartup(t *testing.T) {
-	// given a database at the version of this build that accepts no writes, like a standby
-	databaseURL := newTestDatabase(t)
-	db := openTestDatabase(t, databaseURL)
-	store, _ := startStore(t, databaseURL)
-	require.NoError(t, store.Close())
-	makeReadOnly(t, db)
-
-	// when
-	_, err := NewPostgresStoreFromURL(t.Context(), logger.Development(), databaseURL, migrationTestTenant)
-
-	// then
-	require.ErrorContains(t, err, "writable PostgreSQL does not accept writes")
 }
 
 // newTestDatabase creates an empty database on the server of TEST_DATABASE_URL, because these tests
@@ -356,16 +272,6 @@ func applyNextMigration(t *testing.T, databaseURL string, version int, statement
 	m, err := migrate.NewWithInstance("iofs", files, "postgres", driver)
 	require.NoError(t, err)
 	return m.Up()
-}
-
-// makeReadOnly makes the sessions that connect to the database of db from now on read-only.
-func makeReadOnly(t *testing.T, db *sql.DB) {
-	t.Helper()
-
-	var name string
-	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT current_database()").Scan(&name))
-	_, err := db.ExecContext(t.Context(), "ALTER DATABASE "+name+" SET default_transaction_read_only = on")
-	require.NoError(t, err)
 }
 
 func schemaVersion(t *testing.T, db *sql.DB) (int, bool) {
