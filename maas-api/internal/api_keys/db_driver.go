@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
+	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
@@ -97,6 +98,14 @@ func NewPostgresStoreFromURLs(ctx context.Context, log *logger.Logger, writeURL,
 		writeDB.Close()
 		return nil, fmt.Errorf("failed to apply schema migrations: %w", err)
 	}
+
+	// Not every start runs a statement that needs a writable session, for example on a newer schema.
+	// A standby would pass such a start and then fail every key creation and revocation.
+	if err := requireWritable(ctx, writeDB); err != nil {
+		writeDB.Close()
+		return nil, err
+	}
+
 	// A newer release may have dropped an index that this build still creates.
 	if !newerSchema {
 		if err := runConcurrentMigrations(ctx, writeDB, log); err != nil {
@@ -144,6 +153,16 @@ func validateDatabaseURL(databaseURL string) error {
 	return nil
 }
 
+// requireWritable fails when sessions of db are read-only: on a standby, or when
+// default_transaction_read_only is set. It runs a write that matches no row, because a pooler
+// that balances reads, such as Pgpool-II, sends SHOW transaction_read_only to a standby.
+func requireWritable(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, "DELETE FROM api_keys WHERE false"); err != nil {
+		return fmt.Errorf("writable PostgreSQL does not accept writes: %w", err)
+	}
+	return nil
+}
+
 // runMigrations applies database schema migrations using golang-migrate.
 // It reports whether the database already has a newer schema than this build. Such a database is left unchanged.
 func runMigrations(db *sql.DB, log *logger.Logger) (bool, error) {
@@ -164,16 +183,13 @@ func runMigrations(db *sql.DB, log *logger.Logger) (bool, error) {
 	}
 
 	// Up fails when another build has migrated the database further than this one can. Check for
-	// that before calling it instead of handling its error: after a lock timeout the session can
-	// still get the migration lock, and would keep it for as long as maas-api runs.
-	databaseVersion, dirty, err := driver.Version()
+	// that before calling it instead of continuing after any error of Up: after a lock timeout the
+	// session can still get the migration lock, and would keep it for as long as maas-api runs.
+	newer, err := hasNewerSchema(driver, latest, log)
 	if err != nil {
-		return false, fmt.Errorf("failed to read schema version: %w", err)
+		return false, err
 	}
-	if !dirty && databaseVersion > int(latest) {
-		// The database stores only the last version, so a lower migration that was skipped goes unnoticed.
-		log.Warn("Database schema is newer than this build, no migrations applied",
-			"databaseVersion", databaseVersion, "buildVersion", latest)
+	if newer {
 		return true, nil
 	}
 
@@ -185,6 +201,15 @@ func runMigrations(db *sql.DB, log *logger.Logger) (bool, error) {
 
 	// Run schema migrations
 	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+		// Another build migrated the database after the check above, so Up found no file for its
+		// version. Unlike after a lock timeout, Up has released the lock, so read the version again.
+		if errors.Is(err, fs.ErrNotExist) {
+			newer, versionErr := hasNewerSchema(driver, latest, log)
+			if newer {
+				return true, nil
+			}
+			err = errors.Join(err, versionErr)
+		}
 		return false, fmt.Errorf("schema migration failed: %w", err)
 	}
 
@@ -196,6 +221,21 @@ func runMigrations(db *sql.DB, log *logger.Logger) (bool, error) {
 	}
 
 	return false, nil
+}
+
+// hasNewerSchema reports whether the database has a clean schema version above the last migration of this build.
+func hasNewerSchema(driver database.Driver, latest uint, log *logger.Logger) (bool, error) {
+	databaseVersion, dirty, err := driver.Version()
+	if err != nil {
+		return false, fmt.Errorf("failed to read schema version: %w", err)
+	}
+	if dirty || databaseVersion <= int(latest) {
+		return false, nil
+	}
+	// The database stores only the last version, so a lower migration that was skipped goes unnoticed.
+	log.Warn("Database schema is newer than this build, no migrations applied",
+		"databaseVersion", databaseVersion, "buildVersion", latest)
+	return true, nil
 }
 
 // latestVersion returns the number of the last migration this build contains.
