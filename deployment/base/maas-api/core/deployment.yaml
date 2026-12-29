@@ -4,6 +4,8 @@ metadata:
   name: maas-api
 spec:
   replicas: 1
+  # Longer than the startup probe allows, so that a slow migration isn't reported as a failed rollout.
+  progressDeadlineSeconds: 900
   template:
     spec:
       serviceAccountName: maas-api
