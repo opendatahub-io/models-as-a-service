@@ -50,7 +50,7 @@ import pytest
 import requests
 
 from conftest import TLS_VERIFY
-from multitenancy_helpers import deployment_log_snapshot
+from multitenancy_helpers import deployment_log_snapshot, oidc_username_claim
 from test_helper import (
     MODEL_CANONICAL_ID,
     MODEL_NAME as SERVED_MODEL_NAME,
@@ -403,15 +403,14 @@ class TestOIDCTokenClaims:
             f"Expected alice_lead to be in 'Engineering' group, got: {groups}"
         )
 
-    def test_token_contains_preferred_username(self):
-        """Token should contain the preferred_username claim."""
+    def test_token_contains_sub(self):
+        """Token should contain the sub claim, which identifies the user."""
         token = _request_oidc_token()
         payload = _decode_jwt_payload(token)
 
-        username = payload.get("preferred_username")
-        assert username == _required_env("OIDC_USERNAME"), (
-            f"Expected preferred_username={_required_env('OIDC_USERNAME')}, got: {username}"
-        )
+        assert payload.get("sub"), f"Expected a sub claim in token, got claims: {sorted(payload)}"
+        # The login name is a separate claim, so tests can tell the two apart.
+        assert payload["sub"] != payload.get("preferred_username")
 
     def test_different_users_have_different_groups(self):
         """alice_lead and bob_sre should have different group memberships."""
@@ -718,17 +717,19 @@ class TestOIDCMultiTenant:
 class TestOIDCAPIKeyLifecycle:
     """API key management operations authenticated via OIDC tokens."""
 
-    def test_api_key_owner_matches_oidc_username(self, maas_api_base_url: str):
-        """API key's owner field reflects the preferred_username from the OIDC token.
+    def test_api_key_owner_matches_oidc_identity(self, maas_api_base_url: str):
+        """API key's owner field reflects the claim that identifies the tenant's users.
 
-        Verifies that the identity extracted from the JWT (preferred_username
-        claim) is stored as the key's owner when the key is minted. This
-        ensures identity propagation from OIDC → API key creation → stored
-        metadata works end-to-end.
+        This is sub in a new tenant and the login name in one that was upgraded.
+        The key also stores the display name and, for a sub, the issuer, and the
+        owner finds it with the identityFormat filter.
         """
         token = _request_oidc_token()
-        expected_username = _decode_jwt_payload(token).get("preferred_username")
-        assert expected_username, "OIDC token is missing preferred_username claim"
+        claims = _decode_jwt_payload(token)
+        claim = oidc_username_claim()
+        uses_sub = claim == "sub"
+        expected_username = claims.get(claim)
+        assert expected_username, f"OIDC token is missing {claim} claim"
 
         key_data = _create_oidc_api_key(
             maas_api_base_url, token,
@@ -748,15 +749,27 @@ class TestOIDCAPIKeyLifecycle:
                 f"{response.status_code} {response.text}"
             )
             data = response.json()
-            owner = data.get("owner") or data.get("username") or data.get("userId")
-            assert owner == expected_username, (
+            assert data["username"] == expected_username, (
                 f"Expected API key owner to be '{expected_username}' "
-                f"(preferred_username from OIDC token), got '{owner}'. "
+                f"({claim} from OIDC token), got '{data['username']}'. "
                 f"Full response: {data}"
             )
-            log.info(
-                f"API key owner '{owner}' correctly matches OIDC preferred_username"
-            )
+            assert data.get("issuer", "") == (claims["iss"] if uses_sub else "")
+            assert data["displayName"] == (claims.get("name") or claims["preferred_username"])
+
+            for identity_format, listed in (("sub", uses_sub), ("name", not uses_sub)):
+                search = _oidc_request_with_retry(
+                    requests.post,
+                    f"{maas_api_base_url}/v1/api-keys/search",
+                    token,
+                    label=f"OIDC API key search for identityFormat {identity_format}",
+                    json={"filters": {"identityFormat": identity_format}},
+                )
+                assert search.status_code == 200, f"Search failed: {search.status_code} {search.text}"
+                ids = [item["id"] for item in search.json()["data"]]
+                assert (key_id in ids) is listed, (
+                    f"identityFormat={identity_format}: expected listed={listed}, got {ids}"
+                )
         finally:
             _oidc_request_with_retry(
                 requests.delete,

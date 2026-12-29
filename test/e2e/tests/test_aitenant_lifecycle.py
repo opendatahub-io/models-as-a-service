@@ -546,6 +546,8 @@ class TestAITenantLifecycle:
             assert aitenant["spec"]["gateway"]["name"] == gateway_name
             assert aitenant["spec"]["oidc"]["issuerUrl"] == "https://issuer.example.com/realms/e2e"
             assert aitenant["spec"]["oidc"]["clientId"] == "e2e-client"
+            # The tenant existed before, so its OIDC users keep their login name.
+            assert aitenant["metadata"]["annotations"]["maas.opendatahub.io/use-oidc-sub"] == "false"
             assert aitenant["status"]["gatewayRef"] == {
                 "namespace": GATEWAY_NAMESPACE,
                 "name": gateway_name,

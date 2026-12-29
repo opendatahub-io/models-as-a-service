@@ -96,7 +96,7 @@ The controller creates tenant-admin Roles but does not create RoleBindings from 
 | phase | string | High-level lifecycle phase. One of `Pending`, `Active`, `Failed`, or `Terminating`. |
 | tenantNamespace | string | Reconciled tenant namespace. |
 | gatewayRef | TenantGatewayRef | The requested Gateway. It may be missing or held by another tenant. |
-| conditions | []Condition | Latest observations. See [GatewayClaimed](#gatewayclaimed) for the claim on the tenant Gateway. |
+| conditions | []Condition | Latest observations. See [GatewayClaimed](#gatewayclaimed) for the claim on the tenant Gateway, and [User identity](../../advanced-administration/external-oidc.md#user-identity) for `OIDCIdentityModeDefaulted` and the `maas.opendatahub.io/use-oidc-sub` annotation. Do not remove `OIDCIdentityModeDefaulted`: the controller would treat the tenant as one from before the upgrade. |
 | consumerPortal | AITenantConsumerPortalStatus | Where the tenant's consumer portal is served and how users sign in. Written by ai-gateway-controller while the portal is served; absent otherwise. Data only: the portal's readiness and the reason it is not served are on the `ConsumerPortalProxyReady` condition. |
 | dataPlane | AITenantDataPlaneStatus | Which data plane routes the tenant's inference requests. Reserved for ai-gateway-controller, and absent until it reports a mode. |
 

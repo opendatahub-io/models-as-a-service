@@ -28,6 +28,8 @@ type PlatformParams struct {
 	GatewayBodyBufferLimitMB int64
 	ClusterAudience          string
 	SubscriptionNamespace    string
+	// AITenantNamespace is the namespace of the owning AITenant, empty for a legacy tenant.
+	AITenantNamespace string
 	// ModelNamespace is the tenant namespace containing ExternalModels and their HTTPRoutes.
 	ModelNamespace string
 	ExternalOIDC   *maasv1alpha1.TenantExternalOIDCConfig
@@ -158,6 +160,7 @@ func BuildPlatformParams(tenant client.Object, platformContext PlatformContext, 
 		ClusterAudience:             clusterAudience,
 		MonitoringNamespace:         monitoringNamespace,
 		SubscriptionNamespace:       tenant.GetNamespace(),
+		AITenantNamespace:           annotationValue(tenant, AnnotationAITenantNamespace),
 		ModelNamespace:              tenant.GetNamespace(),
 		ExternalOIDC:                platformContext.ExternalOIDC.DeepCopy(),
 		TenantIdentifier:            tenantID,
@@ -1152,6 +1155,12 @@ func patchMaaSAPIDeployment(log logr.Logger, r *unstructured.Unstructured, param
 	}
 	if err := setOrAddEnvVar(r, "maas-api", "TENANT_NAME", tenantName); err != nil {
 		return fmt.Errorf("patch TENANT_NAME: %w", err)
+	}
+	// maas-api reads its own AITenant. Without this it looks in the default namespace.
+	if params.AITenantNamespace != "" {
+		if err := setOrAddEnvVar(r, "maas-api", "AITENANT_NAMESPACE", params.AITenantNamespace); err != nil {
+			return fmt.Errorf("patch AITENANT_NAMESPACE: %w", err)
+		}
 	}
 
 	// Add tenant-instance label to pod template for unique Service selector matching.

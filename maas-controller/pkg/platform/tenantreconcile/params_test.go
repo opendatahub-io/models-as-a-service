@@ -46,6 +46,7 @@ func TestBuildPlatformParams(t *testing.T) {
 		assert.NoError(t, err)
 
 		assert.Equal(t, "opendatahub", got.AppNamespace)
+		assert.Empty(t, got.AITenantNamespace)
 		assert.Equal(t, "model-ns", got.ModelNamespace)
 		assert.Equal(t, "opendatahub", got.ControllerNamespace)
 		assert.Equal(t, "openshift-ingress", got.GatewayNamespace)
@@ -67,7 +68,10 @@ func TestBuildPlatformParams(t *testing.T) {
 		maxExpirationDays := int32(45)
 		deletionRetentionDays := int32(30)
 		tenant := &maasv1alpha1.Tenant{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "model-ns"},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "model-ns",
+				Annotations: map[string]string{AnnotationAITenantNamespace: "custom-ai-tenants"},
+			},
 			Spec: maasv1alpha1.TenantSpec{
 				GatewayRef: maasv1alpha1.TenantGatewayRef{
 					Namespace: "gateway-ns",
@@ -88,6 +92,7 @@ func TestBuildPlatformParams(t *testing.T) {
 		assert.NoError(t, err)
 
 		assert.Equal(t, "tenant-ns", got.AppNamespace)
+		assert.Equal(t, "custom-ai-tenants", got.AITenantNamespace)
 		assert.Equal(t, "model-ns", got.ModelNamespace)
 		assert.Equal(t, "gateway-ns", got.GatewayNamespace)
 		assert.Equal(t, "gateway-name", got.GatewayName)
@@ -322,6 +327,7 @@ func TestApplyPlatformParamsWithRenderedOverlay(t *testing.T) {
 		MonitoringNamespace:                    "redhat-ods-monitoring",
 		PayloadProcessingRouterExtProcFallback: false,
 		SubscriptionNamespace:                  "tenant-ns",
+		AITenantNamespace:                      "custom-ai-tenants",
 		MaaSAPIImage:                           "quay.io/example/maas-api:test",
 		PayloadProcessingImage:                 "quay.io/example/payload:test",
 		MaaSAPIKeyCleanupImage:                 "quay.io/example/cleanup:test",
@@ -345,6 +351,7 @@ func TestApplyPlatformParamsWithRenderedOverlay(t *testing.T) {
 		expectedTenantName = "models-as-a-service"
 	}
 	assert.Equal(t, expectedTenantName, requireEnvVarValue(t, maasAPIDeployment, "maas-api", "TENANT_NAME"))
+	assert.Equal(t, params.AITenantNamespace, requireEnvVarValue(t, maasAPIDeployment, "maas-api", "AITENANT_NAMESPACE"))
 
 	payloadDeployment := requireResource(t, resources, GVKDeployment, PayloadProcessingDeploymentName(tenantID))
 	assert.Equal(t, params.GatewayNamespace, payloadDeployment.GetNamespace())

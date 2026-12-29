@@ -207,8 +207,8 @@ func (h *Handler) authorize(c *gin.Context, onlyUser bool) (string, string, bool
 		// restricts results to the caller's own user_id (injected below). The
 		// user_id label on usage logs carries the value of X-MaaS-Username
 		// (injected by the usage-logs EnvoyFilter), so the matcher must use the
-		// username from the trusted auth-gateway header. ExtractUserInfo
-		// guarantees it is present.
+		// same user name. ExtractUserInfo guarantees that, also for the consumer
+		// portal, which does not send that header.
 		return user.OrganizationID, user.Username, true
 	}
 

@@ -2,6 +2,9 @@ package tenantreconcile
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -179,6 +182,45 @@ func TestResolvePlatformContext_LegacyTenantUsesTenantSpec(t *testing.T) {
 	assert.Equal(t, "default-client", got.ExternalOIDC.ClientID)
 	assert.Equal(t, "legacy-tenant-spec", got.Source)
 	assert.False(t, got.SkipIPP)
+	assert.False(t, got.UseOIDCSub)
+}
+
+// The AITenant controller records the mode after an upgrade. Until then an existing tenant
+// looks like one without the annotation, which must not select the subject.
+//
+// maas-api has a copy of the rule and runs the same cases (internal/tenant).
+func TestResolvePlatformContext_UseOIDCSub(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "oidc_identity_mode.json"))
+	require.NoError(t, err)
+	var cases []struct {
+		Name        string                `json:"name"`
+		AITenant    maasv1alpha1.AITenant `json:"aitenant"`
+		UsesSubject bool                  `json:"usesSubject"`
+	}
+	require.NoError(t, json.Unmarshal(data, &cases))
+	require.NotEmpty(t, cases)
+
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			tenant := &maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+				Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+				Namespace: "ai-tenant-redteam",
+				Labels:    map[string]string{LabelManagedByAITenant: "true", LabelTenantName: "redteam"},
+				Annotations: map[string]string{
+					AnnotationAITenantName:      "redteam",
+					AnnotationAITenantNamespace: DefaultAITenantNamespace,
+				},
+			}}
+			aitenant := tc.AITenant.DeepCopy()
+			aitenant.Status.GatewayRef = maasv1alpha1.TenantGatewayRef{Namespace: "openshift-ingress", Name: "redteam-gateway"}
+			client := fake.NewClientBuilder().WithScheme(platformContextTestScheme(t)).WithObjects(tenant, aitenant).Build()
+
+			got, err := ResolvePlatformContext(t.Context(), client, tenant, maasv1alpha1.TenantGatewayRef{})
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.UsesSubject, got.UseOIDCSub)
+		})
+	}
 }
 
 func TestResolvePlatformContext_AITenantStatusGatewayRequired(t *testing.T) {

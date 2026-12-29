@@ -2,6 +2,8 @@ package token_test
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -232,6 +234,7 @@ func TestExtractUserInfoOptional(t *testing.T) {
 
 		request := httptest.NewRequest(http.MethodGet, "/test", nil)
 		request.Header.Set(constant.HeaderIdentity, validIdentityEnvelope)
+		request.Header.Set(constant.HeaderUsername, "alex")
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, request)
 
@@ -271,6 +274,7 @@ func TestExtractUserInfoOptional(t *testing.T) {
 		)
 		request := httptest.NewRequest(http.MethodGet, "/test", nil)
 		request.Header.Set(constant.HeaderIdentity, envelope)
+		request.Header.Set(constant.HeaderUsername, "alex")
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, request)
 
@@ -279,4 +283,240 @@ func TestExtractUserInfoOptional(t *testing.T) {
 		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &user))
 		assert.Equal(t, []string{"system:authenticated"}, user.Groups)
 	})
+}
+
+// verifiedClaimsEnvelope is an identity envelope with the given user names.
+func verifiedClaimsEnvelope(t *testing.T, subject, loginName string) string {
+	t.Helper()
+	envelope, err := json.Marshal(map[string]any{"source": "oidc", "claims": map[string]any{
+		"iss": "https://issuer.example.com", "sub": subject, "aud": "maas-api", "azp": "maas-client", "preferred_username": loginName,
+	}})
+	require.NoError(t, err)
+	return string(envelope)
+}
+
+func usesSubject(result bool, err error) func() (bool, error) {
+	return func() (bool, error) { return result, err }
+}
+
+// userOf runs a request through the middleware that every route but /v1/me uses, required or
+// optional, and returns its user context and status.
+func userOf(t *testing.T, handler *token.Handler, required bool, headers map[string]string) (*token.UserContext, int) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	extractUser := handler.ExtractUserInfoOptional()
+	if required {
+		extractUser = handler.ExtractUserInfo()
+	}
+	router := gin.New()
+	router.Use(handler.ExtractVerifiedIdentityOptional(), extractUser)
+	var user *token.UserContext
+	router.GET("/test", func(c *gin.Context) {
+		if value, exists := c.Get("user"); exists {
+			user, _ = value.(*token.UserContext)
+		}
+		c.Status(http.StatusOK)
+	})
+	request := httptest.NewRequest(http.MethodGet, "/test", nil)
+	for header, value := range headers {
+		request.Header.Set(header, value)
+	}
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+	return user, recorder.Code
+}
+
+// TestVerifiedIdentityUsername checks which claim of a verified identity is the user name.
+func TestVerifiedIdentityUsername(t *testing.T) {
+	const nbsp = "\xc2\xa0" // A space to Unicode, but not to HTTP.
+	const issuer = "https://issuer.example.com"
+	errRead := errors.New("cache is not synced")
+
+	for name, tc := range map[string]struct {
+		subject, loginName string // of the token
+		header             string // X-MaaS-Username, not sent when empty
+		issuer             string // X-MaaS-Issuer, not sent when empty
+		usesSubject        func() (bool, error)
+		want               string // the request is refused when empty
+	}{
+		"gateway sends the login name": {subject: "user-1", loginName: "alex", header: "alex", want: "alex"},
+		"gateway sends the subject":    {subject: "user-1", loginName: "alex", header: "user-1", want: "user-1"},
+		"gateway sends another name":   {subject: "user-1", loginName: "alex", header: "bob", usesSubject: usesSubject(false, nil)},
+		// The header is what the gateway used for this request, the setting can be newer.
+		"gateway and setting differ": {subject: "user-1", loginName: "alex", header: "alex", usesSubject: usesSubject(true, nil), want: "alex"},
+
+		"no header, tenant uses the login name": {subject: "user-1", loginName: "alex", usesSubject: usesSubject(false, nil), want: "alex"},
+		"no header, tenant uses the subject":    {subject: "user-1", loginName: "alex", usesSubject: usesSubject(true, nil), want: "user-1"},
+		"no header, no login name":              {subject: "user-1", usesSubject: usesSubject(false, nil), want: "user-1"},
+		"no header, unknown setting":            {subject: "user-1", loginName: "alex", usesSubject: usesSubject(false, errRead)},
+		"no header, no setting":                 {subject: "user-1", loginName: "alex"},
+
+		"login name ends in U+00A0":             {subject: "user-1", loginName: "bob" + nbsp, header: "bob" + nbsp, want: "bob" + nbsp},
+		"login name ends in U+00A0, not sent":   {subject: "user-1", loginName: "bob" + nbsp, header: "bob"},
+		"login name in spaces":                  {subject: "user-1", loginName: " bob ", header: "bob", want: " bob "},
+		"login name in spaces, no header":       {subject: "user-1", loginName: " bob ", usesSubject: usesSubject(false, nil), want: " bob "},
+		"login name of spaces, dropped by HTTP": {subject: "user-1", loginName: " ", header: " ", usesSubject: usesSubject(false, nil), want: " "},
+		"subject ends in U+00A0":                {subject: "bob" + nbsp, loginName: "alex", header: "bob" + nbsp, want: "bob" + nbsp},
+		"subject in spaces":                     {subject: " bob ", loginName: "alex", header: "bob", want: " bob "},
+
+		// The header fits both claims once HTTP has dropped the spaces. The gateway sends the
+		// issuer when it goes by the subject, the setting can be newer.
+		"subject in spaces around the login name":         {subject: " bob ", loginName: "bob", header: "bob", issuer: issuer, usesSubject: usesSubject(false, nil), want: " bob "},
+		"login name in spaces around the subject":         {subject: "bob", loginName: " bob ", header: "bob", issuer: issuer, usesSubject: usesSubject(false, nil), want: "bob"},
+		"subject in spaces, gateway sends the login name": {subject: " bob ", loginName: "bob", header: "bob", usesSubject: usesSubject(true, nil), want: "bob"},
+		"login name in spaces, gateway sends it":          {subject: "bob", loginName: " bob ", header: "bob", usesSubject: usesSubject(true, nil), want: " bob "},
+		"claims are equal":                                {subject: "bob", loginName: "bob", header: "bob", want: "bob"},
+	} {
+		for _, required := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/required=%v", name, required), func(t *testing.T) {
+				handler := token.NewHandler(logger.Development(), "test")
+				if tc.usesSubject != nil {
+					handler = handler.WithIdentityMode(tc.usesSubject)
+				}
+				headers := map[string]string{constant.HeaderIdentity: verifiedClaimsEnvelope(t, tc.subject, tc.loginName)}
+				if tc.header != "" {
+					headers[constant.HeaderUsername] = tc.header
+				}
+				if tc.issuer != "" {
+					headers[constant.HeaderIssuer] = tc.issuer
+				}
+
+				user, status := userOf(t, handler, required, headers)
+
+				if tc.want == "" {
+					assert.Nil(t, user)
+					assert.Equal(t, http.StatusInternalServerError, status)
+					return
+				}
+				require.Equal(t, http.StatusOK, status)
+				require.NotNil(t, user)
+				assert.Equal(t, tc.want, user.Username)
+			})
+		}
+	}
+}
+
+// TestKeyOriginHeaders covers the values stored with a new API key. The issuer is set for a
+// user whom the tenant identifies by the subject claim, and is then part of the owner.
+func TestKeyOriginHeaders(t *testing.T) {
+	const issuer = "https://issuer.example.com"
+	envelope := verifiedClaimsEnvelope(t, "user-1", "alex")
+	withoutLoginName := verifiedClaimsEnvelope(t, "user-1", "")
+	inSpaces := verifiedClaimsEnvelope(t, " bob ", "bob") // The header fits both claims.
+
+	for name, tc := range map[string]struct {
+		username, issuer string // sent by the gateway, not sent when empty
+		identity         string // the groups header is sent instead when empty
+		usesSubject      func() (bool, error)
+		wantIssuer       string
+	}{
+		"no envelope":            {username: "user-1", issuer: issuer, wantIssuer: issuer},
+		"no envelope, no issuer": {username: "alex"},
+
+		"envelope, subject":    {username: "user-1", issuer: issuer, identity: envelope, wantIssuer: issuer},
+		"envelope, login name": {username: "alex", identity: envelope},
+		// A header never supplies the value.
+		"envelope, login name with the issuer of the token": {username: "alex", issuer: issuer, identity: envelope},
+		"envelope, subject with another issuer":             {username: "user-1", issuer: "https://other.example.com", identity: envelope, wantIssuer: issuer},
+		// A gateway that passes over the login name goes by the subject.
+		"envelope, subject without the issuer header": {username: "user-1", identity: envelope, wantIssuer: issuer},
+
+		// A token without a login name is named by its subject in either kind of tenant. Only
+		// the issuer header tells them apart.
+		"no login name, tenant uses the subject":    {username: "user-1", issuer: issuer, identity: withoutLoginName, wantIssuer: issuer},
+		"no login name, tenant uses the login name": {username: "user-1", identity: withoutLoginName},
+		"no login name, another issuer":             {username: "user-1", issuer: "https://other.example.com", identity: withoutLoginName},
+
+		// The consumer portal sends the envelope only.
+		"envelope only, tenant uses the subject":                   {identity: envelope, usesSubject: usesSubject(true, nil), wantIssuer: issuer},
+		"envelope only, tenant uses the login name":                {identity: envelope, usesSubject: usesSubject(false, nil)},
+		"envelope only, no login name, tenant uses the login name": {identity: withoutLoginName, usesSubject: usesSubject(false, nil)},
+
+		"claims differ in spaces only, tenant uses the subject":    {username: "bob", issuer: issuer, identity: inSpaces, wantIssuer: issuer},
+		"claims differ in spaces only, tenant uses the login name": {username: "bob", identity: inSpaces},
+	} {
+		for _, required := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/required=%v", name, required), func(t *testing.T) {
+				headers := map[string]string{constant.HeaderDisplayName: "Alex User"}
+				if tc.username != "" {
+					headers[constant.HeaderUsername] = tc.username
+				}
+				if tc.issuer != "" {
+					headers[constant.HeaderIssuer] = tc.issuer
+				}
+				if tc.identity != "" {
+					headers[constant.HeaderIdentity] = tc.identity
+				} else {
+					headers[constant.HeaderGroup] = `["users"]`
+				}
+				handler := token.NewHandler(logger.Development(), "test")
+				if tc.usesSubject != nil {
+					handler = handler.WithIdentityMode(tc.usesSubject)
+				}
+
+				user, status := userOf(t, handler, required, headers)
+
+				require.Equal(t, http.StatusOK, status)
+				require.NotNil(t, user)
+				assert.Equal(t, "Alex User", user.DisplayName)
+				assert.Equal(t, tc.wantIssuer, user.Issuer)
+			})
+		}
+	}
+}
+
+// GET /v1/me answers from the claims, so it works without a user. The organization still has to
+// reach the access log.
+func TestExtractUserInfoForMe(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := token.NewHandler(logger.Development(), "test")
+	router := gin.New()
+	var hasUser bool
+	var organizationID string
+	router.GET("/v1/me", handler.ExtractVerifiedIdentityOptional(), handler.ExtractUserInfoForMe(), func(c *gin.Context) {
+		_, hasUser = c.Get("user")
+		organizationID = token.OrganizationIDFromContext(c)
+		handler.GetMe(c)
+	})
+	request := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
+	request.Header.Set(constant.HeaderIdentity, validIdentityEnvelope)
+	recorder := httptest.NewRecorder()
+
+	router.ServeHTTP(recorder, request)
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	assert.False(t, hasUser)
+	assert.Equal(t, "42c3e46f-2477-44d7-a85b-d3b43f6b31fa", organizationID)
+}
+
+// The gateway uses the name with its white space in its own checks.
+func TestUsernameHeaderIsKept(t *testing.T) {
+	const username = "bob\xc2\xa0"
+	for _, required := range []bool{true, false} {
+		user, status := userOf(t, token.NewHandler(logger.Development(), "test"), required,
+			map[string]string{constant.HeaderUsername: username, constant.HeaderGroup: `["users"]`})
+		require.Equal(t, http.StatusOK, status)
+		require.NotNil(t, user)
+		assert.Equal(t, username, user.Username)
+	}
+}
+
+// TestBlankUsernameHeader covers requests without an envelope. A name of white space only is
+// no name.
+func TestBlankUsernameHeader(t *testing.T) {
+	for name, username := range map[string]string{"empty": "", "spaces": "  ", "U+00A0": "\xc2\xa0"} {
+		t.Run(name, func(t *testing.T) {
+			handler := token.NewHandler(logger.Development(), "test")
+			headers := map[string]string{constant.HeaderUsername: username, constant.HeaderGroup: `["users"]`}
+
+			user, status := userOf(t, handler, true, headers)
+			assert.Nil(t, user)
+			assert.Equal(t, http.StatusInternalServerError, status)
+
+			// Without an auth policy the optional routes go on without a user.
+			user, status = userOf(t, handler, false, headers)
+			assert.Nil(t, user)
+			assert.Equal(t, http.StatusOK, status)
+		})
+	}
 }

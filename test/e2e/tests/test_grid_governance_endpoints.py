@@ -201,7 +201,7 @@ class TestGridGovernanceAPIKeys:
             maas_api_base_url,
             token,
             subscription=subscription_alias,
-            username="bob_sre",
+            username=grid_governance_context.keys[1].owner,
         )
         assert response.status_code == 200, (
             f"Grid admin canonical API-key search failed: "
@@ -287,7 +287,7 @@ class TestGridGovernanceAPIKeys:
         )
         payload = response.json()
         assert payload["id"] == key.key_id
-        assert payload["username"] == key.username
+        assert payload["username"] == key.owner
         assert payload["subscription"] == key.subscription
         assert payload["status"] == "active"
         assert "key" not in payload
@@ -425,7 +425,7 @@ class TestGridGovernanceAPIKeys:
             maas_api_base_url,
             token,
             subscription=grid_governance_context.resources.governance_subscription,
-            username="alice_lead",
+            username=grid_governance_context.keys[0].owner,
         )
         assert response.status_code == 200, (
             f"Grid admin bulk revoke failed: {response.status_code} {response.text}"
@@ -469,7 +469,7 @@ class TestGridGovernanceAPIKeys:
             response = _bulk_revoke_grid_api_keys(
                 maas_api_base_url,
                 token,
-                username="alice_lead",
+                username=key.owner,
             )
             assert response.status_code == 200, (
                 f"Grid admin username-only bulk revoke failed: "
@@ -508,7 +508,7 @@ class TestGridGovernanceAPIKeys:
         response = _bulk_revoke_grid_api_keys(
             maas_api_base_url,
             token,
-            username="bob_sre",
+            username=grid_governance_context.keys[1].owner,
         )
         assert response.status_code == 403, (
             f"Non-admin username-only bulk revoke must be denied, got "
