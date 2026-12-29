@@ -947,7 +947,7 @@ func TestMaaSAuthPolicyReconciler_MultiplePoliciesDeletion(t *testing.T) {
 	}
 }
 
-func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrails(t *testing.T) {
+func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyWithUnresolvedGuardrails(t *testing.T) {
 	const (
 		gatewayNamespace = "openshift-ingress"
 		gatewayName      = "maas-default-gateway"
@@ -955,7 +955,8 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrail
 	)
 
 	// A tenant config without its owning AITenant makes guardrail resolution fail closed.
-	// The empty default-deny policy must still be bootstrappable in this state.
+	// The default-deny policy must still be bootstrappable in this state, and deny requests that
+	// need a guardrail check.
 	tenantConfig := &maasv1alpha1.MaasTenantConfig{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
@@ -977,8 +978,8 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrail
 		GatewayName:      gatewayName,
 	}
 
-	if _, err := r.reconcileGatewayAuthPolicy(context.Background(), logr.Discard(), nil, false, tenantNamespace, "", gatewayNamespace, gatewayName); err == nil {
-		t.Fatal("reconcileGatewayAuthPolicy() error = nil, want guardrail resolution failure")
+	if _, err := r.guardrailHeaders(context.Background(), tenantNamespace); err == nil {
+		t.Fatal("guardrailHeaders() error = nil, want guardrail resolution failure")
 	}
 	if err := r.ensureGatewayAuthPolicy(
 		context.Background(), logr.Discard(), nil, false, tenantNamespace, "", gatewayNamespace, gatewayName,
@@ -993,8 +994,8 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrail
 	}
 
 	authorizationRules := nestedMapRequired(t, policy, "spec", "defaults", "rules", "authorization")
-	if _, exists := authorizationRules["guardrail-checks-known"]; exists {
-		t.Fatal("base gateway AuthPolicy must not include the guardrail catalog validation rule")
+	if _, exists := authorizationRules["guardrail-checks-known"]; !exists {
+		t.Fatal("base gateway AuthPolicy must deny requests that select an unknown guardrail check")
 	}
 	successHeaders := nestedMapRequired(t, policy, "spec", "defaults", "rules", "response", "success", "headers")
 	for name := range successHeaders {
@@ -1092,7 +1093,7 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyUpdatesExistingPolicy(t
 // guardrail catalog but guardrail resolution fails closed, the ensure must return an
 // error (so the caller requeues) instead of updating with partial inputs and stripping
 // the catalog. Bootstrap without an existing policy is covered by
-// TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrails.
+// TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyWithUnresolvedGuardrails.
 func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyFailsClosedOnUnresolvableGuardrails(t *testing.T) {
 	const (
 		gatewayNamespace = "openshift-ingress"
@@ -1126,7 +1127,7 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyFailsClosedOnUnresolvab
 	// Seed an existing managed policy that carries a guardrail catalog.
 	if _, err := r.reconcileGatewayAuthPolicyWithHeaders(
 		context.Background(), logr.Discard(), nil, false, tenantNamespace, "", gatewayNamespace, gatewayName,
-		[]guardrailHeader{{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}},
+		knownGuardrails(guardrailHeader{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}),
 	); err != nil {
 		t.Fatalf("seed gateway AuthPolicy with guardrail catalog: %v", err)
 	}
@@ -1303,11 +1304,8 @@ func TestMaaSAuthPolicyReconciler_LastPolicyDeletionDoesNotResolveGuardrails(t *
 	// Simulate the guardrail catalog created before this was the last policy.
 	if _, err := r.reconcileGatewayAuthPolicyWithHeaders(
 		context.Background(), logr.Discard(), nil, false, tenantNamespace, "", gatewayNamespace, gatewayName,
-		[]guardrailHeader{{
-			ID:   "check-a",
-			Name: "x-aigateway-guardrail-check-a",
-		},
-		}); err != nil {
+		knownGuardrails(guardrailHeader{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}),
+	); err != nil {
 		t.Fatalf("create gateway AuthPolicy with guardrail catalog: %v", err)
 	}
 
@@ -3767,7 +3765,7 @@ func TestMaaSAuthPolicyReconciler_TenantGateway_RemovesBatchIdentity(t *testing.
 	reconcile := func() {
 		t.Helper()
 		if _, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false,
-			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, []guardrailHeader{}); err != nil {
+			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, knownGuardrails()); err != nil {
 			t.Fatal(err)
 		}
 	}

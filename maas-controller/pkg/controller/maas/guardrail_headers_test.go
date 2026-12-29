@@ -18,6 +18,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -157,7 +158,7 @@ func TestGuardrailHeaders_DeduplicatesChecksAcrossSelectionScopes(t *testing.T) 
 	}
 }
 
-func TestGuardrailHeaders_ReturnsNoPartialResultOnResolutionFailure(t *testing.T) {
+func TestGuardrailHeaders_ReturnsResolvedChecksWithResolutionFailure(t *testing.T) {
 	const tenantNamespace = "tenant-a"
 	const modelNamespace = "models"
 	objects := []runtime.Object{
@@ -195,11 +196,11 @@ func TestGuardrailHeaders_ReturnsNoPartialResultOnResolutionFailure(t *testing.T
 	}
 
 	headers, err := newGuardrailHeaderTestReconciler(t, objects...).guardrailHeaders(context.Background(), tenantNamespace)
-	if err == nil {
-		t.Fatal("guardrailHeaders() error = nil, want resolution failure")
+	if !errors.Is(err, aiguardrail.ErrPolicyNotFound) {
+		t.Fatalf("guardrailHeaders() error = %v, want %v", err, aiguardrail.ErrPolicyNotFound)
 	}
-	if headers != nil {
-		t.Fatalf("guardrailHeaders() returned partial headers %#v", headers)
+	if want := aiguardrail.CheckID(modelNamespace, "valid-policy", "pii"); len(headers) != 1 || headers[0].ID != want {
+		t.Fatalf("guardrailHeaders() = %#v, want only the check of valid-policy", headers)
 	}
 }
 
@@ -524,6 +525,11 @@ func TestMapObjectNamespaceToMaaSAuthPolicies_UsesObjectNamespace(t *testing.T) 
 
 func testGuardrailAttachments(policy string) []maasv1alpha1.GuardrailAttachment {
 	return []maasv1alpha1.GuardrailAttachment{{Ref: maasv1alpha1.GuardrailRef{Name: policy}}}
+}
+
+// knownGuardrails is a catalog of fixed checks. Without any it is empty, not missing.
+func knownGuardrails(headers ...guardrailHeader) func(map[string]any) ([]guardrailHeader, error) {
+	return func(map[string]any) ([]guardrailHeader, error) { return append([]guardrailHeader{}, headers...), nil }
 }
 
 func newGuardrailHeaderTestReconciler(t *testing.T, objects ...runtime.Object) *MaaSAuthPolicyReconciler {

@@ -2,6 +2,8 @@ package maas
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/pkg/guardrail"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -21,6 +24,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -67,15 +71,17 @@ func startupObjects() []client.Object {
 		}},
 		newMaaSAuthPolicy("access", startupTenantNS, "team", maasv1alpha1.ModelRef{Name: "gold", Namespace: "llm"}),
 	}
-	for _, name := range []string{"gold", "silver"} {
-		model := newMaaSModelRef(name, "llm", "ExternalModel", name)
-		model.Status.ResolvedTenantRef = tenantreconcile.DefaultAITenantName
-		subscription := newMaaSSubscription(name, startupTenantNS, "team", name, 100)
-		subscription.Spec.ModelRefs[0].Namespace = "llm"
-		subscription.Spec.Guardrails = testGuardrailAttachments(name)
-		objs = append(objs, model, subscription, testGuardrailPolicy(startupTenantNS, name))
-	}
-	return objs
+	return append(objs, append(subscriptionObjects("gold"), subscriptionObjects("silver")...)...)
+}
+
+// subscriptionObjects is a subscription that requires the check of the guardrail with its name.
+func subscriptionObjects(name string) []client.Object {
+	model := newMaaSModelRef(name, "llm", "ExternalModel", name)
+	model.Status.ResolvedTenantRef = tenantreconcile.DefaultAITenantName
+	subscription := newMaaSSubscription(name, startupTenantNS, "team", name, 100)
+	subscription.Spec.ModelRefs[0].Namespace = "llm"
+	subscription.Spec.Guardrails = testGuardrailAttachments(name)
+	return []client.Object{model, subscription, testGuardrailPolicy(startupTenantNS, name)}
 }
 
 func startupScheme() *runtime.Scheme {
@@ -103,18 +109,81 @@ func startupGatewayPolicy(ctx context.Context, g Gomega, c client.Client) *unstr
 	return policy
 }
 
-// goldRequest sends a request of the gold subscription through the policy. ai-gateway-controller
-// runs the check only when the request carries the check's header with the value "true".
-func goldRequest(t *testing.T, policy *unstructured.Unstructured, request gatewayRequest) (outcome gatewayOutcome, checked bool) {
+// sendRequest sends a request of a subscription through the policy. ai-gateway-controller runs the
+// check only when the request carries the check's header with the value "true".
+func sendRequest(t *testing.T, policy *unstructured.Unstructured, subscription string, request gatewayRequest) (outcome gatewayOutcome, checked bool) {
 	t.Helper()
 	info := celTestSubscriptionInfo()
-	info["selectedGuardrailChecks"] = map[string]any{aiguardrail.CheckID(startupTenantNS, "gold", "pii"): true}
+	info["selectedGuardrailChecks"] = map[string]any{aiguardrail.CheckID(startupTenantNS, subscription, "pii"): true}
 	outcome = newAuthorinoGateway(t, requiredMap(policy.Object, "spec"), maasAPIReplies{
 		validateEndpoint: celTestAPIKeyValidation("team"), selectEndpoint: info,
 	}).evaluateUnchecked(t, request)
-	return outcome, outcome.headers[aiguardrail.CheckHeaderName(startupTenantNS, "gold", "pii")] == "true"
+	return outcome, outcome.headers[aiguardrail.CheckHeaderName(startupTenantNS, subscription, "pii")] == "true"
 }
 
+func goldChecked(t *testing.T, policy *unstructured.Unstructured) bool {
+	t.Helper()
+	_, checked := sendRequest(t, policy, "gold", apiKeyRequest(celTestModelPath))
+	return checked
+}
+
+func startupClient() client.WithWatch {
+	return fake.NewClientBuilder().WithScheme(startupScheme()).WithObjects(startupObjects()...).
+		WithStatusSubresource(&maasv1alpha1.MaaSAuthPolicy{}).Build()
+}
+
+// The states in which the silver guardrail doesn't resolve.
+var (
+	silverMissing = func(ctx context.Context, g Gomega, c client.WithWatch) client.Client {
+		g.Expect(c.Delete(ctx, testGuardrailPolicy(startupTenantNS, "silver"))).To(Succeed())
+		return c
+	}
+	silverRefused = func(ctx context.Context, g Gomega, c client.WithWatch) client.Client {
+		updateSilver(ctx, g, c, func(silver *aigatewayv1alpha1.AIGuardrail) {
+			silver.Status.Conditions[0].Status = metav1.ConditionFalse
+		})
+		return c
+	}
+	silverEdited = func(ctx context.Context, g Gomega, c client.WithWatch) client.Client {
+		updateSilver(ctx, g, c, func(silver *aigatewayv1alpha1.AIGuardrail) { silver.Generation++ })
+		return c
+	}
+	silverUnreadable = func(_ context.Context, _ Gomega, c client.WithWatch) client.Client {
+		return interceptor.NewClient(c, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*aigatewayv1alpha1.AIGuardrail); ok && key.Name == "silver" {
+				return errors.New("read timed out")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}})
+	}
+)
+
+func updateSilver(ctx context.Context, g Gomega, c client.Client, change func(*aigatewayv1alpha1.AIGuardrail)) {
+	silver := &aigatewayv1alpha1.AIGuardrail{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: startupTenantNS, Name: "silver"}, silver)).To(Succeed())
+	change(silver)
+	g.Expect(c.Update(ctx, silver)).To(Succeed())
+}
+
+// The gateway policies that a previous controller can leave.
+var (
+	currentPolicy = func(ctx context.Context, g Gomega, r *MaaSAuthPolicyReconciler) {
+		_, err := r.reconcileGatewayAuthPolicy(ctx, logr.Discard(), nil, false, startupTenantNS, "", startupGatewayNS, startupGateway)
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+	policyWithoutChecks = func(ctx context.Context, g Gomega, r *MaaSAuthPolicyReconciler) {
+		_, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false, startupTenantNS, "", startupGatewayNS, startupGateway, nil)
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+	optedOutPolicy = func(ctx context.Context, g Gomega, r *MaaSAuthPolicyReconciler) {
+		currentPolicy(ctx, g, r)
+		policy := startupGatewayPolicy(ctx, g, r.Client)
+		policy.SetAnnotations(map[string]string{ManagedByODHOperator: "false"})
+		g.Expect(r.Update(ctx, policy)).To(Succeed())
+	}
+)
+
+// Whatever happens to the silver guardrail, requests of the gold subscription keep their check.
 func TestStartupSync(t *testing.T) {
 	externalModel := func() client.Object {
 		model := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{
@@ -125,41 +194,35 @@ func TestStartupSync(t *testing.T) {
 		model.SetNamespace("llm")
 		return model
 	}
-	rendered := func(ctx context.Context, g Gomega, r *MaaSAuthPolicyReconciler) {
-		_, err := r.reconcileGatewayAuthPolicy(ctx, logr.Discard(), nil, false, startupTenantNS, "", startupGatewayNS, startupGateway)
-		g.Expect(err).NotTo(HaveOccurred())
-	}
-	withoutChecks := func(ctx context.Context, g Gomega, r *MaaSAuthPolicyReconciler) {
-		_, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false, startupTenantNS, "", startupGatewayNS, startupGateway, nil)
-		g.Expect(err).NotTo(HaveOccurred())
-	}
-	optedOut := func(ctx context.Context, g Gomega, r *MaaSAuthPolicyReconciler) {
-		rendered(ctx, g, r)
-		policy := startupGatewayPolicy(ctx, g, r.Client)
-		policy.SetAnnotations(map[string]string{ManagedByODHOperator: "false"})
-		g.Expect(r.Update(ctx, policy)).To(Succeed())
-	}
 
 	tests := []struct {
 		name string
-		// policy writes the gateway policy the previous controller left.
+		// policy is what the previous controller left, nil for a first install.
 		policy func(context.Context, Gomega, *MaaSAuthPolicyReconciler)
-		// silverMissing deletes the guardrail of the other subscription before the start.
-		silverMissing bool
+		// silver breaks the guardrail of the silver subscription before the start.
+		silver func(context.Context, Gomega, client.WithWatch) client.Client
 		// messagesModel adds an ExternalModel that needs the x-api-key header before the start.
 		messagesModel bool
 
-		wantErr       bool
 		wantUnchanged bool
 		wantXAPIKey   bool
+		// wantSilver is false when a request that selects the silver check is denied.
+		wantSilver bool
 	}{
-		{name: "current policy", policy: rendered, wantUnchanged: true},
-		{name: "current policy, another guardrail is missing", policy: rendered, silverMissing: true, wantErr: true, wantUnchanged: true},
-		{name: "x-api-key is needed now", policy: rendered, messagesModel: true, wantXAPIKey: true},
-		// Without the whole catalog the rules on the Gateway count more than the x-api-key change.
-		{name: "x-api-key is needed now, another guardrail is missing", policy: rendered, silverMissing: true, messagesModel: true, wantErr: true, wantUnchanged: true},
-		{name: "an earlier start removed the checks", policy: withoutChecks},
-		{name: "opted out", policy: optedOut, messagesModel: true, wantUnchanged: true},
+		{name: "current policy", policy: currentPolicy, wantUnchanged: true, wantSilver: true},
+		{name: "current policy, guardrail missing", policy: currentPolicy, silver: silverMissing},
+		{name: "current policy, guardrail refused", policy: currentPolicy, silver: silverRefused},
+		{name: "current policy, guardrail edited", policy: currentPolicy, silver: silverEdited, wantUnchanged: true, wantSilver: true},
+		{name: "current policy, guardrail unreadable", policy: currentPolicy, silver: silverUnreadable, wantUnchanged: true, wantSilver: true},
+		{name: "x-api-key is needed now", policy: currentPolicy, messagesModel: true, wantXAPIKey: true, wantSilver: true},
+		{name: "x-api-key is needed now, guardrail missing", policy: currentPolicy, silver: silverMissing, messagesModel: true, wantXAPIKey: true},
+		{name: "policy without checks", policy: policyWithoutChecks, wantSilver: true},
+		{name: "policy without checks, guardrail missing", policy: policyWithoutChecks, silver: silverMissing},
+		{name: "policy without checks, guardrail edited", policy: policyWithoutChecks, silver: silverEdited},
+		{name: "policy without checks, guardrail unreadable", policy: policyWithoutChecks, silver: silverUnreadable},
+		{name: "first install", wantSilver: true},
+		{name: "first install, guardrail missing", silver: silverMissing},
+		{name: "opted out", policy: optedOutPolicy, silver: silverMissing, messagesModel: true, wantUnchanged: true, wantSilver: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -167,64 +230,205 @@ func TestStartupSync(t *testing.T) {
 			ctx := t.Context()
 
 			// given
-			c := fake.NewClientBuilder().WithScheme(startupScheme()).WithObjects(startupObjects()...).Build()
+			c := startupClient()
 			r := startupReconciler(c)
-			tt.policy(ctx, g, r)
-			if tt.silverMissing {
-				g.Expect(c.Delete(ctx, testGuardrailPolicy(startupTenantNS, "silver"))).To(Succeed())
+			before := &unstructured.Unstructured{}
+			if tt.policy != nil {
+				tt.policy(ctx, g, r)
+				before = startupGatewayPolicy(ctx, g, c)
+			}
+			if tt.silver != nil {
+				r.Client = tt.silver(ctx, g, c)
 			}
 			if tt.messagesModel {
 				g.Expect(c.Create(ctx, externalModel())).To(Succeed())
 			}
-			before := startupGatewayPolicy(ctx, g, c)
 
 			// when
 			err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, logr.Discard())
 
 			// then
 			after := startupGatewayPolicy(ctx, g, c)
-			outcome, checked := goldRequest(t, after, apiKeyRequest(celTestModelPath))
+			outcome, checked := sendRequest(t, after, "gold", apiKeyRequest(celTestModelPath))
 			g.Expect(outcome.allowed).To(BeTrue(), outcome.body)
-			g.Expect(checked).To(BeTrue(), "the request is sent with the header of its check")
-			outcome, _ = goldRequest(t, after, xAPIKeyRequest(celTestModelPath))
+			g.Expect(checked).To(BeTrue(), "a request of the gold subscription is sent with its check")
+			outcome, _ = sendRequest(t, after, "silver", apiKeyRequest(celTestModelPath))
+			g.Expect(outcome.allowed).To(Equal(tt.wantSilver), "a request that selects the silver check")
+			if !tt.wantSilver {
+				g.Expect(outcome.deniedBy).To(Equal("guardrail-checks-known"))
+			}
+			outcome, _ = sendRequest(t, after, "gold", xAPIKeyRequest(celTestModelPath))
 			g.Expect(outcome.allowed).To(Equal(tt.wantXAPIKey), "x-api-key is accepted")
 			if tt.wantUnchanged {
 				g.Expect(after.GetResourceVersion()).To(Equal(before.GetResourceVersion()), "the policy was written")
 			}
-			if tt.wantErr {
-				g.Expect(err).To(HaveOccurred())
-			} else {
+			switch {
+			case tt.silver == nil:
 				g.Expect(err).NotTo(HaveOccurred())
+			case tt.policy != nil:
+				g.Expect(err).To(MatchError(errGuardrailsUnresolved))
 			}
 		})
 	}
+}
 
-	for _, silverMissing := range []bool{false, true} {
-		name := "first install"
-		if silverMissing {
-			name += ", a guardrail is missing"
-		}
-		t.Run(name, func(t *testing.T) {
+// Without the tenant neither the guardrails nor the rest of the policy can be rendered.
+func TestStartupSyncTenantUnreadable(t *testing.T) {
+	for _, installed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("policy exists %v", installed), func(t *testing.T) {
 			g := NewWithT(t)
 			ctx := t.Context()
 
 			// given
-			c := fake.NewClientBuilder().WithScheme(startupScheme()).WithObjects(startupObjects()...).Build()
-			if silverMissing {
-				g.Expect(c.Delete(ctx, testGuardrailPolicy(startupTenantNS, "silver"))).To(Succeed())
+			c := startupClient()
+			r := startupReconciler(c)
+			if installed {
+				currentPolicy(ctx, g, r)
 			}
+			g.Expect(c.Delete(ctx, &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{
+				Name: tenantreconcile.DefaultAITenantName, Namespace: tenantreconcile.DefaultAITenantNamespace,
+			}})).To(Succeed())
 
 			// when
-			_ = startupReconciler(c).syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, logr.Discard())
+			err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, logr.Discard())
 
-			// then a request without access is denied
-			policy := startupGatewayPolicy(ctx, g, c)
-			info := celTestSubscriptionInfo()
-			info["accessAllowed"] = false
-			outcome := newAuthorinoGateway(t, requiredMap(policy.Object, "spec"), maasAPIReplies{
-				validateEndpoint: celTestAPIKeyValidation("team"), selectEndpoint: info,
-			}).evaluate(t, apiKeyRequest(celTestModelPath))
-			g.Expect(outcome.allowed).To(BeFalse())
+			// then an existing policy stays, and a new one denies requests that need a check
+			if installed {
+				g.Expect(err).To(MatchError(errGuardrailsUnresolved))
+			}
+			outcome, checked := sendRequest(t, startupGatewayPolicy(ctx, g, c), "gold", apiKeyRequest(celTestModelPath))
+			g.Expect(outcome.allowed).To(Equal(installed))
+			g.Expect(checked).To(Equal(installed))
+		})
+	}
+}
+
+// A MaaSAuthPolicy pass can write the policy while the sync collects the guardrails.
+func TestStartupSyncDoesNotReplaceNewerPolicy(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+
+	// given a subscription that is added and rendered when the sync reads the first guardrail
+	c := startupClient()
+	currentPolicy(ctx, g, startupReconciler(c))
+	added := false
+	r := startupReconciler(interceptor.NewClient(c, interceptor.Funcs{Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*aigatewayv1alpha1.AIGuardrail); ok && !added {
+			added = true
+			for _, obj := range subscriptionObjects("bronze") {
+				g.Expect(c.Create(ctx, obj)).To(Succeed())
+			}
+			currentPolicy(ctx, g, startupReconciler(c))
+		}
+		return inner.Get(ctx, key, obj, opts...)
+	}}))
+
+	// when
+	_ = r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, logr.Discard())
+
+	// then
+	g.Expect(added).To(BeTrue())
+	policy := startupGatewayPolicy(ctx, g, c)
+	_, checked := sendRequest(t, policy, "bronze", apiKeyRequest(celTestModelPath))
+	g.Expect(checked).To(BeTrue(), "a request of the added subscription is sent with its check")
+}
+
+// ai-gateway-controller has to accept a guardrail again after every edit. Only its verdict, not the
+// time until then, may rewrite the policy.
+func TestGatewayPolicyWritesOnGuardrailChange(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+
+	// given
+	c := startupClient()
+	r := startupReconciler(c)
+	currentPolicy(ctx, g, r)
+	verdict := func(status metav1.ConditionStatus) func(*aigatewayv1alpha1.AIGuardrail) {
+		return func(silver *aigatewayv1alpha1.AIGuardrail) {
+			silver.Status.Conditions[0].Status = status
+			silver.Status.Conditions[0].ObservedGeneration = silver.Generation
+		}
+	}
+	edit := func(silver *aigatewayv1alpha1.AIGuardrail) { silver.Generation++ }
+
+	for _, step := range []struct {
+		name      string
+		change    func(*aigatewayv1alpha1.AIGuardrail)
+		wantWrite bool
+	}{
+		{name: "edited", change: edit},
+		{name: "accepted again", change: verdict(metav1.ConditionTrue)},
+		{name: "edited to a refused provider", change: edit},
+		{name: "refused", change: verdict(metav1.ConditionFalse), wantWrite: true},
+		{name: "still refused", change: func(*aigatewayv1alpha1.AIGuardrail) {}},
+		{name: "edited back", change: edit},
+		{name: "accepted", change: verdict(metav1.ConditionTrue), wantWrite: true},
+	} {
+		before := startupGatewayPolicy(ctx, g, c)
+
+		// when
+		updateSilver(ctx, g, c, step.change)
+		_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Namespace: startupTenantNS, Name: "access"}})
+
+		// then
+		after := startupGatewayPolicy(ctx, g, c)
+		written := after.GetResourceVersion() != before.GetResourceVersion()
+		g.Expect(written).To(Equal(step.wantWrite), "%s: the policy was written", step.name)
+		g.Expect(goldChecked(t, after)).To(BeTrue(), step.name)
+	}
+}
+
+// The next MaaSAuthPolicy grants access before the controller has written the policy again.
+func TestLastPolicyDeletionKeepsChecks(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+
+	// given
+	c := startupClient()
+	r := startupReconciler(c)
+	key := client.ObjectKey{Namespace: startupTenantNS, Name: "access"}
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	g.Expect(err).NotTo(HaveOccurred())
+	silverMissing(ctx, g, c)
+	g.Expect(c.Delete(ctx, newMaaSAuthPolicy(key.Name, key.Namespace, "team"))).To(Succeed())
+
+	// when
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+
+	// then
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(c.Get(ctx, key, &maasv1alpha1.MaaSAuthPolicy{}))).To(BeTrue())
+	after := startupGatewayPolicy(ctx, g, c)
+	g.Expect(goldChecked(t, after)).To(BeTrue())
+}
+
+// The tenant reconcile runs every 5 minutes and also replaces a policy that was deleted.
+func TestTenantReconcileCreatesPolicyWithChecks(t *testing.T) {
+	for _, broken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("guardrail missing %v", broken), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+
+			// given
+			c := startupClient()
+			if broken {
+				silverMissing(ctx, g, c)
+			}
+			tenants := &TenantReconciler{
+				Client: c, Scheme: c.Scheme(), GatewayName: startupGateway, GatewayNamespace: startupGatewayNS,
+				TenantNamespace: startupTenantNS, TenantNamespaceDiscoveryEnabled: true,
+			}
+			tenant := &maasv1alpha1.MaasTenantConfig{}
+			g.Expect(c.Get(ctx, client.ObjectKey{Namespace: startupTenantNS, Name: maasv1alpha1.MaasTenantConfigInstanceName}, tenant)).To(Succeed())
+
+			// when
+			err := tenants.ensureGatewayManagementAuth(ctx, logr.Discard(), tenant)
+
+			// then
+			if !broken {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			g.Expect(goldChecked(t, startupGatewayPolicy(ctx, g, c))).To(BeTrue())
 		})
 	}
 }
@@ -291,6 +495,27 @@ func TestStartupSyncAfterReconcileEnvtest(t *testing.T) {
 		}
 	}
 
+	// startController starts the controller again. Its sync waits for release.
+	startController := func(t *testing.T, wrap func(client.Client) client.Client, release <-chan struct{}) <-chan error {
+		t.Helper()
+		g := NewWithT(t)
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme: s, Metrics: metricsserver.Options{BindAddress: "0"},
+			Controller: config.Controller{SkipNameValidation: new(true)},
+		})
+		g.Expect(err).NotTo(HaveOccurred())
+		returned := make(chan error, 2)
+		g.Expect(startupReconciler(wrap(mgr.GetClient())).SetupWithManager(heldManager{Manager: mgr, release: release, returned: returned})).To(Succeed())
+		runCtx, stop := context.WithCancel(t.Context())
+		stopped := make(chan error, 1)
+		go func() { stopped <- mgr.Start(runCtx) }()
+		t.Cleanup(func() {
+			stop()
+			g.Eventually(stopped).WithTimeout(20 * time.Second).Should(Receive(BeNil()))
+		})
+		return returned
+	}
+
 	for _, tt := range []struct {
 		name          string
 		silverMissing bool
@@ -304,9 +529,7 @@ func TestStartupSyncAfterReconcileEnvtest(t *testing.T) {
 			ctx := t.Context()
 
 			// given an enforced policy with the checks
-			r := startupReconciler(c)
-			_, err := r.reconcileGatewayAuthPolicy(ctx, logr.Discard(), nil, false, startupTenantNS, "", startupGatewayNS, startupGateway)
-			g.Expect(err).NotTo(HaveOccurred())
+			currentPolicy(ctx, g, startupReconciler(c))
 			policy := startupGatewayPolicy(ctx, g, c)
 			policy.Object["status"] = newReadyGatewayAuthPolicy(startupGatewayNS, maasGatewayAuthPolicyName).Object["status"]
 			g.Expect(unstructured.SetNestedField(policy.Object, policy.GetGeneration(), "status", "observedGeneration")).To(Succeed())
@@ -316,33 +539,21 @@ func TestStartupSyncAfterReconcileEnvtest(t *testing.T) {
 			}
 
 			// when the controller restarts and its sync runs after the first pass
-			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-				Scheme: s, Metrics: metricsserver.Options{BindAddress: "0"},
-				Controller: config.Controller{SkipNameValidation: new(true)},
-			})
-			g.Expect(err).NotTo(HaveOccurred())
-			release, returned := make(chan struct{}), make(chan error, 2)
-			g.Expect(startupReconciler(mgr.GetClient()).SetupWithManager(heldManager{Manager: mgr, release: release, returned: returned})).To(Succeed())
-			runCtx, stop := context.WithCancel(ctx)
-			stopped := make(chan error, 1)
-			go func() { stopped <- mgr.Start(runCtx) }()
-			t.Cleanup(func() {
-				stop()
-				g.Eventually(stopped).WithTimeout(20 * time.Second).Should(Receive(BeNil()))
-			})
+			release := make(chan struct{})
+			returned := startController(t, func(c client.Client) client.Client { return c }, release)
 			g.Eventually(func(g Gomega) {
 				access := &maasv1alpha1.MaaSAuthPolicy{}
 				g.Expect(c.Get(ctx, client.ObjectKey{Namespace: startupTenantNS, Name: "access"}, access)).To(Succeed())
 				g.Expect(access.Status.Phase).To(Equal(tt.wantPhase))
 			}).WithTimeout(20 * time.Second).WithPolling(50 * time.Millisecond).Should(Succeed())
+			before := startupGatewayPolicy(ctx, g, c)
 			close(release)
 			g.Eventually(returned).WithTimeout(20 * time.Second).Should(Receive())
 
-			// then the policy was not written and the check still runs
+			// then the sync did not write the policy and the check still runs
 			after := startupGatewayPolicy(ctx, g, c)
-			_, checked := goldRequest(t, after, apiKeyRequest(celTestModelPath))
-			g.Expect(checked).To(BeTrue(), "the request is sent with the header of its check")
-			g.Expect(after.GetGeneration()).To(Equal(policy.GetGeneration()), "the policy was written")
+			g.Expect(goldChecked(t, after)).To(BeTrue(), "a request of the gold subscription is sent with its check")
+			g.Expect(after.GetGeneration()).To(Equal(before.GetGeneration()), "the policy was written")
 		})
 	}
 }

@@ -18,6 +18,7 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -82,7 +83,9 @@ func guardrailResolutionStateFor(policy *aigatewayv1alpha1.AIGuardrail) guardrai
 
 // guardrailHeaders returns every check that may be selected for a tenant.
 // It uses the same composition path as subscription selection so a rendered
-// AuthPolicy cannot advertise checks that maas-api would reject.
+// AuthPolicy cannot advertise checks that maas-api would reject. The checks
+// that resolve are returned together with the error for those that don't. The
+// result is nil on an error when the tenant itself can't be read.
 func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantNamespace string) ([]guardrailHeader, error) {
 	tenantConfig := &maasv1alpha1.MaasTenantConfig{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: tenantNamespace, Name: maasv1alpha1.MaasTenantConfigInstanceName}, tenantConfig); err != nil {
@@ -115,6 +118,7 @@ func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantN
 
 	resolver := aiguardrail.NewAttachmentResolver(&clientPolicyReader{client: r.Client})
 	headers := map[string]guardrailHeader{}
+	var unresolved []error
 	for i := range subscriptions.Items {
 		subscription := &subscriptions.Items[i]
 		for _, entry := range subscription.Spec.ModelRefs {
@@ -145,7 +149,8 @@ func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantN
 				model.Name,
 			)
 			if err != nil {
-				return nil, fmt.Errorf("compose guardrails for subscription %s/%s and model %s/%s: %w", subscription.Namespace, subscription.Name, model.Namespace, model.Name, err)
+				unresolved = append(unresolved, fmt.Errorf("compose guardrails for subscription %s/%s and model %s/%s: %w", subscription.Namespace, subscription.Name, model.Namespace, model.Name, err))
+				continue
 			}
 
 			for _, selected := range plan.Checks {
@@ -163,7 +168,14 @@ func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantN
 		result = append(result, header)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
-	return result, nil
+	return result, errors.Join(unresolved...)
+}
+
+// guardrailStateUnknown reports whether err says nothing about the guardrail itself: a failed
+// read, or an edit that ai-gateway-controller has not checked yet.
+func guardrailStateUnknown(err error) bool {
+	return errors.Is(err, aiguardrail.ErrReadFailure) || errors.Is(err, aiguardrail.ErrStaleGeneration) ||
+		errors.Is(err, maasguardrail.ErrPolicySnapshotConflict)
 }
 
 func (r *MaaSAuthPolicyReconciler) isDefaultTenantNamespace(namespace string) bool {

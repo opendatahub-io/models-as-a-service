@@ -2116,29 +2116,52 @@ func (r *MaaSAuthPolicyReconciler) defaultGatewayPolicyOwnedElsewhere(namespace,
 		gatewayNamespace == r.GatewayNamespace && gatewayName == r.GatewayName
 }
 
+// errGuardrailsUnresolved marks guardrails that couldn't be resolved. maas-api refuses requests that
+// need them, and the gateway AuthPolicy denies a selected check that it doesn't know.
+var errGuardrailsUnresolved = errors.New("guardrails can't be resolved")
+
 // reconcileGatewayAuthPolicy creates or updates the singleton Gateway-level AuthPolicy in
 // the gateway namespace. All MaaSAuthPolicy reconciliations converge on this one resource.
 // It writes nothing and returns true when another tenant has claimed the Gateway.
+//
+// A guardrail that is missing or refused costs only the subscriptions that select it: the others
+// keep their checks, and errGuardrailsUnresolved is returned after the write.
 func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicy(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool, tenantNamespace, tenantID, gatewayNamespace, gatewayName string,
 ) (claimedByOther bool, err error) {
-	headers, err := r.guardrailHeaders(ctx, tenantNamespace)
-	if err != nil {
-		return false, err
-	}
-	return r.reconcileGatewayAuthPolicyWithHeaders(
-		ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName, headers,
+	var unresolved error
+	claimedByOther, err = r.reconcileGatewayAuthPolicyWithHeaders(
+		ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName,
+		func(current map[string]any) ([]guardrailHeader, error) {
+			headers, err := r.guardrailHeaders(ctx, tenantNamespace)
+			if err == nil {
+				return headers, nil
+			}
+			unresolved = fmt.Errorf("%w: %w", errGuardrailsUnresolved, err)
+			// Not being able to read them must not remove checks. Without the tenant the rest of the
+			// policy can't be rendered either.
+			if current != nil && (headers == nil || guardrailStateUnknown(err) && basePolicyHasStaleGuardrailFields(current)) {
+				return nil, unresolved
+			}
+			// Not nil, so that the policy denies a request that selects a check it doesn't know.
+			return append([]guardrailHeader{}, headers...), nil
+		},
 	)
+	if err == nil {
+		err = unresolved
+	}
+	return claimedByOther, err
 }
 
 // reconcileGatewayAuthPolicyWithHeaders creates or updates the singleton Gateway-level
-// AuthPolicy using an already resolved guardrail catalog. Callers that establish the base
-// default-deny policy pass no headers and do not depend on guardrail resolution.
+// AuthPolicy with the guardrails that catalog returns. A nil catalog renders none. catalog gets
+// the current spec, nil without a policy, and runs after that was read: a write in between then
+// ends in a conflict instead of being replaced with older guardrails.
 func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool,
-	tenantNamespace, tenantID, gatewayNamespace, gatewayName string, guardrailHeaders []guardrailHeader,
+	tenantNamespace, tenantID, gatewayNamespace, gatewayName string, catalog func(current map[string]any) ([]guardrailHeader, error),
 ) (claimedByOther bool, err error) {
 	log.Info("reconcileGatewayAuthPolicy entered", "gatewayNamespace", gatewayNamespace, "gatewayName", gatewayName, "tenantID", tenantID, "xAPIKeyEnabled", xAPIKeyEnabled)
 
@@ -2155,14 +2178,6 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 		subscriptionNamespace = "models-as-a-service"
 	}
 
-	spec := r.buildGatewayAuthPolicySpec(oidc, xAPIKeyEnabled, tenantID, tenantName, gatewayNamespace, gatewayName, guardrailHeaders)
-	subscriptionHeaders, headerErr := r.subscriptionHeaderNames(ctx, subscriptionNamespace)
-	if headerErr != nil {
-		return false, headerErr
-	}
-	if applyErr := applySubscriptionHeaders(spec, subscriptionHeaders); applyErr != nil {
-		return false, applyErr
-	}
 	authPolicyName := r.gatewayAuthPolicyName(gatewayNamespace, gatewayName)
 	isTenantGateway := gatewayNamespace != r.GatewayNamespace || gatewayName != r.GatewayName
 
@@ -2232,6 +2247,25 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 		}
 	}
 
+	var currentSpec map[string]any
+	if existingFound {
+		currentSpec, _, _ = unstructured.NestedMap(existing.Object, "spec")
+	}
+	var guardrailHeaders []guardrailHeader
+	if catalog != nil {
+		if guardrailHeaders, err = catalog(currentSpec); err != nil {
+			return false, err
+		}
+	}
+	spec := r.buildGatewayAuthPolicySpec(oidc, xAPIKeyEnabled, tenantID, tenantName, gatewayNamespace, gatewayName, guardrailHeaders)
+	subscriptionHeaders, headerErr := r.subscriptionHeaderNames(ctx, subscriptionNamespace)
+	if headerErr != nil {
+		return false, headerErr
+	}
+	if applyErr := applySubscriptionHeaders(spec, subscriptionHeaders); applyErr != nil {
+		return false, applyErr
+	}
+
 	if !existingFound {
 		if gateway != nil {
 			setGatewayOwnerReference(gateway, gwPolicy)
@@ -2254,7 +2288,6 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 		return false, nil
 	}
 
-	currentSpec, _, _ := unstructured.NestedMap(existing.Object, "spec")
 	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) &&
 		(guardrailHeaders != nil || !basePolicyHasStaleGuardrailFields(currentSpec)) &&
 		!basePolicyHasStaleSubscriptionHeaderFields(currentSpec, subscriptionHeaders) {
@@ -2542,8 +2575,18 @@ func (r *MaaSAuthPolicyReconciler) handleDeletion(ctx context.Context, log logr.
 		} else {
 			oidc := r.fetchOIDCConfig(ctx, log, policy.Namespace)
 			xAPIKeyEnabled := r.discoverXAPIKeyNeeded(ctx, log)
+			// The next MaaSAuthPolicy needs the guardrail rules at once. A guardrail that can't be resolved
+			// must not block the deletion, requests that need it are denied.
+			catalog := func(map[string]any) ([]guardrailHeader, error) {
+				headers, err := r.guardrailHeaders(ctx, policy.Namespace)
+				if err != nil {
+					log.Error(err, "failed to resolve all guardrails")
+					headers = append([]guardrailHeader{}, headers...)
+				}
+				return headers, nil
+			}
 			if _, err := r.reconcileGatewayAuthPolicyWithHeaders(
-				ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName, nil,
+				ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName, catalog,
 			); err != nil && !nothingToReset(err) {
 				log.Error(err, "failed to reset gateway auth to base version")
 				return ctrl.Result{}, err
@@ -2596,12 +2639,12 @@ func (r *MaaSAuthPolicyReconciler) finishPolicyDeletion(ctx context.Context, pol
 // also removes legacy gateway-default-auth left over from pre-#912 clusters.
 //
 // Bootstrap does not depend on guardrail resolution: a cluster whose guardrail
-// catalog cannot be resolved yet must still receive the empty default-deny
-// policy. Updates go through the full reconcile path (guardrail and
-// subscription headers included) so this ensure computes the same desired state
-// as MaaSAuthPolicy-driven reconciliations and cannot strip fields they wrote.
-// When the policy exists and guardrail resolution fails closed, the error is
-// returned so the caller requeues instead of updating with partial inputs.
+// catalog cannot be resolved yet must still receive the default-deny policy,
+// which then denies requests that need an unresolved guardrail. Updates go
+// through the full reconcile path (guardrail and subscription headers included)
+// so this ensure computes the same desired state as MaaSAuthPolicy-driven
+// reconciliations and cannot strip fields they wrote. When the policy exists,
+// an unresolved guardrail is returned as an error so the caller requeues.
 func (r *MaaSAuthPolicyReconciler) ensureGatewayAuthPolicy(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool, tenantNamespace, tenantID, gatewayNamespace, gatewayName string,
@@ -2654,9 +2697,11 @@ func (r *MaaSAuthPolicyReconciler) ensureGatewayAuthPolicy(
 		}
 		claimedByOther, err = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName)
 	} else {
-		claimedByOther, err = r.reconcileGatewayAuthPolicyWithHeaders(
-			ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName, nil,
-		)
+		claimedByOther, err = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName)
+		if errors.Is(err, errGuardrailsUnresolved) {
+			log.Error(err, "created the gateway AuthPolicy, requests that need an unresolved guardrail are denied")
+			err = nil
+		}
 	}
 	if claimedByOther {
 		return errGatewayClaimedByOther
