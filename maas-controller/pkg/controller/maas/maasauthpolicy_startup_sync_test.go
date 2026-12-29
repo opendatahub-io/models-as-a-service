@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -433,6 +435,39 @@ func TestTenantReconcileCreatesPolicyWithChecks(t *testing.T) {
 	}
 }
 
+// The default tenant has its own Gateway here, so only the queued sync writes the default one.
+func TestFallbackNamespaceQueuesDefaultGatewaySync(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+
+	// given
+	c := startupClient()
+	tenant := &maasv1alpha1.AITenant{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: tenantreconcile.DefaultAITenantNamespace, Name: tenantreconcile.DefaultAITenantName}, tenant)).To(Succeed())
+	tenant.Status.GatewayRef.Name = "own-gateway"
+	g.Expect(c.Update(ctx, tenant)).To(Succeed())
+	const fallback = "unmanaged-tenant"
+	for _, obj := range []client.Object{
+		newDiscoveredTenantNamespace(fallback, "unmanaged"),
+		&maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: fallback}},
+		newMaaSAuthPolicy("fallback", fallback, "team", maasv1alpha1.ModelRef{Name: "gold", Namespace: "llm"}),
+	} {
+		g.Expect(c.Create(ctx, obj)).To(Succeed())
+	}
+	r := startupReconciler(c)
+	r.ippGatewaySyncQueue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[struct{}]())
+	t.Cleanup(r.ippGatewaySyncQueue.ShutDown)
+
+	// when
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Namespace: fallback, Name: "fallback"}})
+
+	// then
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Eventually(r.ippGatewaySyncQueue.Len).Should(Equal(1))
+	g.Expect(r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, logr.Discard())).To(Succeed())
+	g.Expect(goldChecked(t, startupGatewayPolicy(ctx, g, c))).To(BeTrue())
+}
+
 // heldManager starts plain runnables, such as the startup sync, only after release.
 type heldManager struct {
 	manager.Manager
@@ -456,6 +491,20 @@ func (m heldManager) Add(r manager.Runnable) error {
 		m.returned <- err
 		return err
 	}))
+}
+
+// conflictOnce fails the first update of a gateway policy.
+type conflictOnce struct {
+	client.Client
+
+	failed atomic.Bool
+}
+
+func (c *conflictOnce) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if obj.GetObjectKind().GroupVersionKind().Kind == "AuthPolicy" && !c.failed.Swap(true) {
+		return apierrors.NewConflict(schema.GroupResource{Group: "kuadrant.io", Resource: "authpolicies"}, obj.GetName(), errors.New("changed in the meantime"))
+	}
+	return c.Client.Update(ctx, obj, opts...)
 }
 
 // The startup sync and the MaaSAuthPolicy passes start together. Here the sync runs last. A write
@@ -515,6 +564,28 @@ func TestStartupSyncAfterReconcileEnvtest(t *testing.T) {
 		})
 		return returned
 	}
+
+	t.Run("the first write of the sync fails", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+
+		// given a policy without checks and no MaaSAuthPolicy that would repair it
+		access := newMaaSAuthPolicy("access", startupTenantNS, "team", maasv1alpha1.ModelRef{Name: "gold", Namespace: "llm"})
+		g.Expect(c.Delete(ctx, access.DeepCopy())).To(Succeed())
+		t.Cleanup(func() { g.Expect(c.Create(context.WithoutCancel(ctx), access)).To(Succeed()) })
+		policyWithoutChecks(ctx, g, startupReconciler(c))
+		before := startupGatewayPolicy(ctx, g, c).GetGeneration()
+
+		// when
+		release := make(chan struct{})
+		close(release)
+		returned := startController(t, func(c client.Client) client.Client { return &conflictOnce{Client: c} }, release)
+
+		// then
+		g.Eventually(returned).WithTimeout(20 * time.Second).Should(Receive())
+		g.Eventually(func() int64 { return startupGatewayPolicy(ctx, g, c).GetGeneration() }).WithTimeout(10 * time.Second).Should(BeNumerically(">", before))
+		g.Expect(goldChecked(t, startupGatewayPolicy(ctx, g, c))).To(BeTrue())
+	})
 
 	for _, tt := range []struct {
 		name          string

@@ -108,8 +108,9 @@ type MaaSAuthPolicyReconciler struct {
 	// Defaults to 1 if not set.
 	MaxConcurrentReconciles int
 
-	// ippGatewaySyncQueue runs the default-gateway x-api-key sync queued by IPP
-	// ExternalModel events, retrying it with backoff on failure.
+	// ippGatewaySyncQueue runs the default-gateway sync queued by IPP ExternalModel events, by a
+	// failed startup sync and by namespaces that use the default gateway but don't write its policy.
+	// It retries with backoff on failure.
 	ippGatewaySyncQueue workqueue.TypedRateLimitingInterface[struct{}]
 
 	// enqueueGuardrailPolicy is connected before controller workers start.
@@ -837,6 +838,8 @@ func (r *MaaSAuthPolicyReconciler) reconcileAccess(ctx context.Context, log logr
 			"defaultTenantNamespace", r.TenantNamespace,
 			"gatewayNamespace", gatewayNs,
 			"gatewayName", gatewayName)
+		// The default tenant's own reconciles don't write this policy when it has its own Gateway.
+		r.queueDefaultGatewayXAPIKeySync()
 	} else {
 		var reconcileErr error
 		writeRefused, reconcileErr = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName)
@@ -3231,7 +3234,8 @@ func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		startLog := ctrl.Log.WithName("maas-authpolicy-controller").WithValues("phase", "startup")
 		if err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, startLog); err != nil {
-			startLog.Error(err, "failed to sync default gateway AuthPolicy on startup (non-fatal)")
+			startLog.Error(err, "failed to sync default gateway AuthPolicy on startup, will retry")
+			r.queueDefaultGatewayXAPIKeySync()
 		}
 		return nil
 	})); err != nil {
