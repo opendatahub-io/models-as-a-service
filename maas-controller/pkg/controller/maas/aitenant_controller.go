@@ -150,6 +150,16 @@ type AITenantReconciler struct {
 // Reconcile drives AITenant bootstrap lifecycle.
 func (r *AITenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	ctx = oteljson.IntoContext(ctx)
+	result, err := r.reconcileTenant(ctx, req)
+	// This comes last and on its own. Admission can reject the annotation of an
+	// existing tenant for good, which must be retried but not hold back the rest.
+	if modeErr := r.recordExistingTenantIdentityMode(ctx, req.NamespacedName); modeErr != nil {
+		return ctrl.Result{}, errors.Join(err, modeErr)
+	}
+	return result, err
+}
+
+func (r *AITenantReconciler) reconcileTenant(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var aitenant maasv1alpha1.AITenant
 	if err := r.Get(ctx, req.NamespacedName, &aitenant); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -193,18 +203,19 @@ func (r *AITenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	tenantNamespace := r.tenantNamespaceName(&aitenant)
-	aitenant.Status.TenantNamespace = tenantNamespace
-
 	if after, err := r.migrateLegacyTenantPlatformContext(ctx, &aitenant, tenantNamespace); err != nil {
 		setPhase("Failed", "LegacyTenantMigrationFailed", err.Error())
-		if statusErr := r.updateAITenantStatus(ctx, &aitenant, statusSnapshot); statusErr != nil {
-			return ctrl.Result{}, statusErr
-		}
-		return ctrl.Result{RequeueAfter: after}, nil
+		return r.requeueWithStatus(ctx, &aitenant, statusSnapshot, after)
 	} else if after > 0 {
-		return ctrl.Result{RequeueAfter: after}, nil
+		// The legacy Tenant can be gone by the next pass. The namespace in the status
+		// then still shows that the tenant existed before.
+		return r.requeueWithStatus(ctx, &aitenant, statusSnapshot, after)
 	}
 
+	if err := r.recordNewTenantIdentityMode(ctx, req.NamespacedName); err != nil {
+		return ctrl.Result{}, err
+	}
+	aitenant.Status.TenantNamespace = tenantNamespace
 	gatewayRef := r.gatewayRefFor(&aitenant)
 	setAITenantGatewayRef(&aitenant, gatewayRef)
 	if err := r.updateAITenantStatus(ctx, &aitenant, statusSnapshot); err != nil {
@@ -874,6 +885,14 @@ func (r *AITenantReconciler) enqueueAITenantForGateway(ctx context.Context, obj 
 	return requests
 }
 
+// requeueWithStatus writes the status and ends the pass, with the next one after the delay.
+func (r *AITenantReconciler) requeueWithStatus(ctx context.Context, aitenant *maasv1alpha1.AITenant, statusSnapshot *maasv1alpha1.AITenantStatus, after time.Duration) (ctrl.Result, error) {
+	if err := r.updateAITenantStatus(ctx, aitenant, statusSnapshot); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: after}, nil
+}
+
 // migrateLegacyTenantPlatformContext returns the delay before the next pass.
 // Retry failed reads and patches because neither the legacy Tenant nor the
 // Gateway claim blocking a migration patch is watched by this controller.
@@ -886,6 +905,9 @@ func (r *AITenantReconciler) migrateLegacyTenantPlatformContext(ctx context.Cont
 		}
 		return 30 * time.Second, err
 	}
+	// Also when the migration fails: it shows that the tenant existed before, even if
+	// the legacy Tenant is deleted later (see recordExistingTenantIdentityMode).
+	aitenant.Status.TenantNamespace = tenantNamespace
 
 	base := aitenant.DeepCopy()
 	if aitenant.Spec.OIDC == nil && legacy.Spec.ExternalOIDC != nil {
@@ -912,6 +934,8 @@ func (r *AITenantReconciler) migrateLegacyTenantPlatformContext(ctx context.Cont
 	if err := r.Patch(ctx, aitenant, client.MergeFrom(base)); err != nil {
 		return 30 * time.Second, fmt.Errorf("patch AITenant with legacy Tenant platform context: %w", err)
 	}
+	// The reply to the patch has the stored status.
+	aitenant.Status.TenantNamespace = tenantNamespace
 	return time.Second, nil
 }
 

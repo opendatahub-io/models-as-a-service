@@ -390,7 +390,7 @@ paths:
                                     properties:
                                         username:
                                             type: string
-                                            description: Filter by username. Cross-user searches require platform-admin or delegated subscription-admin authorization.
+                                            description: Filter by username, as in the `username` field of the keys. Cross-user searches require platform-admin or delegated subscription-admin authorization.
                                         subscription:
                                             type: string
                                             description: Subscription name or namespace/name alias. Delegated administrators must administer this subscription.
@@ -404,6 +404,13 @@ paths:
                                             type: boolean
                                             description: Include ephemeral keys in results. Defaults to false.
                                             default: false
+                                        identityFormat:
+                                            type: string
+                                            enum: [name, sub]
+                                            description: |
+                                                Filter by what `username` holds. `sub` selects keys owned by the `sub` claim
+                                                of an external OIDC user. `name` selects keys owned by a login name or a
+                                                Kubernetes user name.
                                 sort:
                                     type: object
                                     properties:
@@ -1332,7 +1339,17 @@ components:
                     description: Optional description providing context about the key's purpose
                 username:
                     type: string
-                    description: Username that owns this API key
+                    description: |
+                        User that owns this API key. For an external OIDC user this is the `sub` claim or
+                        the login name, depending on the tenant.
+                displayName:
+                    type: string
+                    description: Name of the user at creation time, for display only. Omitted when unknown.
+                issuer:
+                    type: string
+                    description: |
+                        Identity provider of the user at creation time. Set only when `username` is the
+                        `sub` claim of an external OIDC user, who owns the key with a token of this issuer.
                 subscription:
                     type: string
                     description: MaaSSubscription name bound to this key at creation time

@@ -57,6 +57,7 @@ LABEL_TENANT_INSTANCE = "maas.opendatahub.io/tenant-instance"
 ANNOTATION_AITENANT_NAME = "maas.opendatahub.io/aitenant-name"
 ANNOTATION_AITENANT_NAMESPACE = "maas.opendatahub.io/aitenant-namespace"
 ANNOTATION_PAYLOAD_PROCESSING_TYPE = "maas.opendatahub.io/payload-processing-type"
+ANNOTATION_USE_OIDC_SUB = "maas.opendatahub.io/use-oidc-sub"
 PAYLOAD_PROCESSING_TYPE_PRAXIS = "praxis"
 PAYLOAD_PROCESSING_TYPE_IPP = "ipp"
 
@@ -1358,6 +1359,16 @@ def get_cr_annotation(kind: str, name: str, namespace: str, key: str) -> str:
         return ""
     annotations = obj.get("metadata", {}).get("annotations") or {}
     return annotations.get(key, "") or ""
+
+
+def oidc_username_claim(aitenant_name: str = DEFAULT_AITENANT_NAME) -> str:
+    """Return the token claim that identifies OIDC users of an AITenant.
+
+    New tenants use `sub`. Tenants that existed before that default, or replaced a
+    legacy Tenant, have the annotation set to "false" and use the login name.
+    """
+    annotation = get_cr_annotation(AITENANT_KIND, aitenant_name, AITENANT_NAMESPACE, ANNOTATION_USE_OIDC_SUB)
+    return "preferred_username" if annotation == "false" else "sub"
 
 
 def parse_annotation_list(value: str) -> list[str]:

@@ -127,6 +127,50 @@ OIDC groups without organization claims and OpenShift groups also keep the allow
 MaaS still reserves names that start with a canonical lowercase UUID and `/`.
 MaaS uses the same allowlist for every authenticated group, so every group that can authenticate can also mint an API key.
 
+### User identity
+
+MaaS identifies an external OIDC user by one claim of the token. API keys, `users` lists in `MaaSSubscription` and `MaaSAuthPolicy`, Kubernetes RBAC checks, per-user rate limits and usage data all use its value. Which claim it is depends on the tenant:
+
+| Tenant | Claim |
+|--------|-------|
+| `AITenant` created on RHOAI 3.6.1 or later | `sub` |
+| `AITenant` that existed before the upgrade to RHOAI 3.6.1, or replaces a legacy `Tenant` | `preferred_username`, or `sub` when the token has none. After RHOAI 3.5.7, the claim it used there |
+| Legacy `Tenant` without an `AITenant` | `preferred_username`, or `sub` when the token has none |
+
+Prefer `sub`. It is unique at the identity provider and does not change.
+
+A tenant that uses `sub` needs the claim in the access token. MaaS refuses tokens without it. Keycloak 25 and later add it through the client scope `basic`, which must be assigned to the client.
+
+On upgrade, the controller sets the annotation `maas.opendatahub.io/use-oidc-sub: "false"` on every existing `AITenant`, so nothing changes for its users. It does this once and records it in the `OIDCIdentityModeDefaulted` condition. If the annotation is refused, for example by an admission policy, the tenant keeps the login name and has an `OIDCIdentityModeNotRecorded` event.
+
+- Tenants that have the condition from RHOAI 3.5.7 keep the claim they use there. RHOAI 3.6.0 starts on their database only after a manual repair. Keys created there, and until the rollout of the next release has finished, are owned by the login name.
+- An `AITenant` that is deleted and created again counts as new. One whose `MaasTenantConfig` is created before it or together with it counts as existing.
+- For a new tenant, the choice is only in the status, which backup tools such as Velero do not restore by default. Set the annotation to `"true"` on a tenant that uses `sub` before you back it up.
+
+Before you switch a tenant to `sub`, check that its access tokens have the claim. This must not print `null`:
+
+```bash
+echo "$TOKEN" | jq -rR 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | .sub'
+```
+
+Then remove the annotation:
+
+```bash
+kubectl annotate aitenant <name> -n ai-tenants maas.opendatahub.io/use-oidc-sub-
+```
+
+Set it to `"false"` to go back to the login name. If you keep the `AITenant` in Git, keep the annotation there too: a tool that replaces the object would remove it and switch the tenant.
+
+Existing API keys are not changed by a switch:
+
+- They keep working, and keep the owner they were created with.
+- Their owners can no longer list or revoke them. A user owns the keys that were created with the same kind of identity: a login name, or a `sub` together with its issuer. They can create new keys. An administrator can still find the old keys with the `username` filter, or with `identityFormat` in `POST /v1/api-keys/search` (`name` for login names, `sub` for subjects), and revoke them.
+- The same applies to keys that were created on RHOAI 3.6.0 in a tenant that uses `sub` on a later release.
+- Add the `sub` values to `users` lists and RoleBindings before you switch. Keep the login names in `users` lists while old keys are in use. Entries for groups need no change.
+- New keys start with new per-user rate-limit counters, and appear under the new name in usage data.
+
+A key also stores the display name of its user and, when it is owned by a `sub`, the issuer of the token. They are returned as `displayName` and `issuer`. The display name is for information only. The issuer is part of the owner of the key: the same `sub` of another issuer does not own it.
+
 ## Authentication evaluation order
 
 The gateway-level `maas-gateway-auth` AuthPolicy evaluates authenticators in priority order. A request succeeds when **any** matching authenticator validates the token:

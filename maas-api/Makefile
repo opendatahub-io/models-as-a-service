@@ -87,8 +87,12 @@ test-groupname-sync:
 test-ready-reasons-sync:
 	go test -race -count=1 -run '^TestReadyReasonsInSync$$' ./internal/subscription/
 
+.PHONY: test-identity-mode-sync
+test-identity-mode-sync:
+	go test -race -count=1 -run '^TestUsesOIDCSubjectInSync$$' ./internal/tenant/
+
 .PHONY: test
-test: test-groupname-sync test-ready-reasons-sync ## Run Go tests
+test: test-groupname-sync test-ready-reasons-sync test-identity-mode-sync ## Run Go tests
 	@echo "Running tests in..."
 	go test -v $(TEST_FLAGS) $(PKGS)
 	@go tool cover -html=coverage.out -o coverage.html

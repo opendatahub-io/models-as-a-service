@@ -597,6 +597,10 @@ var allowedCELRegex = []string{
 	// Request IDs are high-frequency and must use one bounded pattern across
 	// gateway authorization, callback forwarding, and maas-api normalization.
 	`request.headers["x-request-id"].split(",")[0].matches('` + safeRequestIDPattern + `')`,
+	// Not on model routes, and at most twice for a token request. CEL has no other
+	// way to find a control character.
+	`auth.identity.name.matches('` + displayNamePattern + `')`,
+	`auth.identity.preferred_username.matches('` + displayNamePattern + `')`,
 }
 
 // assertOnlyAllowedRegexCEL fails for any matches() call outside allowedCELRegex.

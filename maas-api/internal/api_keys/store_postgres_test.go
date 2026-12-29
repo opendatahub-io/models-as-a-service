@@ -40,7 +40,7 @@ func TestPostgresStore_LabelsRoundTrip(t *testing.T) {
 	keyID := uuid.New().String()
 	err := store.AddKey(ctx, "alice", keyID, "hash123",
 		"test-key", "test description", []string{"group1"},
-		"subscription1", "test-tenant", nil, false, labels)
+		"subscription1", "test-tenant", nil, false, labels, api_keys.KeyOrigin{})
 	require.NoError(t, err)
 
 	// Retrieve and verify labels
@@ -69,11 +69,11 @@ func TestPostgresStore_SearchByLabels(t *testing.T) {
 	labels3 := map[string]string{"cost_center": "CC-001"}
 
 	require.NoError(t, store.AddKey(ctx, "alice", uuid.New().String(), "hash1",
-		"key1", "", []string{}, "sub1", "test-tenant", nil, false, labels1))
+		"key1", "", []string{}, "sub1", "test-tenant", nil, false, labels1, api_keys.KeyOrigin{}))
 	require.NoError(t, store.AddKey(ctx, "alice", uuid.New().String(), "hash2",
-		"key2", "", []string{}, "sub1", "test-tenant", nil, false, labels2))
+		"key2", "", []string{}, "sub1", "test-tenant", nil, false, labels2, api_keys.KeyOrigin{}))
 	require.NoError(t, store.AddKey(ctx, "alice", uuid.New().String(), "hash3",
-		"key3", "", []string{}, "sub1", "test-tenant", nil, false, labels3))
+		"key3", "", []string{}, "sub1", "test-tenant", nil, false, labels3, api_keys.KeyOrigin{}))
 
 	// Search by exact match
 	result, err := store.Search(ctx, "alice", "test-tenant",
@@ -96,6 +96,125 @@ func TestPostgresStore_SearchByLabels(t *testing.T) {
 	assert.Equal(t, "prod", result.Keys[0].Labels["env"])
 }
 
+// TestPostgresStore_KeyOrigin tests storing the origin of a key and filtering by it.
+func TestPostgresStore_KeyOrigin(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
+	}
+
+	ctx := t.Context()
+	store := setupTestPostgresStore(t)
+	defer store.Close()
+
+	user := "origin-" + uuid.New().String()
+	origins := map[string]api_keys.KeyOrigin{
+		"sub":  {DisplayName: "Alice Łąka", Issuer: "https://keycloak.example.com/realms/test"},
+		"name": {DisplayName: "Alice Łąka"},
+	}
+	for format, origin := range origins {
+		require.NoError(t, store.AddKey(ctx, user, uuid.New().String(), uuid.New().String(),
+			format, "", []string{"group1"}, "subscription1", "test-tenant", nil, false, nil, origin))
+	}
+
+	for format, origin := range origins {
+		result, err := store.Search(ctx, user, "test-tenant",
+			&api_keys.SearchFilters{IdentityFormat: &format},
+			&api_keys.SortParams{By: "created_at", Order: "desc"},
+			&api_keys.PaginationParams{Limit: 10, Offset: 0})
+		require.NoError(t, err)
+		require.Len(t, result.Keys, 1)
+		found := result.Keys[0]
+		assert.Equal(t, format, found.Name)
+		assert.Equal(t, origin, api_keys.KeyOrigin{DisplayName: found.DisplayName, Issuer: found.Issuer})
+
+		key, err := store.Get(ctx, found.ID)
+		require.NoError(t, err)
+		assert.Equal(t, origin, api_keys.KeyOrigin{DisplayName: key.DisplayName, Issuer: key.Issuer})
+	}
+}
+
+// TestPostgresStore_Owner checks the query form of Owner.Owns in a search and in a bulk
+// revoke, with owners that share a user name.
+func TestPostgresStore_Owner(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
+	}
+
+	ctx := t.Context()
+	store := setupTestPostgresStore(t)
+	defer store.Close()
+
+	// given two keys each of a login name, of two subjects with the same text, and of another user
+	const issuer, otherIssuer = "https://issuer.example.com/realms/a", "https://issuer.example.com/realms/b"
+	name := "owner-" + uuid.New().String()
+	owners := []api_keys.Owner{
+		{Username: name},
+		{Username: name, Issuer: issuer},
+		{Username: name, Issuer: otherIssuer},
+		{Username: name + "-other", Issuer: issuer},
+	}
+	keyOwners := map[string]api_keys.Owner{}
+	for _, owner := range owners {
+		for range 2 {
+			id := uuid.New().String()
+			require.NoError(t, store.AddKey(ctx, owner.Username, id, uuid.New().String(), "key", "", []string{"group1"},
+				"subscription1", "test-tenant", nil, false, nil, api_keys.KeyOrigin{Issuer: owner.Issuer}))
+			keyOwners[id] = owner
+		}
+	}
+	search := func(owner api_keys.Owner, limit int) *api_keys.PaginatedResult {
+		result, err := store.Search(ctx, owner.Username, "test-tenant", &api_keys.SearchFilters{Owner: &owner},
+			&api_keys.SortParams{By: "created_at", Order: "desc"}, &api_keys.PaginationParams{Limit: limit})
+		require.NoError(t, err)
+		return result
+	}
+
+	for _, owner := range owners {
+		// when
+		found := search(owner, 2)
+		firstPage := search(owner, 1)
+		count, err := store.BulkRevokeOwned(ctx, owner, "test-tenant", true)
+
+		// then the query covers the keys of the owner, and the pages count no other
+		require.NoError(t, err)
+		require.Len(t, found.Keys, 2)
+		for _, key := range found.Keys {
+			assert.Equal(t, owner, keyOwners[key.ID])
+			assert.True(t, owner.Owns(&key))
+		}
+		assert.False(t, found.HasMore)
+		assert.Len(t, firstPage.Keys, 1)
+		assert.True(t, firstPage.HasMore)
+		assert.Equal(t, 2, count)
+	}
+
+	// when one of the owners revokes their keys
+	subject := owners[1]
+	count, err := store.BulkRevokeOwned(ctx, subject, "test-tenant", false)
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, 2, count)
+	for id, owner := range keyOwners {
+		key, err := store.Get(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, owner == subject, key.Status == api_keys.StatusRevoked, "key of %+v", owner)
+	}
+
+	// and the user name alone still covers the keys of every owner with that name
+	count, err = store.BulkRevoke(ctx, name, "", "test-tenant", true)
+	require.NoError(t, err)
+	assert.Equal(t, 4, count)
+}
+
 // TestPostgresStore_BackwardCompatibility_NullLabels tests NULL handling.
 func TestPostgresStore_BackwardCompatibility_NullLabels(t *testing.T) {
 	if testing.Short() {
@@ -115,7 +234,7 @@ func TestPostgresStore_BackwardCompatibility_NullLabels(t *testing.T) {
 	keyHash := uuid.New().String() // Unique hash to allow multiple runs without dropping table.
 	err := store.AddKey(ctx, "alice", keyID, keyHash,
 		"legacy-key", "no labels", []string{"group1"},
-		"subscription1", "test-tenant", nil, false, nil)
+		"subscription1", "test-tenant", nil, false, nil, api_keys.KeyOrigin{})
 	require.NoError(t, err)
 
 	// Retrieve and verify labels is nil (not empty map)
@@ -141,7 +260,7 @@ func TestAddKeyAndGetByHashStorePlainGroups(t *testing.T) {
 	keyID := uuid.NewString()
 	keyHash := uuid.NewString()
 	require.NoError(t, store.AddKey(ctx, "plain-user", keyID, keyHash,
-		"plain groups key", "", userGroups, "plain-subscription", tenant, nil, false, nil))
+		"plain groups key", "", userGroups, "plain-subscription", tenant, nil, false, nil, api_keys.KeyOrigin{}))
 
 	key, err := store.GetByHash(ctx, keyHash)
 	require.NoError(t, err)
@@ -169,7 +288,7 @@ func TestPostgresStore_LifecycleInvalidation(t *testing.T) {
 	for i, id := range keyIDs {
 		require.NoError(t, store.AddKey(ctx, "lifecycle-user", id, keyHashes[i],
 			"lifecycle-key", "", nil, subscriptions[i],
-			tenant, nil, false, nil))
+			tenant, nil, false, nil, api_keys.KeyOrigin{}))
 	}
 
 	count, err := store.InvalidateSubscription(ctx, tenant, "sub-delete")
@@ -179,7 +298,7 @@ func TestPostgresStore_LifecycleInvalidation(t *testing.T) {
 	retainedID := uuid.NewString()
 	retainedHash := uuid.NewString()
 	require.NoError(t, store.AddKey(ctx, "lifecycle-user", retainedID, retainedHash,
-		"retained-key", "", nil, "sub-keep", tenant, nil, false, nil))
+		"retained-key", "", nil, "sub-keep", tenant, nil, false, nil, api_keys.KeyOrigin{}))
 	require.NoError(t, store.Revoke(ctx, retainedID))
 
 	deletedSubscription := "sub-delete"

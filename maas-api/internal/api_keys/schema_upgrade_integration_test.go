@@ -63,7 +63,7 @@ func TestPostgresUpgradeFromReleasedSchema(t *testing.T) {
 				assert.Equal(t, "old-"+tenant, key.ID)
 
 				require.NoError(t, store.AddKey(t.Context(), "alice", "new-"+tenant, "new-hash-"+tenant,
-					"new", "", []string{"group1"}, "subscription1", tenant, nil, false, nil))
+					"new", "", []string{"group1"}, "subscription1", tenant, nil, false, nil, api_keys.KeyOrigin{}))
 				key, err = store.GetByHash(t.Context(), "new-hash-"+tenant)
 				require.NoError(t, err)
 				assert.Equal(t, "new-"+tenant, key.ID)

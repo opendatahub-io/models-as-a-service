@@ -151,6 +151,7 @@ func TestListModelsUsesVerifiedFlatIdentityGroups(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer valid-token")
 	//nolint:lll // JSON identity envelope requires full structure on one line
 	request.Header.Set(constant.HeaderIdentity, `{"source":"oidc","claims":{"iss":"https://issuer.example.com","sub":"user-1","aud":"maas-api","azp":"maas-client","groups":["users"],"org_id":"`+orgID+`"}}`)
+	request.Header.Set(constant.HeaderUsername, "user-1")
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
