@@ -37,6 +37,10 @@ spec:
           value: "9090"
         - name: METRICS_SECURE
           value: "false"
+        # Seconds for each database host. Without it, a host that doesn't answer blocks the start until
+        # the startup probe ends it, and maas-api can't report why. connect_timeout in the URL wins.
+        - name: PGCONNECT_TIMEOUT
+          value: "20"
         # METRICS_CERT_DIR defaults in Go (DefaultMetricsCertDir); set explicitly in overlays/tls.
         # Read-only Loki proxy (GET /v1/logs*). Unset (feature disabled) unless a
         # Loki read endpoint is available; the value must point at the Loki

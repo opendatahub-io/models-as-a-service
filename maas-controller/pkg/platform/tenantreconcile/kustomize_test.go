@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -56,6 +57,7 @@ func TestMaaSAPIStartupProbe(t *testing.T) {
 			startLimit := container.StartupProbe.PeriodSeconds * container.StartupProbe.FailureThreshold
 			assert.GreaterOrEqual(t, startLimit, int32(600))
 			assert.Greater(t, ptr.Deref(dep.Spec.ProgressDeadlineSeconds, defaultProgressDeadline), startLimit)
+			assert.Contains(t, container.Env, corev1.EnvVar{Name: "PGCONNECT_TIMEOUT", Value: "20"})
 		})
 	}
 }
