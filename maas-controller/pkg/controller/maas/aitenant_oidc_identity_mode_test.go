@@ -400,6 +400,28 @@ func TestAITenantReconcile_OIDCIdentityModeLegacyTenantGoneAfterMigration(t *tes
 	g.Expect(tenantUsesSubject(t.Context(), g, r.Client)).To(BeFalse())
 }
 
+// A legacy Tenant without settings to copy counts too, also while it is being deleted.
+func TestAITenantReconcile_OIDCIdentityModeLegacyTenantBeingDeleted(t *testing.T) {
+	g := NewWithT(t)
+
+	// given
+	tenant := claimTestTenant("team-a", "team-gw")
+	legacy := &maasv1alpha1.Tenant{ObjectMeta: metav1.ObjectMeta{
+		Name: maasv1alpha1.TenantInstanceName, Namespace: identityModeTenantNamespace, Finalizers: []string{"example.com/cleanup"},
+	}}
+	r := claimTestReconciler(t, tenant, existingAITenantGateway("team-gw"), legacy)
+	key := client.ObjectKeyFromObject(tenant)
+	g.Expect(r.Delete(t.Context(), legacy)).To(Succeed())
+
+	// when
+	reconcileAITenantToActive(t, r, key)
+
+	// then
+	g.Expect(r.Get(t.Context(), key, tenant)).To(Succeed())
+	g.Expect(identityModeCondition(tenant)).To(HaveField("Reason", "PreExistingTenant"))
+	g.Expect(tenant.Annotations).To(HaveKeyWithValue(tenantreconcile.AnnotationUseOIDCSub, "false"))
+}
+
 // An AITenant that is created again can find the MaasTenantConfig of its predecessor.
 func TestAITenantReconcile_OIDCIdentityModeConfigBeingDeleted(t *testing.T) {
 	g := NewWithT(t)

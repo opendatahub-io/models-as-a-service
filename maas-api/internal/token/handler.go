@@ -326,21 +326,17 @@ func (h *Handler) verifiedUsername(header http.Header, claims VerifiedClaims) (t
 	}
 	isLoginName := textproto.TrimString(claims.PreferredUsername) == sent
 	isSubject := textproto.TrimString(claims.Subject) == sent
+	// A gateway that goes by the subject passes over the login name of the token and
+	// sends the issuer. One that goes by the login name sends the subject of a token
+	// without a login name, and no issuer.
+	goesBySubject := header.Get(constant.HeaderIssuer) == claims.Issuer || (!isLoginName && claims.PreferredUsername != "")
 	switch {
-	case isLoginName && isSubject && claims.PreferredUsername != claims.Subject:
-		// The claims differ in outer spaces only, which the header has lost.
-		return h.usernameOfTenant(claims)
-	case isSubject:
-		username := tenantUsername{name: claims.Subject}
-		// A gateway that goes by the subject passes over the login name of the token
-		// and sends the issuer. One that goes by the login name sends the subject of
-		// a token without a login name, and no issuer.
-		if (!isLoginName && claims.PreferredUsername != "") || header.Get(constant.HeaderIssuer) == claims.Issuer {
-			username.issuer = claims.Issuer
-		}
-		return username, nil
+	case isSubject && goesBySubject:
+		return tenantUsername{name: claims.Subject, issuer: claims.Issuer}, nil
 	case isLoginName:
 		return tenantUsername{name: claims.PreferredUsername}, nil
+	case isSubject:
+		return tenantUsername{name: claims.Subject}, nil
 	default:
 		return tenantUsername{}, fmt.Errorf("%s matches no claim of the verified identity", constant.HeaderUsername)
 	}

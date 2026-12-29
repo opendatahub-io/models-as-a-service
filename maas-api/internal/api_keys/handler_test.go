@@ -4998,7 +4998,7 @@ func TestCreateAPIKey_OwnerIsNameOfToken(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		username    string // the gateway sends it, and it is the login name or the subject
-		usesSubject bool
+		usesSubject bool   // the gateway also sends the issuer
 		otherClaim  string // the subject or the login name that the tenant does not use
 		noEnvelope  bool
 	}{
@@ -5018,8 +5018,7 @@ func TestCreateAPIKey_OwnerIsNameOfToken(t *testing.T) {
 				testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{}))
 			service := NewServiceWithLogger(store, &config.Config{}, fixedSubSelector{}, logger.Development())
 			handler := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
-			tokenHandler := token.NewHandler(logger.Development(), "test-tenant").
-				WithIdentityMode(func() (bool, error) { return tc.usesSubject, nil })
+			tokenHandler := token.NewHandler(logger.Development(), "test-tenant")
 			router := gin.New()
 			router.Use(tokenHandler.ExtractVerifiedIdentityOptional(), tokenHandler.ExtractUserInfo())
 			router.POST("/v1/api-keys", handler.CreateAPIKey)
@@ -5043,6 +5042,9 @@ func TestCreateAPIKey_OwnerIsNameOfToken(t *testing.T) {
 				request.Header.Set("Content-Type", "application/json")
 				request.Header.Set(constant.HeaderUsername, tc.username)
 				request.Header.Set(constant.HeaderGroup, `["users"]`)
+				if tc.usesSubject {
+					request.Header.Set(constant.HeaderIssuer, "https://issuer.example.com")
+				}
 				if !tc.noEnvelope {
 					request.Header.Set(constant.HeaderIdentity, string(envelope))
 				}

@@ -212,8 +212,12 @@ func (r *AITenantReconciler) reconcileTenant(ctx context.Context, req ctrl.Reque
 		return r.requeueWithStatus(ctx, &aitenant, statusSnapshot, after)
 	}
 
-	if err := r.recordNewTenantIdentityMode(ctx, req.NamespacedName); err != nil {
-		return ctrl.Result{}, err
+	// With a namespace the tenant is an existing one: an earlier pass has set it, or this
+	// one has just seen a legacy Tenant, which can be gone at the next read.
+	if aitenant.Status.TenantNamespace == "" {
+		if err := r.recordNewTenantIdentityMode(ctx, req.NamespacedName); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	aitenant.Status.TenantNamespace = tenantNamespace
 	gatewayRef := r.gatewayRefFor(&aitenant)

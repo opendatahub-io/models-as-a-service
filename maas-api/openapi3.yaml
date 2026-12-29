@@ -517,7 +517,9 @@ paths:
                 `username` or `subscription` must be provided.
 
                 **Authorization rules:**
-                - Regular users can bulk revoke their own keys (username = self).
+                - Users can bulk revoke their own keys (username = self). This also applies to
+                  administrators: keys with the same `username` but another `issuer` stay
+                  active.
                 - Subscription-scoped revocation requires platform-admin or delegated
                   subscription-admin authorization.
                 - Cross-user revocation requires platform-admin authorization, or delegated

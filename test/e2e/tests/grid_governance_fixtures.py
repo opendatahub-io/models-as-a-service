@@ -57,6 +57,7 @@ def create_governance_api_key(
     suffix: str,
 ) -> GridGovernanceKey:
     token = request_grid_token(username)
+    owner = oidc_username(token)
     response = _request_with_gateway_retry(
         requests.post,
         f"{maas_api_base_url}/v1/api-keys",
@@ -77,7 +78,7 @@ def create_governance_api_key(
     return GridGovernanceKey(
         key_id=payload["id"],
         username=username,
-        owner=oidc_username(token),
+        owner=owner,
         subscription=subscription,
         secret=payload["key"],
     )

@@ -329,11 +329,13 @@ func userOf(t *testing.T, handler *token.Handler, required bool, headers map[str
 // TestVerifiedIdentityUsername checks which claim of a verified identity is the user name.
 func TestVerifiedIdentityUsername(t *testing.T) {
 	const nbsp = "\xc2\xa0" // A space to Unicode, but not to HTTP.
+	const issuer = "https://issuer.example.com"
 	errRead := errors.New("cache is not synced")
 
 	for name, tc := range map[string]struct {
 		subject, loginName string // of the token
 		header             string // X-MaaS-Username, not sent when empty
+		issuer             string // X-MaaS-Issuer, not sent when empty
 		usesSubject        func() (bool, error)
 		want               string // the request is refused when empty
 	}{
@@ -357,14 +359,13 @@ func TestVerifiedIdentityUsername(t *testing.T) {
 		"subject ends in U+00A0":                {subject: "bob" + nbsp, loginName: "alex", header: "bob" + nbsp, want: "bob" + nbsp},
 		"subject in spaces":                     {subject: " bob ", loginName: "alex", header: "bob", want: " bob "},
 
-		// The header fits both claims once HTTP has dropped the spaces, so the setting decides.
-		"subject in spaces around the login name":       {subject: " bob ", loginName: "bob", header: "bob", usesSubject: usesSubject(true, nil), want: " bob "},
-		"login name in spaces around the subject":       {subject: "bob", loginName: " bob ", header: "bob", usesSubject: usesSubject(true, nil), want: "bob"},
-		"subject in spaces, tenant uses the login name": {subject: " bob ", loginName: "bob", header: "bob", usesSubject: usesSubject(false, nil), want: "bob"},
-		"login name in spaces, tenant uses it":          {subject: "bob", loginName: " bob ", header: "bob", usesSubject: usesSubject(false, nil), want: " bob "},
-		"claims differ in spaces only, unknown setting": {subject: " bob ", loginName: "bob", header: "bob", usesSubject: usesSubject(false, errRead)},
-		"claims differ in spaces only, no setting":      {subject: " bob ", loginName: "bob", header: "bob"},
-		"claims are equal, the setting is not needed":   {subject: "bob", loginName: "bob", header: "bob", want: "bob"},
+		// The header fits both claims once HTTP has dropped the spaces. The gateway sends the
+		// issuer when it goes by the subject, the setting can be newer.
+		"subject in spaces around the login name":         {subject: " bob ", loginName: "bob", header: "bob", issuer: issuer, usesSubject: usesSubject(false, nil), want: " bob "},
+		"login name in spaces around the subject":         {subject: "bob", loginName: " bob ", header: "bob", issuer: issuer, usesSubject: usesSubject(false, nil), want: "bob"},
+		"subject in spaces, gateway sends the login name": {subject: " bob ", loginName: "bob", header: "bob", usesSubject: usesSubject(true, nil), want: "bob"},
+		"login name in spaces, gateway sends it":          {subject: "bob", loginName: " bob ", header: "bob", usesSubject: usesSubject(true, nil), want: " bob "},
+		"claims are equal":                                {subject: "bob", loginName: "bob", header: "bob", want: "bob"},
 	} {
 		for _, required := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/required=%v", name, required), func(t *testing.T) {
@@ -375,6 +376,9 @@ func TestVerifiedIdentityUsername(t *testing.T) {
 				headers := map[string]string{constant.HeaderIdentity: verifiedClaimsEnvelope(t, tc.subject, tc.loginName)}
 				if tc.header != "" {
 					headers[constant.HeaderUsername] = tc.header
+				}
+				if tc.issuer != "" {
+					headers[constant.HeaderIssuer] = tc.issuer
 				}
 
 				user, status := userOf(t, handler, required, headers)
@@ -427,8 +431,9 @@ func TestKeyOriginHeaders(t *testing.T) {
 		"envelope only, tenant uses the subject":                   {identity: envelope, usesSubject: usesSubject(true, nil), wantIssuer: issuer},
 		"envelope only, tenant uses the login name":                {identity: envelope, usesSubject: usesSubject(false, nil)},
 		"envelope only, no login name, tenant uses the login name": {identity: withoutLoginName, usesSubject: usesSubject(false, nil)},
-		"claims differ in spaces only, tenant uses the subject":    {username: "bob", identity: inSpaces, usesSubject: usesSubject(true, nil), wantIssuer: issuer},
-		"claims differ in spaces only, tenant uses the login name": {username: "bob", identity: inSpaces, usesSubject: usesSubject(false, nil)},
+
+		"claims differ in spaces only, tenant uses the subject":    {username: "bob", issuer: issuer, identity: inSpaces, wantIssuer: issuer},
+		"claims differ in spaces only, tenant uses the login name": {username: "bob", identity: inSpaces},
 	} {
 		for _, required := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/required=%v", name, required), func(t *testing.T) {

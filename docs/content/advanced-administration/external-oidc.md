@@ -166,6 +166,7 @@ Existing API keys are not changed by a switch:
 - They keep working, and keep the owner they were created with.
 - Their owners can no longer list or revoke them. A user owns the keys that were created with the same kind of identity: a login name, or a `sub` together with its issuer. They can create new keys. An administrator can still find the old keys with the `username` filter, or with `identityFormat` in `POST /v1/api-keys/search` (`name` for login names, `sub` for subjects), and revoke them.
 - The same applies to keys that were created on RHOAI 3.6.0 in a tenant that uses `sub` on a later release.
+- A change of `issuerUrl` has the same effect in a tenant that uses `sub`, because its keys belong to the `sub` of the old issuer.
 - Add the `sub` values to `users` lists and RoleBindings before you switch. Keep the login names in `users` lists while old keys are in use. Entries for groups need no change.
 - New keys start with new per-user rate-limit counters, and appear under the new name in usage data.
 
