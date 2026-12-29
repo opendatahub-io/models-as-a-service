@@ -53,6 +53,15 @@ func WithTenantIdentifier(identifier string) RenderOption {
 	}
 }
 
+// WithEmptiedEgressPolicy renders as if someone had removed all rules from the live
+// maas-api-egress-restrict policy, which the controller then keeps.
+func WithEmptiedEgressPolicy() RenderOption {
+	return func(cfg *renderConfig) {
+		cfg.params.MaaSAPIPreserveEgressOnUpgrade = true
+		cfg.params.MaaSAPIPreservedEgressRules = []any{}
+	}
+}
+
 // DefaultTenantConfig returns the default tenant's MaasTenantConfig.
 func DefaultTenantConfig() *maasv1alpha1.MaasTenantConfig {
 	return &maasv1alpha1.MaasTenantConfig{

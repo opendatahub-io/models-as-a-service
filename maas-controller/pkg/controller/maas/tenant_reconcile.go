@@ -951,6 +951,16 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 			name:      tenantreconcile.MaaSAPIKeyCleanupCronJobName(tenantID),
 			namespace: appNs,
 		},
+		{
+			gvk:       tenantreconcile.GVKNetworkPolicy,
+			name:      tenantreconcile.MaaSAPIGatewayNetworkPolicyName(tenantID),
+			namespace: appNs,
+		},
+		{
+			gvk:       tenantreconcile.GVKCertificate,
+			name:      tenantreconcile.MaaSAPIServingCertName(tenantID),
+			namespace: appNs,
+		},
 	}
 
 	gatewayResourcesToDelete := []struct {
@@ -1019,6 +1029,21 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 			namespace: gatewayNs,
 		},
 		{
+			gvk:       tenantreconcile.GVKEnvoyFilter,
+			name:      tenantreconcile.GatewayBodyBufferLimitEnvoyFilterName(tenantID),
+			namespace: gatewayNs,
+		},
+		{
+			gvk:       tenantreconcile.GVKHPA,
+			name:      tenantreconcile.PayloadProcessingHPAName(tenantID),
+			namespace: gatewayNs,
+		},
+		{
+			gvk:       tenantreconcile.GVKHPA,
+			name:      tenantreconcile.PayloadPreProcessingHPAName(tenantID),
+			namespace: gatewayNs,
+		},
+		{
 			gvk:       tenantreconcile.GVKNetworkPolicy,
 			name:      tenantreconcile.PayloadProcessingNetworkPolicyName(tenantID),
 			namespace: gatewayNs,
@@ -1046,7 +1071,9 @@ func (r *TenantReconciler) cleanupTenantResources(ctx context.Context, log logr.
 		obj.SetName(res.name)
 		obj.SetNamespace(res.namespace)
 
-		if err := r.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		// A kind that isn't installed, such as the cert-manager Certificate on OpenShift,
+		// has no object to delete.
+		if err := r.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) && !apimeta.IsNoMatchError(err) {
 			log.Error(err, "failed to delete tenant resource",
 				"gvk", res.gvk.String(),
 				"name", res.name,

@@ -874,6 +874,13 @@ func patchMaaSAPIEgressRestrictNetworkPolicy(r *unstructured.Unstructured, param
 		egress = append(egress, additional...)
 	}
 
+	// Without rules the policy still denies all egress. The API server stores an explicit
+	// empty list as nil, so writing one would bump the generation on every apply and the
+	// tenant NetworkPolicy watch would turn that into a reconcile loop.
+	if len(egress) == 0 {
+		unstructured.RemoveNestedField(r.Object, "spec", "egress")
+		return nil
+	}
 	return unstructured.SetNestedSlice(r.Object, egress, "spec", "egress")
 }
 
