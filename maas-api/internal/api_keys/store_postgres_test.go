@@ -395,6 +395,49 @@ func TestPostgresStore_ConcurrentIndexesCreated(t *testing.T) {
 	}
 }
 
+func TestPostgresStore_FailedMigrationIsMarked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		t.Skip("Skipping integration test (TEST_DATABASE_URL not set)")
+	}
+
+	tests := []struct {
+		name      string
+		statement string
+		want      string
+	}{
+		{
+			name:      "interrupted migration that this build doesn't contain",
+			statement: "UPDATE schema_migrations SET version = 9999, dirty = true",
+			want:      "Dirty database version 9999",
+		},
+		{
+			name:      "concurrent index on a missing table",
+			statement: "DROP TABLE api_keys",
+			want:      "concurrent migration",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// given
+			dbURL := newTestDatabase(t)
+			openStore(t, dbURL, "test-tenant")
+			_, err := openDB(t, dbURL).ExecContext(t.Context(), tt.statement)
+			require.NoError(t, err)
+
+			// when
+			_, err = api_keys.NewPostgresStoreFromURL(t.Context(), logger.Development(), dbURL, "test-tenant")
+
+			// then
+			require.ErrorIs(t, err, api_keys.ErrSchemaMigration)
+			assert.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
 // setupTestPostgresStore creates a PostgreSQL store for testing.
 // Requires TEST_DATABASE_URL environment variable (e.g., "postgres://user:pass@localhost:5432/testdb").
 func setupTestPostgresStore(t *testing.T) *api_keys.PostgresStore {

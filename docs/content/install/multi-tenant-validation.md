@@ -156,6 +156,7 @@ Common causes:
 - Gateway not found or not Programmed
 - Database secret (`maas-db-config`) missing in operator namespace
 - Authorino not deployed or TLS not configured
+- `maas-api` pods don't start, also while the previous ones still serve during an upgrade. The `Ready` message names the pod and, if `maas-api` stopped with an error, the reason. The details are in the pod's log.
 
 ### Webhook rejects AITenant creation
 

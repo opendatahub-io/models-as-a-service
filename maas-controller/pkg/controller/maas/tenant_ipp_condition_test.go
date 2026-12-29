@@ -249,7 +249,7 @@ func TestSetFinalStatusRecordsIPPTransitionAfterTheWrite(t *testing.T) {
 				Name: ippTestEnvoyFilter, ResponseOff: true, Reason: ippTestOffReason,
 			})
 
-			_, err := r.setFinalStatus(t.Context(), tenant, stored)
+			_, err := r.setFinalStatus(t.Context(), tenant, stored, "")
 
 			if tt.failWrite {
 				require.Error(t, err)

@@ -34,6 +34,9 @@ import (
 type RunResult struct {
 	DeploymentPending bool
 	Detail            string
+	// RolloutFailure explains why new maas-api pods don't become available while enough of the
+	// previous ones still serve. The tenant isn't Ready then, but nothing else has to wait.
+	RolloutFailure string
 	// Warnings contains non-fatal issues discovered during reconciliation
 	// (e.g. invalid replica-count annotations) that should be surfaced as status conditions.
 	Warnings []string
@@ -44,8 +47,8 @@ type RunResult struct {
 	// condition as it is.
 	IPPEnvoyFilter *IPPEnvoyFilterState
 	// RetryAfter asks for the next reconcile no later than this, whether or not the tenant is
-	// pending: the IPP to Praxis handover runs on timers that no watched object ends. Zero
-	// leaves the pacing to the caller.
+	// pending: the IPP to Praxis handover runs on timers that no watched object ends, and no
+	// watch reports a crashing maas-api pod. Zero leaves the pacing to the caller.
 	RetryAfter time.Duration
 }
 
@@ -227,7 +230,7 @@ func RunPlatformWithReader(
 		res.Warnings = params.Warnings
 		res.KuadrantDetectionWarning = params.KuadrantDetectionWarning
 		res.IPPEnvoyFilter = ippEnvoyFilter
-		res.RetryAfter = switchOutcome.retryAfter
+		res.RetryAfter = shorterRetry(res.RetryAfter, switchOutcome.retryAfter)
 		return &res
 	}
 
@@ -250,28 +253,56 @@ func RunPlatformWithReader(
 	if err != nil {
 		return nil, fmt.Errorf("resolve tenant identifier: %w", err)
 	}
-	ready, detail, err := MaasAPIDeploymentReady(ctx, c, appNs, tenantID)
+	platform, err := checkAppliedPlatform(ctx, c, apiReader, params, appNs, tenantID, switchOutcome)
 	if err != nil {
-		return nil, fmt.Errorf("deployment status: %w", err)
+		return nil, err
 	}
-	if !ready {
-		return applied(RunResult{DeploymentPending: true, Detail: switchOutcome.pendingWith(detail)}), nil
+	return applied(platform), nil
+}
+
+// checkAppliedPlatform reports what the tenant still waits for after its resources were applied.
+func checkAppliedPlatform(
+	ctx context.Context,
+	c client.Client,
+	apiReader client.Reader,
+	params PlatformParams,
+	appNs, tenantID string,
+	switchOutcome payloadProcessingSwitchOutcome,
+) (RunResult, error) {
+	maasAPI, err := checkMaasAPIDeployment(ctx, apiReader, appNs, tenantID)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("deployment status: %w", err)
+	}
+	if maasAPI.DeploymentPending {
+		return RunResult{DeploymentPending: true, Detail: switchOutcome.pendingWith(maasAPI.Detail)}, nil
 	}
 	// Shared EnvoyFilter shape check for both legacy IPP and praxis (AGC).
 	// Praxis tenants skip *applying* IPP resources (SkipIPP) but still wait on
 	// the same gateway-namespace EnvoyFilter AGC owns — do not gate this on
 	// SkipIPP or Ready deadlocks with AGC's former Active requirement.
-	ready, detail, err = PayloadProcessingEnvoyFilterReady(ctx, c, params.GatewayNamespace, params.GatewayName, tenantID)
+	ready, detail, err := PayloadProcessingEnvoyFilterReady(ctx, c, params.GatewayNamespace, params.GatewayName, tenantID)
 	if err != nil {
-		return nil, fmt.Errorf("payload-processing EnvoyFilter status: %w", err)
+		return RunResult{}, fmt.Errorf("payload-processing EnvoyFilter status: %w", err)
 	}
+	notReady := maasAPI.RolloutFailure
 	if !ready {
-		return applied(RunResult{DeploymentPending: true, Detail: switchOutcome.pendingWith(detail)}), nil
+		if notReady != "" {
+			notReady += "; "
+		}
+		notReady += detail
 	}
-	if detail := switchOutcome.pendingWith(""); detail != "" {
-		return applied(RunResult{DeploymentPending: true, Detail: detail}), nil
+	if !ready || switchOutcome.pendingWith("") != "" {
+		return RunResult{DeploymentPending: true, Detail: switchOutcome.pendingWith(notReady)}, nil
 	}
-	return applied(RunResult{}), nil
+	return maasAPI, nil
+}
+
+// shorterRetry returns the shorter of two retry delays. Zero asks for no retry.
+func shorterRetry(a, b time.Duration) time.Duration {
+	if a == 0 || (b > 0 && b < a) {
+		return b
+	}
+	return a
 }
 
 // resolveLokiReadEndpoint sets params.LokiReadEndpoint (and the token
@@ -363,14 +394,18 @@ func (o payloadProcessingSwitchOutcome) pendingWith(notReady string) string {
 	return fmt.Sprintf("%s; %s", notReady, o.handoverDetail)
 }
 
+// MigrationBlockedPrefix starts the part of a pending detail that explains a blocked
+// payload-processing migration. That part can be a raw API error.
+const MigrationBlockedPrefix = "migration blocked: "
+
 func withMigrationBlockedDetail(detail, blockedReason string) string {
 	if blockedReason == "" {
 		return detail
 	}
 	if detail == "" {
-		return blockedReason
+		return MigrationBlockedPrefix + blockedReason
 	}
-	return fmt.Sprintf("%s; migration blocked: %s", detail, blockedReason)
+	return fmt.Sprintf("%s; %s%s", detail, MigrationBlockedPrefix, blockedReason)
 }
 
 // reconcilePayloadProcessingSwitch runs the one-shot IPP↔Praxis cleanup handshake.
@@ -618,31 +653,106 @@ func syncMaaSParametersConfigMap(ctx context.Context, c client.Client, namespace
 	})
 }
 
-// MaasAPIDeploymentReady mirrors ODH deployments action for maas-api.
-func MaasAPIDeploymentReady(ctx context.Context, c client.Client, appNamespace, tenantID string) (ready bool, detail string, err error) {
+const (
+	maasAPIRolloutRecheck = 20 * time.Second
+	// A recheck applies all resources of the tenant, and one worker does that for all tenants. A
+	// broken shared database makes the new pods of every tenant crash.
+	maasAPIFailureRecheck = time.Minute
+	// One restart can be harmless, for example when pods create the same index at the same time.
+	maasAPIFailureRestarts = 2
+)
+
+// checkMaasAPIDeployment mirrors ODH deployments action for maas-api: too few updated or available
+// replicas make the tenant pending. In addition it reports a rollout that is stuck while the
+// previous pods serve, and asks for a recheck until all pods are available: they can start to
+// crash later, and no watch reports it.
+// The reader has to be uncached: right after the apply a cached Deployment can still be the
+// previous, healthy one, and cached pods would keep every pod of the cluster in memory.
+func checkMaasAPIDeployment(ctx context.Context, apiReader client.Reader, appNamespace, tenantID string) (RunResult, error) {
+	pending := func(detail string) RunResult { return RunResult{DeploymentPending: true, Detail: detail} }
+
 	dep := &appsv1.Deployment{}
 	deploymentName := MaaSAPIDeploymentName(tenantID)
 	key := types.NamespacedName{Namespace: appNamespace, Name: deploymentName}
-	if err := c.Get(ctx, key, dep); err != nil {
+	if err := apiReader.Get(ctx, key, dep); err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, fmt.Sprintf("deployment %s/%s not found", appNamespace, deploymentName), nil
+			return pending(fmt.Sprintf("deployment %s/%s not found", appNamespace, deploymentName)), nil
 		}
-		return false, "", err
+		return RunResult{}, err
 	}
 	desired := int32(1)
 	if dep.Spec.Replicas != nil {
 		desired = *dep.Spec.Replicas
 	}
 	if dep.Status.ObservedGeneration < dep.Generation {
-		return false, "waiting for deployment spec to be observed", nil
+		return pending("waiting for deployment spec to be observed"), nil
 	}
-	if dep.Status.UpdatedReplicas < desired {
-		return false, fmt.Sprintf("updated replicas %d/%d", dep.Status.UpdatedReplicas, desired), nil
+	notReady := ""
+	switch {
+	case dep.Status.UpdatedReplicas < desired:
+		notReady = fmt.Sprintf("updated replicas %d/%d", dep.Status.UpdatedReplicas, desired)
+	case dep.Status.AvailableReplicas < desired:
+		notReady = fmt.Sprintf("available replicas %d/%d", dep.Status.AvailableReplicas, desired)
+	case dep.Status.UnavailableReplicas == 0:
+		return RunResult{}, nil
 	}
-	if dep.Status.AvailableReplicas < desired {
-		return false, fmt.Sprintf("available replicas %d/%d", dep.Status.AvailableReplicas, desired), nil
+	failure, err := maasAPIRolloutFailure(ctx, apiReader, dep)
+	switch {
+	case err != nil:
+		return RunResult{}, err
+	case notReady != "" && failure != "":
+		return pending(notReady + ": " + failure), nil
+	case notReady != "":
+		return pending(notReady), nil
+	case failure != "":
+		return RunResult{
+			RolloutFailure: "the previous maas-api pods still serve, the new ones don't start: " + failure,
+			RetryAfter:     maasAPIFailureRecheck,
+		}, nil
 	}
-	return true, "", nil
+	return RunResult{RetryAfter: maasAPIRolloutRecheck}, nil
+}
+
+// maasAPIRolloutFailure explains why the rollout of dep is stuck, or returns an empty string
+// while it is still progressing. The text becomes a condition message. It must not change with
+// every restart: each new message reconciles the tenant again, and for the default tenant it
+// reaches the Config status, which reconciles all tenants.
+func maasAPIRolloutFailure(ctx context.Context, apiReader client.Reader, dep *appsv1.Deployment) (string, error) {
+	pods := &corev1.PodList{}
+	// The Deployment selector is the same for all tenants, only the tenant-instance label is unique.
+	if err := apiReader.List(ctx, pods, client.InNamespace(dep.Namespace), client.MatchingLabels{LabelTenantInstance: dep.Name}); err != nil {
+		return "", fmt.Errorf("list pods of deployment %s/%s: %w", dep.Namespace, dep.Name, err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		// An evicted pod stays with phase Failed until it is garbage collected.
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		for _, cs := range pod.Status.ContainerStatuses {
+			last := cs.LastTerminationState.Terminated
+			if cs.Name != "maas-api" || cs.Ready || last == nil || cs.RestartCount < maasAPIFailureRestarts {
+				continue
+			}
+			failure := fmt.Sprintf("pod %s/%s restarted and isn't ready, last exit code %d", pod.Namespace, pod.Name, last.ExitCode)
+			switch {
+			case last.Reason == "OOMKilled":
+				failure += " (OOMKilled)"
+			// maas-api writes one of its fixed sentences before it exits with 1. With another exit
+			// code the message can be an error of the container runtime.
+			case last.ExitCode == 1 && last.Message != "":
+				failure += ": " + last.Message
+			}
+			return failure, nil
+		}
+	}
+	for _, cond := range dep.Status.Conditions {
+		// Messages of other reasons, such as ReplicaSetCreateError, can be raw API errors.
+		if cond.Type == appsv1.DeploymentProgressing && cond.Reason == "ProgressDeadlineExceeded" {
+			return fmt.Sprintf("deployment %s/%s: %s", dep.Namespace, dep.Name, cond.Message), nil
+		}
+	}
+	return "", nil
 }
 
 // PayloadProcessingEnvoyFilterReady verifies the per-tenant gateway EnvoyFilter that

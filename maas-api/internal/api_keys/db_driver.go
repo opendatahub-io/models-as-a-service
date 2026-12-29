@@ -24,6 +24,9 @@ const (
 	defaultConnMaxLifetimeSecs = 300
 )
 
+// ErrSchemaMigration marks a start that failed because the schema migrations could not be applied.
+var ErrSchemaMigration = errors.New("failed to apply schema migrations")
+
 // concurrentMigration defines a migration that must run outside a transaction block.
 // This is because golang-migrate wraps each migration in a transaction, which prevents statements
 // like CREATE INDEX CONCURRENTLY. These run separately after the main migration runner.
@@ -92,11 +95,11 @@ func NewPostgresStoreFromURLs(ctx context.Context, log *logger.Logger, writeURL,
 	// following this primary.
 	if err := runMigrations(writeDB, log); err != nil {
 		writeDB.Close()
-		return nil, fmt.Errorf("failed to apply schema migrations: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrSchemaMigration, err)
 	}
 	if err := runConcurrentMigrations(ctx, writeDB, log); err != nil {
 		writeDB.Close()
-		return nil, fmt.Errorf("failed to apply concurrent migrations: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrSchemaMigration, err)
 	}
 
 	readDB := writeDB

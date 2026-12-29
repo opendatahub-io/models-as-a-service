@@ -215,7 +215,7 @@ func (r *TenantReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctr
 	r.attemptLegacyCleanup(ctx, log)
 
 	// Set final status
-	final, err := r.setFinalStatus(ctx, &tenant, storedIPP)
+	final, err := r.setFinalStatus(ctx, &tenant, storedIPP, runRes.RolloutFailure)
 	if err != nil {
 		// The error brings the retry: controller-runtime ignores a requeue delay returned with it.
 		return ctrl.Result{}, err
@@ -516,11 +516,11 @@ func (r *TenantReconciler) reconcilePlatform(
 
 	if runRes.DeploymentPending {
 		tenant.Status.Phase = "Pending"
-		setDeploymentsAvailableCondition(tenant, false, "DeploymentsNotReady", runRes.Detail)
+		setDeploymentsAvailableCondition(tenant, false, deploymentsNotReadyReason, runRes.Detail)
 		apimeta.SetStatusCondition(&tenant.Status.Conditions, metav1.Condition{
 			Type:               tenantreconcile.ReadyConditionType,
 			Status:             metav1.ConditionFalse,
-			Reason:             "DeploymentsNotReady",
+			Reason:             deploymentsNotReadyReason,
 			Message:            runRes.Detail,
 			ObservedGeneration: tenant.Generation,
 			LastTransitionTime: metav1.Now(),
@@ -729,20 +729,33 @@ func (r *TenantReconciler) attemptLegacyCleanup(ctx context.Context, log logr.Lo
 	}
 }
 
-func (r *TenantReconciler) setFinalStatus(ctx context.Context, tenant *maasv1alpha1.MaasTenantConfig, storedIPP *metav1.Condition) (ctrl.Result, error) {
-	tenant.Status.Phase = "Active"
-	if apimeta.IsStatusConditionTrue(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded) {
-		tenant.Status.Phase = "Degraded"
-	}
-	setDeploymentsAvailableCondition(tenant, true, "DeploymentsReady", "maas-api deployment and payload-processing EnvoyFilter are available")
-	apimeta.SetStatusCondition(&tenant.Status.Conditions, metav1.Condition{
+// setFinalStatus reports the tenant as Ready, unless rolloutFailure says why the new maas-api pods
+// don't become available. The previous ones serve then, so the deployment stays available.
+func (r *TenantReconciler) setFinalStatus(
+	ctx context.Context,
+	tenant *maasv1alpha1.MaasTenantConfig,
+	storedIPP *metav1.Condition,
+	rolloutFailure string,
+) (ctrl.Result, error) {
+	ready := metav1.Condition{
 		Type:               tenantreconcile.ReadyConditionType,
 		Status:             metav1.ConditionTrue,
 		Reason:             "Reconciled",
 		Message:            "MaaS platform manifests applied and maas-api deployment is available",
 		ObservedGeneration: tenant.Generation,
 		LastTransitionTime: metav1.Now(),
-	})
+	}
+	switch {
+	case rolloutFailure != "":
+		tenant.Status.Phase = "Pending"
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, deploymentsNotReadyReason, rolloutFailure
+	case apimeta.IsStatusConditionTrue(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded):
+		tenant.Status.Phase = "Degraded"
+	default:
+		tenant.Status.Phase = "Active"
+	}
+	setDeploymentsAvailableCondition(tenant, true, "DeploymentsReady", "maas-api deployment and payload-processing EnvoyFilter are available")
+	apimeta.SetStatusCondition(&tenant.Status.Conditions, ready)
 	if err := r.Status().Update(ctx, tenant); err != nil {
 		return ctrl.Result{}, err
 	}
