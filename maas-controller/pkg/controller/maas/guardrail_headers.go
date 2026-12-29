@@ -21,12 +21,14 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/aigateway/v1alpha1"
 	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/pkg/guardrail"
 	maasguardrail "github.com/opendatahub-io/models-as-a-service/maas-common/pkg/guardrail"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -168,8 +170,30 @@ func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantN
 		result = append(result, header)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
-	return result, errors.Join(unresolved...)
+	if len(unresolved) == 0 {
+		return result, nil
+	}
+	return result, unresolvedGuardrailsError(unresolved)
 }
+
+// unresolvedGuardrailsError prints only a few of its errors, because the text ends up in a status
+// condition of limited size. All of them can be matched.
+type unresolvedGuardrailsError []error
+
+func (u unresolvedGuardrailsError) Error() string {
+	const shown = 5
+	messages := make([]string, 0, len(u))
+	for _, err := range u {
+		messages = append(messages, err.Error())
+	}
+	sort.Strings(messages)
+	if len(messages) > shown {
+		messages = append(messages[:shown], fmt.Sprintf("and %d more", len(u)-shown))
+	}
+	return strings.Join(messages, "\n")
+}
+
+func (u unresolvedGuardrailsError) Unwrap() []error { return u }
 
 // guardrailStateUnknown reports whether err says nothing about the guardrail itself: a failed
 // read, or an edit that ai-gateway-controller has not checked yet.
@@ -250,7 +274,8 @@ type clientPolicyReader struct {
 func (r *clientPolicyReader) GetPolicy(ctx context.Context, namespace, name string) (*aiguardrail.Policy, error) {
 	policy := &aigatewayv1alpha1.AIGuardrail{}
 	if err := r.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, policy); err != nil {
-		if apierrors.IsNotFound(err) {
+		// Without the CRD there is no guardrail either, and that doesn't change on a retry.
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
 			return nil, fmt.Errorf("policy %s/%s: %w", namespace, name, aiguardrail.ErrPolicyNotFound)
 		}
 		return nil, fmt.Errorf("policy %s/%s: %w: %w", namespace, name, aiguardrail.ErrReadFailure, err)

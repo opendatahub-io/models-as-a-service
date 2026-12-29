@@ -19,6 +19,8 @@ package maas
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -201,6 +203,32 @@ func TestGuardrailHeaders_ReturnsResolvedChecksWithResolutionFailure(t *testing.
 	}
 	if want := aiguardrail.CheckID(modelNamespace, "valid-policy", "pii"); len(headers) != 1 || headers[0].ID != want {
 		t.Fatalf("guardrailHeaders() = %#v, want only the check of valid-policy", headers)
+	}
+}
+
+// The text ends up in a status condition, and subscriptions are listed in no particular order.
+func TestUnresolvedGuardrailsErrorIsShortAndStable(t *testing.T) {
+	// given 200 failures, one of which says nothing about its guardrail
+	failures := make([]error, 0, 200)
+	for i := range 199 {
+		failures = append(failures, fmt.Errorf("subscription %03d: %w", i, aiguardrail.ErrPolicyNotFound))
+	}
+	failures = append(failures, fmt.Errorf("subscription 199: %w", aiguardrail.ErrReadFailure))
+	reversed := slices.Clone(failures)
+	slices.Reverse(reversed)
+
+	// when
+	err, other := unresolvedGuardrailsError(failures), unresolvedGuardrailsError(reversed)
+
+	// then
+	if err.Error() != other.Error() {
+		t.Errorf("the text depends on the order:\n%s\n%s", err, other)
+	}
+	if !strings.HasPrefix(err.Error(), "subscription 000") || !strings.HasSuffix(err.Error(), "and 195 more") {
+		t.Errorf("Error() = %q, want the first 5 failures and the number of the others", err)
+	}
+	if !guardrailStateUnknown(err) {
+		t.Error("guardrailStateUnknown() = false for a failure that isn't printed")
 	}
 }
 

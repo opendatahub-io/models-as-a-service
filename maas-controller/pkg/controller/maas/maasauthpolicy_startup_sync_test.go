@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -150,15 +151,22 @@ var (
 		updateSilver(ctx, g, c, func(silver *aigatewayv1alpha1.AIGuardrail) { silver.Generation++ })
 		return c
 	}
+	silverKindMissing = func(_ context.Context, _ Gomega, c client.WithWatch) client.Client {
+		return failSilver(c, &apimeta.NoKindMatchError{GroupKind: aigatewayv1alpha1.GroupVersion.WithKind("AIGuardrail").GroupKind()})
+	}
 	silverUnreadable = func(_ context.Context, _ Gomega, c client.WithWatch) client.Client {
-		return interceptor.NewClient(c, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*aigatewayv1alpha1.AIGuardrail); ok && key.Name == "silver" {
-				return errors.New("read timed out")
-			}
-			return c.Get(ctx, key, obj, opts...)
-		}})
+		return failSilver(c, errors.New("read timed out"))
 	}
 )
+
+func failSilver(c client.WithWatch, err error) client.Client {
+	return interceptor.NewClient(c, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*aigatewayv1alpha1.AIGuardrail); ok && key.Name == "silver" {
+			return err
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}})
+}
 
 func updateSilver(ctx context.Context, g Gomega, c client.Client, change func(*aigatewayv1alpha1.AIGuardrail)) {
 	silver := &aigatewayv1alpha1.AIGuardrail{}
@@ -214,6 +222,7 @@ func TestStartupSync(t *testing.T) {
 		{name: "current policy", policy: currentPolicy, wantUnchanged: true, wantSilver: true},
 		{name: "current policy, guardrail missing", policy: currentPolicy, silver: silverMissing},
 		{name: "current policy, guardrail refused", policy: currentPolicy, silver: silverRefused},
+		{name: "current policy, AIGuardrail not installed", policy: currentPolicy, silver: silverKindMissing},
 		{name: "current policy, guardrail edited", policy: currentPolicy, silver: silverEdited, wantUnchanged: true, wantSilver: true},
 		{name: "current policy, guardrail unreadable", policy: currentPolicy, silver: silverUnreadable, wantUnchanged: true, wantSilver: true},
 		{name: "x-api-key is needed now", policy: currentPolicy, messagesModel: true, wantXAPIKey: true, wantSilver: true},
@@ -627,4 +636,64 @@ func TestStartupSyncAfterReconcileEnvtest(t *testing.T) {
 			g.Expect(after.GetGeneration()).To(Equal(before.GetGeneration()), "the policy was written")
 		})
 	}
+
+	t.Run("many subscriptions select a missing guardrail", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+
+		// given 150 pairs of subscription and model, and a MaaSAuthPolicy that was fine before
+		models := make([]maasv1alpha1.ModelSubscriptionRef, 0, 10)
+		for i := range 10 {
+			model := newMaaSModelRef(fmt.Sprintf("bulk-%d", i), "llm", "ExternalModel", "bulk")
+			g.Expect(c.Create(ctx, model)).To(Succeed())
+			model.Status.ResolvedTenantRef = tenantreconcile.DefaultAITenantName
+			g.Expect(c.Status().Update(ctx, model)).To(Succeed())
+			models = append(models, maasv1alpha1.ModelSubscriptionRef{Name: model.Name, Namespace: model.Namespace, TokenRateLimits: []maasv1alpha1.TokenRateLimit{{Limit: 100, Window: "1m"}}})
+		}
+		for i := range 15 {
+			subscription := newMaaSSubscription(fmt.Sprintf("bulk-%d", i), startupTenantNS, "team", "bulk", 100)
+			subscription.Spec.ModelRefs = models
+			subscription.Spec.Guardrails = testGuardrailAttachments("missing")
+			g.Expect(c.Create(ctx, subscription)).To(Succeed())
+		}
+		key := client.ObjectKey{Namespace: startupTenantNS, Name: "access"}
+		access := &maasv1alpha1.MaaSAuthPolicy{}
+		g.Expect(c.Get(ctx, key, access)).To(Succeed())
+		access.Status.Phase = maasv1alpha1.PhaseActive
+		g.Expect(c.Status().Update(ctx, access)).To(Succeed())
+
+		// when
+		_, err := startupReconciler(c).Reconcile(ctx, ctrl.Request{NamespacedName: key})
+
+		// then the status fits into the condition
+		g.Expect(err).To(MatchError(errGuardrailsUnresolved))
+		g.Expect(c.Get(ctx, key, access)).To(Succeed())
+		g.Expect(access.Status.Phase).To(Equal(maasv1alpha1.PhaseFailed))
+		g.Expect(apimeta.FindStatusCondition(access.Status.Conditions, "Ready").Message).To(ContainSubstring("more"))
+	})
+
+	t.Run("AIGuardrail is not installed", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+
+		// given
+		_, err := startupReconciler(c).reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false, startupTenantNS, "", startupGatewayNS, startupGateway,
+			knownGuardrails(guardrailHeader{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}))
+		g.Expect(err).NotTo(HaveOccurred())
+		before := startupGatewayPolicy(ctx, g, c).GetGeneration()
+		g.Expect(envtest.UninstallCRDs(cfg, envtest.CRDInstallOptions{Scheme: s, CRDs: []*apiextensionsv1.CustomResourceDefinition{
+			schemalessCRD(aigatewayv1alpha1.GroupVersion.WithKind("AIGuardrail"), "aiguardrails"),
+		}})).To(Succeed())
+		g.Eventually(func() bool {
+			return apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Name: "aiguardrails.aigateway.opendatahub.io"}, &apiextensionsv1.CustomResourceDefinition{}))
+		}).WithTimeout(20 * time.Second).Should(BeTrue())
+
+		// when
+		release := make(chan struct{})
+		close(release)
+		startController(t, func(c client.Client) client.Client { return c }, release)
+
+		// then the policy still gets its updates
+		g.Eventually(func() int64 { return startupGatewayPolicy(ctx, g, c).GetGeneration() }).WithTimeout(20 * time.Second).Should(BeNumerically(">", before))
+	})
 }
