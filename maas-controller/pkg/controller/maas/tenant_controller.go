@@ -205,14 +205,11 @@ func (r *TenantReconciler) enqueueTenantForAITenant(_ context.Context, obj clien
 	}}}
 }
 
-// mapConfigToMaasTenantConfigs maps a Config change to reconcile requests for MaasTenantConfig
-// resources so platform operands stay aligned with the cluster Config.
-func (r *TenantReconciler) mapConfigToMaasTenantConfigs(ctx context.Context, _ client.Object) []reconcile.Request {
+// enqueueAllTenants enqueues every tenant when namespace discovery is on, and the default
+// tenant otherwise. It serves objects that all tenants depend on, such as Config.
+func (r *TenantReconciler) enqueueAllTenants(ctx context.Context, obj client.Object) []reconcile.Request {
 	if !r.TenantNamespaceDiscoveryEnabled {
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{
-			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
-			Namespace: r.TenantNamespace,
-		}}}
+		return r.enqueueDefaultTenant(ctx, obj)
 	}
 
 	var tenantList maasv1alpha1.MaasTenantConfigList
@@ -267,10 +264,13 @@ func (r *TenantReconciler) inTenantPlatformNamespaces() predicate.Predicate {
 }
 
 // managedTenantNetworkPolicy matches operand NetworkPolicies owned by TenantReconciler.
+// An update passes when either side matches: a policy whose labels someone removed has to
+// be applied again.
 func managedTenantNetworkPolicy() predicate.Predicate {
-	return predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return isManagedTenantNetworkPolicyLabels(o.GetLabels())
-	})
+	managed := func(o client.Object) bool { return isManagedTenantNetworkPolicyLabels(o.GetLabels()) }
+	funcs := predicate.NewPredicateFuncs(managed)
+	funcs.UpdateFunc = func(e event.UpdateEvent) bool { return managed(e.ObjectOld) || managed(e.ObjectNew) }
+	return funcs
 }
 
 func isManagedTenantNetworkPolicyLabels(labels map[string]string) bool {
@@ -302,7 +302,7 @@ func (r *TenantReconciler) mapNetworkPolicyToMaasTenantConfigs(ctx context.Conte
 	// Any tenant can restore a shared policy. Enqueue all of them, because the default one
 	// may be deleted or Unmanaged and would then not apply it.
 	if tenantreconcile.IsSharedNetworkPolicyName(np.GetName()) {
-		return r.mapConfigToMaasTenantConfigs(ctx, obj)
+		return r.enqueueAllTenants(ctx, obj)
 	}
 	return r.enqueueLabeledTenant(ctx, obj)
 }
@@ -388,7 +388,7 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		)).
 		Watches(
 			&maasv1alpha1.Config{},
-			handler.EnqueueRequestsFromMapFunc(r.mapConfigToMaasTenantConfigs),
+			handler.EnqueueRequestsFromMapFunc(r.enqueueAllTenants),
 			builder.WithPredicates(configResourceDefault()),
 		).
 		Watches(

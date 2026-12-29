@@ -8,7 +8,11 @@ import (
 	netwv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
@@ -54,6 +58,46 @@ func TestIsManagedTenantNetworkPolicyLabels(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The watch has to enqueue the tenants for an edit that removes the labels, because the
+// changed policy no longer matches on its own.
+func TestNetworkPolicyWatchSeesRemovedLabels(t *testing.T) {
+	const infraNS = "redhat-ai-gateway-infra"
+	tenant := types.NamespacedName{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: "ai-tenant-team-a"}
+	r := &TenantReconciler{
+		Client: fake.NewClientBuilder().WithScheme(aitenantTestScheme(t)).WithObjects(&maasv1alpha1.MaasTenantConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: tenant.Name, Namespace: tenant.Namespace},
+		}).Build(),
+		AppNamespace:                    infraNS,
+		TenantNamespace:                 "models-as-a-service",
+		TenantNamespaceDiscoveryEnabled: true,
+	}
+	labeled := &netwv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+		Name: "maas-api-allow-cleanup", Namespace: infraNS,
+		Labels: map[string]string{tenantreconcile.LabelODHAppPrefix + "/" + tenantreconcile.ComponentName: "true"},
+	}}
+	unlabeled := labeled.DeepCopy()
+	unlabeled.Labels = nil
+
+	enqueued := func(e event.UpdateEvent) []types.NamespacedName {
+		queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+		defer queue.ShutDown()
+		if managedTenantNetworkPolicy().Update(e) {
+			handler.EnqueueRequestsFromMapFunc(r.mapNetworkPolicyToMaasTenantConfigs).Update(t.Context(), e, queue)
+		}
+		var got []types.NamespacedName
+		for queue.Len() > 0 {
+			req, _ := queue.Get()
+			got = append(got, req.NamespacedName)
+			queue.Done(req)
+		}
+		return got
+	}
+
+	assert.Equal(t, []types.NamespacedName{tenant}, enqueued(event.UpdateEvent{ObjectOld: labeled, ObjectNew: unlabeled}), "labels removed")
+	assert.Equal(t, []types.NamespacedName{tenant}, enqueued(event.UpdateEvent{ObjectOld: unlabeled, ObjectNew: labeled}), "labels restored")
+	assert.Empty(t, enqueued(event.UpdateEvent{ObjectOld: unlabeled, ObjectNew: unlabeled}), "a policy of someone else")
 }
 
 func TestMapNetworkPolicyToMaasTenantConfigs(t *testing.T) {
