@@ -3517,6 +3517,8 @@
 <p>Subscription selection and caching use the <strong><code>celGroups</code></strong> CEL constant in the same file: <strong><code>auth.metadata.apiKeyValidation.groups</code></strong> when API key metadata exists; otherwise <strong><code>auth.identity.groups</code></strong> if present, else <strong><code>auth.identity.user.groups</code></strong>. For TokenReview, inspect <strong><code>auth.identity.user.groups</code></strong>, not <code>groups_str</code> from <code>filters.identity</code>.</p>
 <h3 id="oidc-path">OIDC path</h3>
 <p>When a JWT carries a groups claim, Authorino may populate <strong><code>auth.identity.groups</code></strong>. <strong><code>celGroups</code></strong> uses that branch before falling back to <strong><code>auth.identity.user.groups</code></strong>.</p>
+<p>The user name is <code>sub</code> or <code>preferred_username</code>, depending on the <code>AITenant</code> (see <a href="../../advanced-administration/external-oidc/#user-identity">User identity</a>). <strong><code>oidcConfig.tokenUsername</code></strong> picks the CEL expression, and the subscription callback, the cache key, <code>auth.identity.userid</code> and <code>X-MaaS-Username</code> all use it. maas-api takes the user name from <code>X-MaaS-Username</code>, and accepts it only when it equals one of the two claims in the verified identity envelope. The consumer portal calls <code>/v1/logs</code> with the envelope but without <code>X-MaaS-Username</code>. maas-api then reads its own <code>AITenant</code> to choose the claim.</p>
+<p>A tenant that uses <code>sub</code> also sends the issuer of the token, in <code>X-MaaS-Issuer</code>, with every request for API keys. maas-api stores it with a new key and takes user name and issuer together for the owner of a key. Both headers are in one priority group of the policy, so that one does not arrive without the other.</p>
 <h3 id="tokenratelimitpolicy-maassubscription_controllergo">TokenRateLimitPolicy (<code>maassubscription_controller.go</code>)</h3>
 <p>TRLP <strong><code>when</code></strong> predicates match <strong><code>auth.identity.selected_subscription_id</code></strong> for subscriptions created after the short-ID rollout and <strong><code>auth.identity.selected_subscription_key</code></strong> for pre-upgrade subscriptions. Using <strong><code>groups_str</code></strong> for rate limits is <strong>obsolete</strong>.</p>
 <h3 id="troubleshooting-which-field-to-inspect">Troubleshooting: which field to inspect</h3>
@@ -3623,7 +3625,7 @@
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 16, 2026 21:42:00 UTC">December 16, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 29, 2026 19:43:41 UTC">December 29, 2026</span>
   </span>
 
     

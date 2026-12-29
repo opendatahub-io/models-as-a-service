@@ -2231,6 +2231,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#user-identity" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        User identity
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3426,6 +3437,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#user-identity" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        User identity
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -3713,6 +3735,55 @@ The public API key response does not include the flag for exact matching.
 OIDC groups without organization claims and OpenShift groups also keep the allowlist <code>[A-Za-z0-9:#._/ -]</code>.
 MaaS still reserves names that start with a canonical lowercase UUID and <code>/</code>.
 MaaS uses the same allowlist for every authenticated group, so every group that can authenticate can also mint an API key.</p>
+<h3 id="user-identity">User identity</h3>
+<p>MaaS identifies an external OIDC user by one claim of the token. API keys, <code>users</code> lists in <code>MaaSSubscription</code> and <code>MaaSAuthPolicy</code>, Kubernetes RBAC checks, per-user rate limits and usage data all use its value. Which claim it is depends on the tenant:</p>
+<table>
+<thead>
+<tr>
+<th>Tenant</th>
+<th>Claim</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>AITenant</code> created on RHOAI 3.6.1 or later</td>
+<td><code>sub</code></td>
+</tr>
+<tr>
+<td><code>AITenant</code> that existed before the upgrade to RHOAI 3.6.1, or replaces a legacy <code>Tenant</code></td>
+<td><code>preferred_username</code>, or <code>sub</code> when the token has none. After RHOAI 3.5.7, the claim it used there</td>
+</tr>
+<tr>
+<td>Legacy <code>Tenant</code> without an <code>AITenant</code></td>
+<td><code>preferred_username</code>, or <code>sub</code> when the token has none</td>
+</tr>
+</tbody>
+</table>
+<p>Prefer <code>sub</code>. It is unique at the identity provider and does not change.</p>
+<p>A tenant that uses <code>sub</code> needs the claim in the access token. MaaS refuses tokens without it. Keycloak 25 and later add it through the client scope <code>basic</code>, which must be assigned to the client.</p>
+<p>On upgrade, the controller sets the annotation <code>maas.opendatahub.io/use-oidc-sub: "false"</code> on every existing <code>AITenant</code>, so nothing changes for its users. It does this once and records it in the <code>OIDCIdentityModeDefaulted</code> condition. If the annotation is refused, for example by an admission policy, the tenant keeps the login name and has an <code>OIDCIdentityModeNotRecorded</code> event.</p>
+<ul>
+<li>Tenants that have the condition from RHOAI 3.5.7 keep the claim they use there. RHOAI 3.6.0 starts on their database only after a manual repair. Keys created there, and until the rollout of the next release has finished, are owned by the login name.</li>
+<li>An <code>AITenant</code> that is deleted and created again counts as new. One whose <code>MaasTenantConfig</code> is created before it or together with it counts as existing.</li>
+<li>For a new tenant, the choice is only in the status, which backup tools such as Velero do not restore by default. Set the annotation to <code>"true"</code> on a tenant that uses <code>sub</code> before you back it up.</li>
+</ul>
+<p>Before you switch a tenant to <code>sub</code>, check that its access tokens have the claim. This must not print <code>null</code>:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nb">echo</span><span class="w"> </span><span class="s2">"</span><span class="nv">$TOKEN</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>jq<span class="w"> </span>-rR<span class="w"> </span><span class="s1">'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | .sub'</span>
+</code></pre></div>
+<p>Then remove the annotation:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>kubectl<span class="w"> </span>annotate<span class="w"> </span>aitenant<span class="w"> </span>&lt;name&gt;<span class="w"> </span>-n<span class="w"> </span>ai-tenants<span class="w"> </span>maas.opendatahub.io/use-oidc-sub-
+</code></pre></div>
+<p>Set it to <code>"false"</code> to go back to the login name. If you keep the <code>AITenant</code> in Git, keep the annotation there too: a tool that replaces the object would remove it and switch the tenant.</p>
+<p>Existing API keys are not changed by a switch:</p>
+<ul>
+<li>They keep working, and keep the owner they were created with.</li>
+<li>Their owners can no longer list or revoke them. A user owns the keys that were created with the same kind of identity: a login name, or a <code>sub</code> together with its issuer. They can create new keys. An administrator can still find the old keys with the <code>username</code> filter, or with <code>identityFormat</code> in <code>POST /v1/api-keys/search</code> (<code>name</code> for login names, <code>sub</code> for subjects), and revoke them.</li>
+<li>The same applies to keys that were created on RHOAI 3.6.0 in a tenant that uses <code>sub</code> on a later release.</li>
+<li>A change of <code>issuerUrl</code> has the same effect in a tenant that uses <code>sub</code>, because its keys belong to the <code>sub</code> of the old issuer.</li>
+<li>Add the <code>sub</code> values to <code>users</code> lists and RoleBindings before you switch. Keep the login names in <code>users</code> lists while old keys are in use. Entries for groups need no change.</li>
+<li>New keys start with new per-user rate-limit counters, and appear under the new name in usage data.</li>
+</ul>
+<p>A key also stores the display name of its user and, when it is owned by a <code>sub</code>, the issuer of the token. They are returned as <code>displayName</code> and <code>issuer</code>. The display name is for information only. The issuer is part of the owner of the key: the same <code>sub</code> of another issuer does not own it.</p>
 <h2 id="authentication-evaluation-order">Authentication evaluation order</h2>
 <p>The gateway-level <code>maas-gateway-auth</code> AuthPolicy evaluates authenticators in priority order. A request succeeds when <strong>any</strong> matching authenticator validates the token:</p>
 <table>
@@ -3751,8 +3822,8 @@ MaaS uses the same allowlist for every authenticated group, so every group that 
 <p>Call the MaaS management API:</p>
 </li>
 </ol>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>curl<span class="w"> </span>-H<span class="w"> </span><span class="s2">"Authorization: Bearer &lt;user-access-token&gt;"</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span>https://&lt;maas-gateway-url&gt;/maas-api/v1/models
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>curl<span class="w"> </span>-H<span class="w"> </span><span class="s2">"Authorization: Bearer &lt;user-access-token&gt;"</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span>https://&lt;maas-gateway-url&gt;/maas-api/v1/models
 </code></pre></div>
 <p>If authentication succeeds, the API returns models available to the groups in your token. An empty list usually means the token is valid but the user has no matching subscription groups.</p>
 <p>For Keycloak-specific IdP setup and token generation examples, see <a href="https://github.com/opendatahub-io/models-as-a-service/blob/main/docs/samples/install/keycloak/README.md">Keycloak Configuration</a>.</p>
@@ -3830,7 +3901,7 @@ MaaS uses the same allowlist for every authenticated group, so every group that 
 <p>See <a href="../../observability/metrics-and-dashboards/">Metrics &amp; Dashboards</a> for all Authorino metrics.</p>
 <h2 id="troubleshooting-oidcready-condition">Troubleshooting: OIDCReady condition</h2>
 <p>The MaaS controller probes the issuer's discovery document and JWKS endpoint and reports the outcome as the <code>OIDCReady</code> condition on the <code>AITenant</code>. It is re-probed every 5 minutes while the condition is <code>False</code> (every 30 seconds while <code>Unknown</code>), so issuer recovery and trusted-CA fixes are picked up without editing the <code>AITenant</code>. A <code>True</code> condition is not re-probed on a timer: it is refreshed whenever the <code>AITenant</code> is reconciled (for example after a spec change or a <code>MaasTenantConfig</code> update). A transition to <code>False</code> also emits a warning event (visible in <code>oc describe</code>). <code>OIDCReady</code> is independent of <code>Ready</code>: API-key access keeps working during an OIDC outage, so an OIDC failure never marks the tenant degraded.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>oc<span class="w"> </span>get<span class="w"> </span>aitenant<span class="w"> </span>&lt;name&gt;<span class="w"> </span>-n<span class="w"> </span>&lt;ns&gt;<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.conditions[?(@.type=="OIDCReady")]}'</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>oc<span class="w"> </span>get<span class="w"> </span>aitenant<span class="w"> </span>&lt;name&gt;<span class="w"> </span>-n<span class="w"> </span>&lt;ns&gt;<span class="w"> </span>-o<span class="w"> </span><span class="nv">jsonpath</span><span class="o">=</span><span class="s1">'{.status.conditions[?(@.type=="OIDCReady")]}'</span>
 </code></pre></div>
 <table>
 <thead>
@@ -3983,7 +4054,7 @@ MaaS uses the same allowlist for every authenticated group, so every group that 
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 1, 2026 08:53:46 UTC">December 1, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 29, 2026 19:43:41 UTC">December 29, 2026</span>
   </span>
 
     
