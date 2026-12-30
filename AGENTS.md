@@ -62,6 +62,14 @@ make build    # full pipeline: tidy, lint, test, binary
 
 If you change any file under `maas-controller/api/` or modify `//+kubebuilder:rbac:` markers anywhere in `maas-controller/`, you **must** run `make -C maas-controller generate manifests` and include the generated files in your commit. CI will reject PRs with stale generated code.
 
+## Database migrations
+
+A file in `maas-api/db/schema/` has to be safe to apply twice: the second run must change neither the schema nor the data. After an interrupted start, `maas-api` applies the last file again, also when PostgreSQL had completed it.
+
+- Use `IF NOT EXISTS` and `IF EXISTS`, and a `WHERE` in an `UPDATE` that skips the rows it has changed before.
+- Do not end the transaction in a file with `COMMIT` or `ROLLBACK`.
+- CI doesn't check this yet. Run it in `maas-api/` with a PostgreSQL database: `TEST_DATABASE_URL=<url> go test -tags integration -run FilesApplyTwice ./internal/api_keys`.
+
 ## RBAC changes: parent operator repos (required)
 
 RBAC for maas-controller is also consumed by parent operators. Any change that affects ClusterRole/Role rules, bindings, or `//+kubebuilder:rbac:` markers (including regenerated `deployment/base/maas-controller/rbac/` manifests) **must** be mirrored in both:

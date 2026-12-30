@@ -50,6 +50,41 @@ func TestMigrateSchema_FailsWhenLockIsNotReleased(t *testing.T) {
 	}
 }
 
+func TestMigrateSchema_DirtyVersion(t *testing.T) {
+	files, err := iofs.New(fstest.MapFS{
+		"0001_a.up.sql": {Data: []byte("a")},
+		"0003_c.up.sql": {Data: []byte("c")},
+		"0004_d.up.sql": {Data: []byte("d")},
+	}, ".")
+	require.NoError(t, err)
+
+	t.Run("applies the file again", func(t *testing.T) {
+		for version, want := range map[int][]string{1: {"a", "c", "d"}, 3: {"c", "d"}, 4: {"d"}} {
+			driver := &stub.Stub{CurrentVersion: version, IsDirty: true}
+
+			_, err := migrateSchema(driver, files, 4, logger.Development())
+
+			require.NoError(t, err)
+			assert.Equal(t, append([]string{noLockTimeoutSQL, migrationLockTimeoutSQL}, want...), driver.MigrationSequence)
+			assert.Equal(t, 4, driver.CurrentVersion)
+			assert.False(t, driver.IsDirty)
+		}
+	})
+
+	t.Run("fails without the file", func(t *testing.T) {
+		for _, version := range []int{2, 5} {
+			driver := &stub.Stub{CurrentVersion: version, IsDirty: true}
+
+			_, err := migrateSchema(driver, files, 4, logger.Development())
+
+			require.ErrorContains(t, err, "this build has no migration file for it")
+			assert.Empty(t, driver.MigrationSequence)
+			assert.Equal(t, version, driver.CurrentVersion)
+			assert.True(t, driver.IsDirty)
+		}
+	})
+}
+
 func TestLatestVersion(t *testing.T) {
 	tests := []struct {
 		name  string
