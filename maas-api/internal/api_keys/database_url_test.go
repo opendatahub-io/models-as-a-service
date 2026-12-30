@@ -9,7 +9,7 @@ import (
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/logger"
 )
 
-func TestEncodeCredentials(t *testing.T) {
+func TestEscapeRawAt(t *testing.T) {
 	//nolint:gosec // G101: made-up credentials
 	tests := []struct{ name, url, want string }{
 		{
@@ -43,6 +43,21 @@ func TestEncodeCredentials(t *testing.T) {
 			want: "postgresql://user:p#a?s@db.example.com:5432/db",
 		},
 		{
+			name: "raw @ and # in password",
+			url:  "postgresql://user@server:P@ss#2026@db.example.com/db",
+			want: "postgresql://user%40server:P%40ss#2026@db.example.com/db",
+		},
+		{
+			name: "raw ? in password that looks like a port and parameters",
+			url:  "postgresql://user:2026?a=b@db.example.com/db",
+			want: "postgresql://user:2026?a=b@db.example.com/db",
+		},
+		{
+			name: "raw @ and several IPv6 hosts",
+			url:  "postgresql://user:p@ss@[::1]:5432,[::2]:5432/db",
+			want: "postgresql://user:p%40ss@[::1]:5432,[::2]:5432/db",
+		},
+		{
 			name: "@ in database and query",
 			url:  "postgresql://user:pass@db.example.com/d@b?application_name=a@b",
 			want: "postgresql://user:pass@db.example.com/d@b?application_name=a@b",
@@ -62,10 +77,25 @@ func TestEncodeCredentials(t *testing.T) {
 			url:  "postgresql://db.example.com:5432/db?user=user@server",
 			want: "postgresql://db.example.com:5432/db?user=user@server",
 		},
+		{
+			name: "no credentials and no database",
+			url:  "postgresql://db.example.com?user=a@b",
+			want: "postgresql://db.example.com?user=a%40b",
+		},
+		{
+			name: "raw @ in password and user in query",
+			url:  "postgresql://user:p@ss@db.example.com?user=other",
+			want: "postgresql://user:p%40ss@db.example.com?user=other",
+		},
+		{
+			name: "no credentials and no database, several @ in query",
+			url:  "postgresql://db.example.com:5432?password=p@s@s&user=user@server&dbname=db",
+			want: "postgresql://db.example.com:5432?password=p%40s%40s&user=user%40server&dbname=db",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, encodeCredentials(tt.url))
+			assert.Equal(t, tt.want, escapeRawAt(tt.url))
 		})
 	}
 }

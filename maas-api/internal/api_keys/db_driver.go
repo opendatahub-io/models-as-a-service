@@ -71,9 +71,9 @@ func NewPostgresStoreFromURLs(ctx context.Context, log *logger.Logger, writeURL,
 		if err := validateDatabaseURL(readURL); err != nil {
 			return nil, fmt.Errorf("invalid database URL: read-only database %w", err)
 		}
-		readURL = encodeCredentials(readURL)
+		readURL = escapeRawAt(readURL)
 	}
-	writeURL = encodeCredentials(writeURL)
+	writeURL = escapeRawAt(writeURL)
 
 	writeDB, err := sql.Open("pgx", writeURL)
 	if err != nil {
