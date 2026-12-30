@@ -3053,7 +3053,7 @@ class TestDegradedSubscriptionFiltering:
                         {
                             "type": "Ready",
                             "status": "False",
-                            "reason": "Failed",
+                            "reason": "ReconcileFailed",
                             "message": "Subscription failed",
                             "lastTransitionTime": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
                         }

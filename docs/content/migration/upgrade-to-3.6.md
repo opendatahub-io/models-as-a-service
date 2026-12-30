@@ -1,5 +1,25 @@
 # Upgrade to 3.6
 
+## From RHOAI 3.5.7
+
+Upgrade directly to RHOAI **3.6.1** or later. `maas-api` 3.6.0 does not start on a database that 3.5.7 has used, because it does not know the migrations that 3.5.7 has applied.
+
+Tenants keep the claim that identifies their external OIDC users. See [User identity](../advanced-administration/external-oidc.md#user-identity).
+
+## From RHOAI 3.6.0
+
+All tenants use one database. The first `maas-api` of RHOAI 3.6.1 that starts adds two columns to its API key table. A `maas-api` pod of 3.6.0 keeps working on that database, but one that starts afterwards fails with `no migration found for version 9` until its tenant runs 3.6.1 too.
+
+## RHCL 1.5.1 or later
+
+RHOAI 3.6 requires Red Hat Connectivity Link (RHCL) **1.5.1 or later**. The default `stable` OLM channel installs RHCL 1.4.x, so switch the RHCL Subscription channel to `stable-1.5`, then check that the installed CSV is `rhcl-operator.v1.5.1` or later:
+
+```bash
+kubectl get subscription -A -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,VERSION:.status.installedCSV' | grep -i rhcl
+```
+
+On RHCL 1.5.0, the gateway closes every request still open after about 45 s. See [Version Compatibility](../install/prerequisites.md#version-compatibility) for this and the RHCL 1.4.x issue.
+
 ## Recommended downtime
 
 When upgrading from RHOAI **3.5** to **3.6**, schedule a **short maintenance window**.

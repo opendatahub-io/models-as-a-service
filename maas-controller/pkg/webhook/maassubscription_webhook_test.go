@@ -107,6 +107,45 @@ func TestMaaSSubscriptionValidator_ValidateCreate(t *testing.T) {
 			wantErr:     true,
 			errContains: "spec.rateLimitIdentity",
 		},
+		{
+			name: "allow create with inference priority class",
+			subscription: &maasv1alpha1.MaaSSubscription{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sub",
+					Namespace: "ai-tenant-redteam",
+				},
+				Spec: maasv1alpha1.MaaSSubscriptionSpec{
+					InferencePriorityClass: maasv1alpha1.InferencePriorityClassSheddable,
+				},
+			},
+			tenant: &maasv1alpha1.Tenant{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "default-tenant",
+					Namespace: "ai-tenant-redteam",
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "reject create with unknown inference priority class",
+			subscription: &maasv1alpha1.MaaSSubscription{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-sub",
+					Namespace: "ai-tenant-redteam",
+				},
+				Spec: maasv1alpha1.MaaSSubscriptionSpec{
+					InferencePriorityClass: "CRITICAL",
+				},
+			},
+			tenant: &maasv1alpha1.Tenant{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "default-tenant",
+					Namespace: "ai-tenant-redteam",
+				},
+			},
+			wantErr:     true,
+			errContains: "spec.inferencePriorityClass",
+		},
 	}
 
 	for _, tt := range tests {
@@ -195,6 +234,18 @@ func TestMaaSSubscriptionValidator_ValidateUpdate(t *testing.T) {
 			wantErr:     true,
 			errContains: "spec.rateLimitIdentity",
 		},
+		{
+			name: "allow critical to sheddable class update",
+			old:  withPriorityClass(maasv1alpha1.InferencePriorityClassCritical),
+			new:  withPriorityClass(maasv1alpha1.InferencePriorityClassSheddable),
+		},
+		{
+			name:        "reject case-variant class via ValidateUpdate",
+			old:         withPriorityClass(""),
+			new:         withPriorityClass("Critical"),
+			wantErr:     true,
+			errContains: "spec.inferencePriorityClass",
+		},
 	}
 
 	for _, tt := range tests {
@@ -207,6 +258,18 @@ func TestMaaSSubscriptionValidator_ValidateUpdate(t *testing.T) {
 				t.Fatalf("ValidateUpdate() error = %v, want error containing %q", err, tt.errContains)
 			}
 		})
+	}
+}
+
+func withPriorityClass(class string) *maasv1alpha1.MaaSSubscription {
+	return &maasv1alpha1.MaaSSubscription{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-sub",
+			Namespace: "ai-tenant-test",
+		},
+		Spec: maasv1alpha1.MaaSSubscriptionSpec{
+			InferencePriorityClass: class,
+		},
 	}
 }
 

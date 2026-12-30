@@ -16,6 +16,7 @@ By default, when a `MaaSSubscription` is deleted, its finalizer waits for a subs
 | tokenMetadata | TokenMetadata | No | Metadata for token attribution and metering. `tokenMetadata.organizationId` is the legacy fallback when `organization.id` is unset. |
 | priority | int32 | No | Subscription priority when user has multiple (higher = higher priority; default: 0) |
 | inferencePriority | int32 | No | Scheduling priority for inference requests made under this subscription (signed; higher = scheduled first, negative = below the scheduler default). Independent of `priority`, which only selects among subscriptions. Omitting the field creates no InferenceObjective and the scheduler applies priority `0`; setting it explicitly to `0` creates an InferenceObjective with priority `0`. |
+| inferencePriorityClass | string | No | Static llm-d request class: `critical` or `sheddable`. Defaults to `critical`. Independent of `inferencePriority`; it never creates or changes an InferenceObjective. |
 
 ## SubscriptionOrganization
 
@@ -78,6 +79,10 @@ By default, when a `MaaSSubscription` is deleted, its finalizer waits for a subs
 When `inferencePriority` is set, the `InferenceObjectivesReady` condition summarizes these entries. It is `True` when every model is ready; otherwise it is `False` with the most severe reason. The condition is removed when `inferencePriority` is unset.
 
 Request priority never fails a subscription. When `inferencePriority` is set and a model reports `ReconcileFailed`, `ObjectiveConflict`, `NotOnTenantGateway`, or `Unsupported`, an otherwise `Active` subscription becomes `Degraded`, which keeps access. Pending states and a missing InferenceObjective API do not change the phase. The status reports controller progress, not confirmation that the inference scheduler has applied the priority.
+
+## Status: BillingAttributionWarning
+
+The controller sets `BillingAttributionWarning` to `True` with reason `NoOrganization` when `spec.organization` is not set. This is a non-fatal warning: inference remains available, but usage cannot be attributed to a stable organization for billing. Legacy `spec.tokenMetadata.organizationId` may still be used by existing telemetry, but it does not clear this warning because it is not the stable subscription organization association. The condition is removed when `spec.organization.id` is present.
 
 ## Annotations
 

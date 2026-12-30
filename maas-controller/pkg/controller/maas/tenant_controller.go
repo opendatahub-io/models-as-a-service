@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
@@ -74,6 +73,8 @@ type TenantReconciler struct {
 	GatewayName string
 	// GatewayNamespace is the namespace of the Gateway resource resolved from cmd/manager flags.
 	GatewayNamespace string
+	// AITenantNamespace holds the claims checked before changing Gateway AuthPolicies.
+	AITenantNamespace string
 	// cleanupOnce ensures legacy maas-api cleanup runs at most once per controller lifetime
 	cleanupOnce sync.Once
 	// cleanupMu protects cleanupCompleted
@@ -204,19 +205,16 @@ func (r *TenantReconciler) enqueueTenantForAITenant(_ context.Context, obj clien
 	}}}
 }
 
-// mapConfigToMaasTenantConfigs maps a Config change to reconcile requests for MaasTenantConfig
-// resources so platform operands stay aligned with the cluster Config.
-func (r *TenantReconciler) mapConfigToMaasTenantConfigs(ctx context.Context, _ client.Object) []reconcile.Request {
+// enqueueAllTenants enqueues every tenant when namespace discovery is on, and the default
+// tenant otherwise. It serves objects that all tenants depend on, such as Config.
+func (r *TenantReconciler) enqueueAllTenants(ctx context.Context, obj client.Object) []reconcile.Request {
 	if !r.TenantNamespaceDiscoveryEnabled {
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{
-			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
-			Namespace: r.TenantNamespace,
-		}}}
+		return r.enqueueDefaultTenant(ctx, obj)
 	}
 
 	var tenantList maasv1alpha1.MaasTenantConfigList
 	if err := r.List(ctx, &tenantList); err != nil {
-		oteljson.FromContext(ctx).Error(err, "failed to list MaasTenantConfigs for Config change mapping")
+		oteljson.FromContext(ctx).Error(err, "failed to list MaasTenantConfigs to enqueue all tenants")
 		return nil
 	}
 	requests := make([]reconcile.Request, 0, len(tenantList.Items))
@@ -266,10 +264,13 @@ func (r *TenantReconciler) inTenantPlatformNamespaces() predicate.Predicate {
 }
 
 // managedTenantNetworkPolicy matches operand NetworkPolicies owned by TenantReconciler.
+// An update passes when either side matches: a policy whose labels someone removed has to
+// be applied again.
 func managedTenantNetworkPolicy() predicate.Predicate {
-	return predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return isManagedTenantNetworkPolicyLabels(o.GetLabels())
-	})
+	managed := func(o client.Object) bool { return isManagedTenantNetworkPolicyLabels(o.GetLabels()) }
+	funcs := predicate.NewPredicateFuncs(managed)
+	funcs.UpdateFunc = func(e event.UpdateEvent) bool { return managed(e.ObjectOld) || managed(e.ObjectNew) }
+	return funcs
 }
 
 func isManagedTenantNetworkPolicyLabels(labels map[string]string) bool {
@@ -297,6 +298,11 @@ func (r *TenantReconciler) mapNetworkPolicyToMaasTenantConfigs(ctx context.Conte
 	}
 	if !r.isTenantPlatformNamespace(np.GetNamespace()) || !isManagedTenantNetworkPolicyLabels(np.GetLabels()) {
 		return nil
+	}
+	// Any tenant can restore a shared policy. Enqueue all of them, because the default one
+	// may be deleted or Unmanaged and would then not apply it.
+	if tenantreconcile.IsSharedNetworkPolicyName(np.GetName()) {
+		return r.enqueueAllTenants(ctx, obj)
 	}
 	return r.enqueueLabeledTenant(ctx, obj)
 }
@@ -382,7 +388,7 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		)).
 		Watches(
 			&maasv1alpha1.Config{},
-			handler.EnqueueRequestsFromMapFunc(r.mapConfigToMaasTenantConfigs),
+			handler.EnqueueRequestsFromMapFunc(r.enqueueAllTenants),
 			builder.WithPredicates(configResourceDefault()),
 		).
 		Watches(
@@ -418,19 +424,6 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.mapPluginsConfigMapToMaasTenantConfigs),
 			builder.WithPredicates(r.inTenantPlatformNamespaces(), ippPluginsConfigMapChanged()),
-		).
-		// A route that serves the Batch API gets the tenant's batch creation limit.
-		Watches(
-			&gatewayapiv1.HTTPRoute{},
-			handler.EnqueueRequestsFromMapFunc(r.mapHTTPRouteToMaasTenantConfigs),
-			builder.WithPredicates(batchRouteChanged()),
-		).
-		// Tenants that share a Batch API route report it when their creation limits
-		// differ, so a change of one tenant's limit reaches the others on such a route.
-		Watches(
-			&maasv1alpha1.MaasTenantConfig{},
-			handler.EnqueueRequestsFromMapFunc(r.mapMaasTenantConfigToRouteSharers),
-			builder.WithPredicates(batchCreationRateChanged()),
 		)
 
 	const authCRD = "authentications.config.openshift.io"
@@ -499,115 +492,6 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return nil
 }
 
-// batchRouteChanged passes HTTPRoute events that can add or remove a Batch API route. An
-// update passes when either side is one, so a route that stops being one loses its
-// policy, and only when its spec or the Gateways that accept it changed: other status
-// updates, such as the conditions Kuadrant writes, change neither.
-func batchRouteChanged() predicate.Predicate {
-	batchRoute := func(obj client.Object) (*gatewayapiv1.HTTPRoute, bool) {
-		route, ok := obj.(*gatewayapiv1.HTTPRoute)
-		return route, ok && isBatchRoute(route)
-	}
-	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { _, ok := batchRoute(e.Object); return ok },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldRoute, wasBatch := batchRoute(e.ObjectOld)
-			newRoute, isBatch := batchRoute(e.ObjectNew)
-			if !wasBatch && !isBatch {
-				return false
-			}
-			return oldRoute.GetGeneration() != newRoute.GetGeneration() ||
-				!acceptedRouteParents(oldRoute).Equal(acceptedRouteParents(newRoute))
-		},
-		DeleteFunc:  func(e event.DeleteEvent) bool { _, ok := batchRoute(e.Object); return ok },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
-}
-
-// batchCreationRateChanged passes MaasTenantConfig events that change which creation limit
-// a tenant has: a new or deleted tenant, and an update of the limit.
-func batchCreationRateChanged() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldTenant, okOld := e.ObjectOld.(*maasv1alpha1.MaasTenantConfig)
-			newTenant, okNew := e.ObjectNew.(*maasv1alpha1.MaasTenantConfig)
-			return okOld && okNew && !sameBatchCreationRate(batchCreationRate(oldTenant), batchCreationRate(newTenant))
-		},
-		DeleteFunc:  func(event.DeleteEvent) bool { return true },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-	}
-}
-
-// mapMaasTenantConfigToRouteSharers maps a tenant to the other tenants on a shared Batch
-// API route: one that more than one Gateway accepted, or whose Gateway more than one
-// tenant uses. Only those tenants report another tenant's limit, so without such a route
-// a tenant event reconciles no other tenant. Whether the limits differ is decided in
-// their reconcile.
-//
-// The Gateways are counted as well as the tenants because a deleted tenant may no longer
-// resolve to its Gateway, and the tenant it shared the route with still has to drop its
-// warning.
-func (r *TenantReconciler) mapMaasTenantConfigToRouteSharers(ctx context.Context, obj client.Object) []reconcile.Request {
-	var routes gatewayapiv1.HTTPRouteList
-	if err := r.List(ctx, &routes); err != nil {
-		oteljson.FromContext(ctx).Error(err, "failed to list HTTPRoutes for a batch creation limit change")
-		return nil
-	}
-	var requests []reconcile.Request
-	for i := range routes.Items {
-		route := &routes.Items[i]
-		if !isBatchRoute(route) {
-			continue
-		}
-		gateways := acceptedRouteParents(route)
-		var tenants []reconcile.Request
-		for gateway := range gateways {
-			for _, request := range r.maasTenantConfigsForGateway(ctx, gateway) {
-				if !slices.Contains(tenants, request) {
-					tenants = append(tenants, request)
-				}
-			}
-		}
-		if gateways.Len() < 2 && len(tenants) < 2 {
-			continue
-		}
-		for _, request := range tenants {
-			if request.Namespace != obj.GetNamespace() && !slices.Contains(requests, request) {
-				requests = append(requests, request)
-			}
-		}
-	}
-	return requests
-}
-
-// mapHTTPRouteToMaasTenantConfigs maps a route to the tenants whose Gateway it attaches to
-// or has a status from. A route moved off a Gateway keeps that Gateway's status entry
-// until the Gateway's controller removes it, and only then does the tenant delete its
-// policy: the route as it was before that update names the Gateway in its status alone.
-func (r *TenantReconciler) mapHTTPRouteToMaasTenantConfigs(ctx context.Context, obj client.Object) []reconcile.Request {
-	route, ok := obj.(*gatewayapiv1.HTTPRoute)
-	if !ok {
-		return nil
-	}
-	parentRefs := slices.Clone(route.Spec.ParentRefs)
-	for _, parent := range route.Status.Parents {
-		parentRefs = append(parentRefs, parent.ParentRef)
-	}
-	var requests []reconcile.Request
-	for _, parentRef := range parentRefs {
-		if !parentRefTargetsGateway(parentRef) {
-			continue
-		}
-		for _, request := range r.maasTenantConfigsForGateway(ctx, routeParentGateway(route, parentRef)) {
-			if !slices.Contains(requests, request) {
-				requests = append(requests, request)
-			}
-		}
-	}
-	return requests
-}
-
 // mapGatewayToMaasTenantConfigs re-renders every tenant whose resolved Gateway
 // matches the changed Gateway. The configured default Gateway is always mapped
 // because legacy/default installations may not have an AITenant object yet.
@@ -616,11 +500,6 @@ func (r *TenantReconciler) mapGatewayToMaasTenantConfigs(ctx context.Context, ob
 	if !ok {
 		return nil
 	}
-	return r.maasTenantConfigsForGateway(ctx, client.ObjectKeyFromObject(gateway))
-}
-
-// maasTenantConfigsForGateway returns the tenants whose resolved Gateway is gateway.
-func (r *TenantReconciler) maasTenantConfigsForGateway(ctx context.Context, gateway types.NamespacedName) []reconcile.Request {
 	requests := map[types.NamespacedName]struct{}{}
 	if gateway.Namespace == r.GatewayNamespace && gateway.Name == r.GatewayName {
 		requests[types.NamespacedName{

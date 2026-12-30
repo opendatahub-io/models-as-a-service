@@ -112,6 +112,17 @@ spec:
                 maximum: 2147483647
                 minimum: -2147483648
                 type: integer
+              inferencePriorityClass:
+                default: critical
+                description: |-
+                  InferencePriorityClass is the request-priority class sent to llm-d.
+                  It is independent of InferencePriority and never creates or changes an
+                  InferenceObjective. Omitted values are defaulted to critical for
+                  backward compatibility.
+                enum:
+                - critical
+                - sheddable
+                type: string
               modelRefs:
                 description: ModelRefs defines which models are included with per-model
                   token rate limits
@@ -502,9 +513,13 @@ spec:
                       - ConditionsNotFound
                       - InvalidSpec
                       - Unknown
+                      - NotApplicable
                       - NoPairingFound
                       - GovernancePaired
                       - GovernanceGap
+                      - GovernanceParentMissing
+                      - GovernanceParentTerminating
+                      - GovernanceTenantMismatch
                       - RuntimeHealthy
                       - RuntimeHealthFailure
                       type: string
@@ -580,9 +595,13 @@ spec:
                       - ConditionsNotFound
                       - InvalidSpec
                       - Unknown
+                      - NotApplicable
                       - NoPairingFound
                       - GovernancePaired
                       - GovernanceGap
+                      - GovernanceParentMissing
+                      - GovernanceParentTerminating
+                      - GovernanceTenantMismatch
                       - RuntimeHealthy
                       - RuntimeHealthFailure
                       type: string

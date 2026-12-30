@@ -399,6 +399,7 @@ parallel_rc=0
 serial_rc=0
 nightly_rc=0
 any_pass_collected_tests=false
+any_cluster_test_ran=false
 
 count_pytest_collected() {
     local summary collected=0
@@ -416,39 +417,81 @@ count_pytest_collected() {
     echo "$collected"
 }
 
-# pytest exit 5 = no tests collected (e.g. -k matched only the other marker pass).
+# pytest exits 0 even when every collected test skips. Check the individual
+# JUnit results to see whether a cluster test ran.
+pytest_pass_ran_a_cluster_test() {
+    python - "$@" <<'PY'
+import argparse
+import os
+import sys
+import xml.etree.ElementTree as ET
+
+# Offline checks can pass while every cluster test skips. Match the last
+# part of JUnit's classname so we can exclude a whole module or just the
+# helper class in test_trlp_rate_grouping, whose other tests use the cluster.
+SUITE_CHECKS = {"test_xdist_config", "TestExpectedShapeHelpers", "test_llmisvc_readiness"}
+
+# A caller can override --junitxml in @args.txt, leaving a previous run's
+# successful report at the default path. Resolve the path as pytest does.
+parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, fromfile_prefix_chars="@")
+parser.add_argument("--junitxml", "--junit-xml")
+report = parser.parse_known_args()[0].junitxml
+report = os.path.abspath(os.path.expanduser(os.path.expandvars(report)))
+
+try:
+    cases = ET.parse(report).iter("testcase")
+except (OSError, ET.ParseError) as error:
+    sys.exit(f"cannot read JUnit report {report}: {error}")
+
+ran = any(
+    case.find("skipped") is None and case.get("classname").split(".")[-1] not in SUITE_CHECKS
+    for case in cases
+)
+print("true" if ran else "false")
+PY
+}
+
+# An empty required pass (pytest exit 5) can mean a broken CI marker filter.
+# Serial passes may be empty, e.g. smoke has no serial_exclusive tests.
 run_pytest_pass() {
-    local pass_label="$1"
-    shift
-    local collected=0
-    local rc=0
-
-    collected=$(count_pytest_collected "$@")
-    if [[ "$collected" -eq 0 ]]; then
-        echo "Note: ${pass_label} collected no tests (pytest exit 5 acceptable for this pass)"
-        set +e
-        "$@"
-        rc=$?
-        set -e
-        if [[ "$rc" -eq 0 || "$rc" -eq 5 ]]; then
-            return 0
+    local required=false
+    if [[ "$1" == "--required" ]]; then
+        shift
+        # A path or -k can select only serial tests. Treat any forwarded
+        # arguments as a custom selection to avoid parsing pytest's filters.
+        if [[ ${#extra_pytest_args[@]} -eq 0 ]]; then
+            required=true
         fi
-        return 1
     fi
+    local pass_label="$1" rc=0 ran
+    # pytest and the reader must expand paths like $E2E_PYTEST_PASS.xml identically.
+    local -x E2E_PYTEST_PASS="$2" PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}"
+    shift 2
 
-    any_pass_collected_tests=true
+    if [[ "$(count_pytest_collected pytest "$@")" -gt 0 ]]; then
+        any_pass_collected_tests=true
+    fi
     set +e
-    "$@"
+    pytest "$@"
     rc=$?
     set -e
-    if [[ "$rc" -eq 0 ]]; then
-        return 0
-    fi
     if [[ "$rc" -eq 5 ]]; then
-        echo "Note: ${pass_label} collected no tests at run time (pytest exit 5), treating as success"
+        if [[ "$required" == true ]]; then
+            echo "❌ ERROR: ${pass_label} must not be empty, but pytest collected no tests (exit 5)"
+            return 1
+        fi
+        echo "Note: ${pass_label} collected no tests (pytest exit 5 acceptable for this pass)"
         return 0
     fi
-    return 1
+    if [[ "$rc" -ne 0 ]]; then
+        return 1
+    fi
+    # An unreadable report fails this pass. If every test skipped, another
+    # pass can still satisfy the requirement to run a cluster test.
+    ran=$(pytest_pass_ran_a_cluster_test "$@") || return 1
+    if [[ "$ran" == true ]]; then
+        any_cluster_test_ran=true
+    fi
 }
 
 # Serial tests scale the Kuadrant operator and maas-controller to 0, which
@@ -479,8 +522,7 @@ run_limitador_pass() {
     if [[ "$workers" -gt 1 ]]; then
         xdist_args=(-n "$workers" --dist=loadgroup)
     fi
-    if ! run_pytest_pass "limitador triage" \
-        env E2E_PYTEST_PASS=parallel PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+    if ! run_pytest_pass --required "limitador triage" parallel \
         --maxfail="${E2E_MAXFAIL:-5}" \
         ${xdist_args[@]+"${xdist_args[@]}"} \
         --junitxml="$xml_limitador" \
@@ -495,8 +537,7 @@ run_serial_exclusive_pass() {
     # Always one worker: these tests scale a control plane down or delete a
     # cluster-scoped CRD, so a second lane would observe (or cause) the outage.
     echo "Running E2E pass 2a: exclusive serial tests (-m '${_serial_exclusive_marker}', 1 worker)"
-    if ! run_pytest_pass "pass 2a (serial_exclusive)" \
-        env E2E_PYTEST_PASS=serial PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+    if ! run_pytest_pass "pass 2a (serial_exclusive)" serial \
         --maxfail="${E2E_MAXFAIL:-5}" \
         --junitxml="$xml_serial_exclusive" \
         --html="${html%.html}-serial-exclusive.html" --self-contained-html \
@@ -520,8 +561,7 @@ run_serial_pass() {
         xdist_args=(-n "$workers" --dist=loadgroup)
     fi
     echo "Running E2E pass 2b: serial cluster mutators (-m '${_serial_marker}', ${workers} worker(s))"
-    if ! run_pytest_pass "pass 2b (serial)" \
-        env E2E_PYTEST_PASS=serial PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+    if ! run_pytest_pass "pass 2b (serial)" serial \
         --maxfail="${E2E_MAXFAIL:-5}" \
         ${xdist_args[@]+"${xdist_args[@]}"} \
         --junitxml="$xml_serial" \
@@ -550,8 +590,7 @@ run_nightly_pass() {
 
     if [[ "$workers" -eq 1 ]]; then
         echo "Running E2E pass 3/${_pass_total}: nightly (-m ${_nightly_marker}, EXTERNAL_OIDC=${EXTERNAL_OIDC:-false})"
-        if ! run_pytest_pass "pass 3 (nightly)" \
-            env E2E_PYTEST_PASS=nightly PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+        if ! run_pytest_pass --required "pass 3 (nightly)" nightly \
             --maxfail="${E2E_MAXFAIL:-5}" \
             --junitxml="$xml_nightly" \
             --html="${html%.html}-nightly.html" --self-contained-html \
@@ -563,8 +602,7 @@ run_nightly_pass() {
     fi
 
     echo "Running E2E pass 3/${_pass_total}: nightly parallel (-m '${_nightly_marker} and not serial and not serial_exclusive', ${workers} worker(s), EXTERNAL_OIDC=${EXTERNAL_OIDC:-false})"
-    if ! run_pytest_pass "pass 3 (nightly parallel)" \
-        env E2E_PYTEST_PASS=parallel PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+    if ! run_pytest_pass --required "pass 3 (nightly parallel)" parallel \
         --maxfail="${E2E_MAXFAIL:-5}" \
         -n "$workers" --dist=loadgroup \
         --junitxml="${xml_nightly%.xml}-parallel.xml" \
@@ -575,8 +613,7 @@ run_nightly_pass() {
     fi
 
     echo "Running E2E pass 3/${_pass_total}: nightly serial (-m '${_nightly_marker} and (serial or serial_exclusive)', single worker)"
-    if ! run_pytest_pass "pass 3 (nightly serial)" \
-        env E2E_PYTEST_PASS=serial PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+    if ! run_pytest_pass "pass 3 (nightly serial)" serial \
         --maxfail="${E2E_MAXFAIL:-5}" \
         --junitxml="${xml_nightly%.xml}-serial.xml" \
         --html="${html%.html}-nightly-serial.html" --self-contained-html \
@@ -626,8 +663,7 @@ elif [[ "$E2E_PARALLEL_WORKERS" -le 1 ]]; then
     # Single worker: still split by marker so module-scoped worker fixtures never
     # see both serial and parallel tests from the same file in one session.
     echo "Running E2E pass 1/${_pass_total}: non-serial (E2E_PARALLEL_WORKERS=${E2E_PARALLEL_WORKERS}, -m '${_parallel_marker}')"
-    if ! run_pytest_pass "pass 1 (non-serial)" \
-        env E2E_PYTEST_PASS=parallel PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+    if ! run_pytest_pass --required "pass 1 (non-serial)" parallel \
         --maxfail="${E2E_MAXFAIL:-5}" \
         --junitxml="$xml" \
         --html="$html" --self-contained-html \
@@ -640,8 +676,7 @@ elif [[ "$E2E_PARALLEL_WORKERS" -le 1 ]]; then
     maybe_run_nightly_pass
 else
     echo "Running E2E pass 1/${_pass_total}: parallel (E2E_PARALLEL_WORKERS=${E2E_PARALLEL_WORKERS}, --dist=loadgroup, -m '${_parallel_marker}')"
-    if ! run_pytest_pass "pass 1 (non-serial)" \
-        env E2E_PYTEST_PASS=parallel PYTHONPATH="$TEST_DIR:${PYTHONPATH:-}" pytest \
+    if ! run_pytest_pass --required "pass 1 (non-serial)" parallel \
         --maxfail="${E2E_MAXFAIL:-5}" \
         -n "$E2E_PARALLEL_WORKERS" --dist=loadgroup \
         --junitxml="$xml" \
@@ -665,6 +700,10 @@ if [[ "$any_pass_collected_tests" != "true" ]]; then
 fi
 if [[ "$parallel_rc" -ne 0 || "$serial_rc" -ne 0 || "$nightly_rc" -ne 0 ]]; then
     echo "❌ ERROR: E2E tests failed (parallel_rc=${parallel_rc}, serial_rc=${serial_rc}, nightly_rc=${nightly_rc})"
+    exit 1
+fi
+if [[ "$any_cluster_test_ran" != true ]]; then
+    echo "❌ ERROR: no test ran against the cluster: they were skipped, or only check the suite itself"
     exit 1
 fi
 if [[ "$_pr_new_failed" == true ]]; then

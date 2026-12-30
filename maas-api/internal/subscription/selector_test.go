@@ -299,8 +299,8 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "exclude Failed subscriptions",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseFailed, false, false),
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, true, false),
+				createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseFailed, false),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -310,8 +310,8 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "exclude Pending subscriptions",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("pending-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phasePending, false, false),
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, true, false),
+				createSubscriptionWithHealth("pending-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phasePending, false),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -321,8 +321,8 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "include Degraded subscriptions",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("degraded-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseDegraded, true, false),
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, true, false),
+				createSubscriptionWithHealth("degraded-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseDegraded, false),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -332,8 +332,8 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "exclude deleting subscriptions",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("deleting-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseActive, true, true),
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, true, false),
+				createSubscriptionWithHealth("deleting-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseActive, true),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseActive, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -343,10 +343,10 @@ func TestGetAllAccessible(t *testing.T) {
 		{
 			name: "filter by phase - only Active and Degraded included",
 			subscriptions: []*unstructured.Unstructured{
-				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseActive, true, false),
-				createSubscriptionWithHealth("degraded-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseDegraded, true, false),
-				createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 30, defaultTestTokenRateLimit, phaseFailed, false, false),
-				createSubscriptionWithHealth("pending-sub", []string{"basic-users"}, nil, 40, defaultTestTokenRateLimit, phasePending, false, false),
+				createSubscriptionWithHealth("active-sub", []string{"basic-users"}, nil, 10, defaultTestTokenRateLimit, phaseActive, false),
+				createSubscriptionWithHealth("degraded-sub", []string{"basic-users"}, nil, 20, defaultTestTokenRateLimit, phaseDegraded, false),
+				createSubscriptionWithHealth("failed-sub", []string{"basic-users"}, nil, 30, defaultTestTokenRateLimit, phaseFailed, false),
+				createSubscriptionWithHealth("pending-sub", []string{"basic-users"}, nil, 40, defaultTestTokenRateLimit, phasePending, false),
 			},
 			groups:        []string{"basic-users"},
 			username:      "alice",
@@ -547,8 +547,8 @@ func TestSelectHighestPriority(t *testing.T) {
 
 func TestSelector_RejectsDeletingSubscriptions(t *testing.T) {
 	log := logger.New(false)
-	deleting := createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 100, defaultTestTokenRateLimit, phaseActive, true, true)
-	active := createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, defaultTestTokenRateLimit, phaseActive, true, false)
+	deleting := createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 100, defaultTestTokenRateLimit, phaseActive, true)
+	active := createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, defaultTestTokenRateLimit, phaseActive, false)
 
 	t.Run("explicit selection", func(t *testing.T) {
 		selector := subscription.NewSelector(log, &fakeLister{subscriptions: []*unstructured.Unstructured{deleting}}, nil, nil)
@@ -586,36 +586,13 @@ func TestSelector_RejectsDeletingSubscriptions(t *testing.T) {
 //nolint:unparam // Test helper - parameters provide flexibility for future tests
 func createSubscriptionWithHealth(
 	name string, groups []string, users []string, priority int32,
-	tokenLimit int64, phase string, ready bool, deleting bool,
+	tokenLimit int64, phase string, deleting bool,
 ) *unstructured.Unstructured {
 	sub := createSubscription(name, groups, users, priority, tokenLimit, "", "")
 
-	// Add status
-	if phase != "" || ready {
-		status := map[string]any{}
-		if phase != "" {
-			status["phase"] = phase
-		}
-
-		// Add Ready condition
-		if phase != "" {
-			conditions := []any{
-				map[string]any{
-					"type": "Ready",
-					"status": func() string {
-						if ready {
-							return "True"
-						}
-						return "False"
-					}(),
-					"reason":  "Test",
-					"message": "Test condition",
-				},
-			}
-			status["conditions"] = conditions
-		}
-
-		sub.Object["status"] = status
+	sub.Object["status"] = map[string]any{
+		"phase":      phase,
+		"conditions": []any{readyCondition(phase)},
 	}
 
 	// Add deletionTimestamp if deleting
@@ -643,7 +620,7 @@ func TestSelector_HealthFieldParsing(t *testing.T) {
 	}{
 		{
 			name:             "Active subscription with Ready=True",
-			subscription:     createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, 1000, phaseActive, true, false),
+			subscription:     createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, 1000, phaseActive, false),
 			expectedPhase:    phaseActive,
 			expectedReady:    true,
 			expectedDeleting: false,
@@ -651,15 +628,15 @@ func TestSelector_HealthFieldParsing(t *testing.T) {
 		},
 		{
 			name:             "Failed subscription with Ready=False - rejected for API key creation",
-			subscription:     createSubscriptionWithHealth("failed-sub", []string{"g1"}, nil, 10, 1000, phaseFailed, false, false),
+			subscription:     createSubscriptionWithHealth("failed-sub", []string{"g1"}, nil, 10, 1000, phaseFailed, false),
 			expectedPhase:    phaseFailed,
 			expectedReady:    false,
 			expectedDeleting: false,
 			expectError:      true, // Failed subscriptions rejected to prevent key spam
 		},
 		{
-			name:             "Pending subscription with Ready=False - allowed for API key creation",
-			subscription:     createSubscriptionWithHealth("pending-sub", []string{"g1"}, nil, 10, 1000, phasePending, false, false),
+			name:             "Pending subscription with Ready=Unknown - allowed for API key creation",
+			subscription:     createSubscriptionWithHealth("pending-sub", []string{"g1"}, nil, 10, 1000, phasePending, false),
 			expectedPhase:    phasePending,
 			expectedReady:    false,
 			expectedDeleting: false,
@@ -667,7 +644,7 @@ func TestSelector_HealthFieldParsing(t *testing.T) {
 		},
 		{
 			name:             "Degraded subscription with Ready=False",
-			subscription:     createSubscriptionWithHealth("degraded-sub", []string{"g1"}, nil, 10, 1000, phaseDegraded, false, false),
+			subscription:     createSubscriptionWithHealth("degraded-sub", []string{"g1"}, nil, 10, 1000, phaseDegraded, false),
 			expectedPhase:    phaseDegraded,
 			expectedReady:    false,
 			expectedDeleting: false,
@@ -675,7 +652,7 @@ func TestSelector_HealthFieldParsing(t *testing.T) {
 		},
 		{
 			name:             "Subscription being deleted",
-			subscription:     createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 10, 1000, phaseActive, true, true),
+			subscription:     createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 10, 1000, phaseActive, true),
 			expectedPhase:    phaseActive,
 			expectedReady:    true,
 			expectedDeleting: true,
@@ -762,10 +739,10 @@ func TestSelector_ListAccessibleWithHealth(t *testing.T) {
 	log := logger.New(false)
 
 	subscriptions := []*unstructured.Unstructured{
-		createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, 1000, phaseActive, true, false),
-		createSubscriptionWithHealth("degraded-sub", []string{"g1"}, nil, 9, 1000, phaseDegraded, true, false),
-		createSubscriptionWithHealth("failed-sub", []string{"g1"}, nil, 5, 1000, phaseFailed, false, false),
-		createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 8, 1000, phaseActive, true, true),
+		createSubscriptionWithHealth("active-sub", []string{"g1"}, nil, 10, 1000, phaseActive, false),
+		createSubscriptionWithHealth("degraded-sub", []string{"g1"}, nil, 9, 1000, phaseDegraded, false),
+		createSubscriptionWithHealth("failed-sub", []string{"g1"}, nil, 5, 1000, phaseFailed, false),
+		createSubscriptionWithHealth("deleting-sub", []string{"g1"}, nil, 8, 1000, phaseActive, true),
 	}
 
 	lister := &fakeLister{subscriptions: subscriptions}
@@ -790,7 +767,7 @@ func TestSelector_ListAccessibleWithHealth(t *testing.T) {
 					result.Phase, result.Ready, result.DeletionTimestamp)
 			}
 		case "degraded-sub":
-			if result.Phase != phaseDegraded || !result.Ready || result.DeletionTimestamp != "" {
+			if result.Phase != phaseDegraded || result.Ready || result.DeletionTimestamp != "" {
 				t.Errorf("degraded-sub health fields incorrect: Phase=%s, Ready=%v, DeletionTimestamp=%s",
 					result.Phase, result.Ready, result.DeletionTimestamp)
 			}
@@ -1039,15 +1016,8 @@ func createSubscriptionWithTRLPStatus(name string, groups []string, phase string
 				"modelRefs": modelRefs,
 			},
 			"status": map[string]any{
-				"phase": phase,
-				"conditions": []any{
-					map[string]any{
-						"type":    "Ready",
-						"status":  "True",
-						"reason":  phase,
-						"message": "test",
-					},
-				},
+				"phase":                  phase,
+				"conditions":             []any{readyCondition(phase)},
 				"modelRefStatuses":       modelStatusesAny,
 				"tokenRateLimitStatuses": trlpStatusesAny,
 			},
@@ -1089,6 +1059,11 @@ func TestEnrichModelRefsSource(t *testing.T) {
 		{
 			name:           "LLMInferenceService kind maps to internal",
 			modelRefKind:   "LLMInferenceService",
+			expectedSource: "internal",
+		},
+		{
+			name:           "legacy llmisvc kind maps to internal",
+			modelRefKind:   "llmisvc",
 			expectedSource: "internal",
 		},
 		{
@@ -1990,7 +1965,7 @@ func TestSelectExplicit_FiltersModelRefsByAuthPolicy(t *testing.T) {
 						},
 						{"name": "model-b", "namespace": "ns"},
 					})
-					sub.Object["status"] = map[string]any{"phase": phaseDegraded}
+					sub.Object["status"] = map[string]any{"phase": phaseDegraded, "conditions": []any{readyCondition(phaseDegraded)}}
 					return sub
 				}(),
 			},
@@ -2589,6 +2564,49 @@ func TestSelect_FlowControlObjectiveAndFairnessID(t *testing.T) {
 			if resp.FairnessID != "acme" {
 				t.Errorf("FairnessID = %q, want acme", resp.FairnessID)
 			}
+			if resp.PriorityClass != subscription.InferencePriorityClassCritical {
+				t.Errorf("PriorityClass = %q, want critical", resp.PriorityClass)
+			}
+			if resp.IdentityResolutionOutcome != subscription.IdentityResolutionOutcomeSubscription {
+				t.Errorf("IdentityResolutionOutcome = %q, want subscription", resp.IdentityResolutionOutcome)
+			}
+		})
+	}
+}
+
+func TestSelect_InferencePriorityClass(t *testing.T) {
+	tests := []struct {
+		name  string
+		class any
+		want  string
+	}{
+		{name: "omitted defaults to critical", class: nil, want: subscription.InferencePriorityClassCritical},
+		{name: "explicit critical", class: subscription.InferencePriorityClassCritical, want: subscription.InferencePriorityClassCritical},
+		{name: "sheddable", class: subscription.InferencePriorityClassSheddable, want: subscription.InferencePriorityClassSheddable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sub := createSubscriptionWithFlowControl(t)
+			if tt.class != nil {
+				if err := unstructured.SetNestedField(sub.Object, tt.class, "spec", "inferencePriorityClass"); err != nil {
+					t.Fatalf("SetNestedField: %v", err)
+				}
+			}
+			selector := subscription.NewSelector(logger.New(false),
+				&fakeLister{subscriptions: []*unstructured.Unstructured{sub}}, nil, nil)
+
+			//nolint:unqueryvet,nolintlint // False positive - not a SQL query
+			resp, err := selector.Select([]string{"g1"}, "", "", "ns1/model-a")
+			if err != nil {
+				t.Fatalf("Select: %v", err)
+			}
+			if resp.PriorityClass != tt.want {
+				t.Errorf("PriorityClass = %q, want %q", resp.PriorityClass, tt.want)
+			}
+			if resp.IdentityResolutionOutcome != subscription.IdentityResolutionOutcomeSubscription {
+				t.Errorf("IdentityResolutionOutcome = %q, want %q",
+					resp.IdentityResolutionOutcome, subscription.IdentityResolutionOutcomeSubscription)
+			}
 		})
 	}
 }
@@ -2613,6 +2631,12 @@ func TestSelect_FlowControlObjectiveMissing(t *testing.T) {
 			}
 			if resp.Objective != "" || resp.FairnessID != "" {
 				t.Errorf("Objective = %q, FairnessID = %q; want both empty", resp.Objective, resp.FairnessID)
+			}
+			if resp.PriorityClass != subscription.InferencePriorityClassCritical {
+				t.Errorf("PriorityClass = %q, want critical", resp.PriorityClass)
+			}
+			if resp.IdentityResolutionOutcome != subscription.IdentityResolutionOutcomeSubscription {
+				t.Errorf("IdentityResolutionOutcome = %q, want subscription", resp.IdentityResolutionOutcome)
 			}
 		})
 	}
@@ -2659,4 +2683,125 @@ func TestUserHasAccessIsExactAcrossOrganizations(t *testing.T) {
 	if accessible[0].Name != "sub-org-b" {
 		t.Errorf("Expected sub-org-b, got %s", accessible[0].Name)
 	}
+}
+
+func TestSelectLLMInferenceServicePath(t *testing.T) {
+	const alias = "publishers/llm/models/served-id"
+	modelRef := func(name, kind, target, modelID string) *unstructured.Unstructured {
+		t.Helper()
+		ref := aliasedModelRef(t, name, "llm", kind, modelID)
+		if err := unstructured.SetNestedField(ref.Object, target, "spec", "modelRef", "name"); err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	renamed := modelRef("published", "LLMInferenceService", "backend", alias)
+	legacyKind := modelRef("published", "llmisvc", "backend", alias)
+	twin := modelRef("twin", "LLMInferenceService", "backend", alias)
+	exact := modelRef("backend", "LLMInferenceService", "backend", alias)
+	other := modelRef("backend", "LLMInferenceService", "other", "publishers/llm/models/other")
+	external := modelRef("ext", "ExternalModel", "backend", "external-id")
+	tenantRef := func(ref *unstructured.Unstructured, tenant string) *unstructured.Unstructured {
+		t.Helper()
+		copyRef := ref.DeepCopy()
+		if err := unstructured.SetNestedField(copyRef.Object, tenant, "status", "resolvedTenantRef"); err != nil {
+			t.Fatal(err)
+		}
+		return copyRef
+	}
+	internalA := tenantRef(renamed, "tenant-a")
+	externalPath := modelRef("ext", "ExternalModel", "provider", "backend")
+	externalA := tenantRef(externalPath, "tenant-a")
+	externalB := tenantRef(externalPath, "tenant-b")
+	slashA := aliasedModelRef(t, "ext-a", "a", "ExternalModel", "llm/backend")
+	slashB := aliasedModelRef(t, "ext-b", "b", "ExternalModel", "llm/backend")
+
+	type models = []*unstructured.Unstructured
+	for _, tc := range []struct {
+		name    string
+		refs    models
+		others  models // outside this subscription
+		request string
+		allowed []string
+		want    string // empty means denied
+	}{
+		{"service path", models{renamed}, nil, "llm/backend", []string{"published"}, "llm/published"},
+		{"legacy llmisvc kind service path", models{legacyKind}, nil, "llm/backend", []string{"published"}, "llm/published"},
+		{"publisher ID", models{renamed}, nil, alias, []string{"published"}, "llm/published"},
+		{"second ref outside subscription", models{renamed}, models{twin}, "llm/backend", []string{"published"}, "llm/published"},
+		{"wrong namespace", models{renamed}, nil, "other/backend", []string{"published"}, ""},
+		{"bare service name", models{renamed}, nil, "backend", []string{"published"}, ""},
+		{"unauthorized", models{renamed}, nil, "llm/backend", nil, ""},
+		{"two authorized refs", models{renamed, twin}, nil, "llm/backend", []string{"published", "twin"}, ""},
+		{"one authorized ref", models{twin, renamed}, nil, "llm/backend", []string{"published"}, ""},
+		{"same name and renamed", models{exact, renamed}, nil, "llm/backend", []string{"backend"}, ""},
+		{"unauthorized exact ref", models{other, renamed}, nil, "llm/backend", []string{"published"}, ""},
+		{"publisher ID resolves to another ref", models{renamed}, models{other}, "publishers/llm/models/other", []string{"published"}, ""},
+		{"unique slash alias", models{renamed}, models{slashA}, "llm/backend", []string{"published"}, ""},
+		{"shared slash alias", models{renamed}, models{slashA, slashB}, "llm/backend", []string{"published"}, ""},
+		{"external path in same tenant", models{internalA}, models{externalA}, "llm/backend", []string{"published"}, ""},
+		{"external path in another tenant", models{internalA}, models{externalB}, "llm/backend", []string{"published"}, "llm/published"},
+		{"exact before external alias", models{exact, externalPath}, nil, "llm/backend", []string{"backend"}, "llm/backend"},
+		{"external CR name", models{external}, nil, "llm/backend", []string{"ext"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs := make([]map[string]any, 0, len(tc.refs))
+			for _, ref := range tc.refs {
+				refs = append(refs, map[string]any{"namespace": ref.GetNamespace(), "name": ref.GetName()})
+			}
+			sub := createSubscriptionWithModelRefs("plan", []string{"users"}, refs)
+			if err := unstructured.SetNestedField(sub.Object, constant.RateLimitIdentityShort, "status", "rateLimitIdentity"); err != nil {
+				t.Fatal(err)
+			}
+			grants := map[authpolicy.ModelKey]bool{}
+			for _, name := range tc.allowed {
+				grants[authpolicy.ModelKey{Namespace: "llm", Name: name}] = true
+			}
+			selector := subscription.NewSelector(logger.New(false), &fakeLister{subscriptions: []*unstructured.Unstructured{sub}},
+				&fakeModelLister{items: slices.Concat(tc.refs, tc.others)}, &fakeAccessChecker{authorized: grants})
+			for _, requestedSub := range []string{"plan", "test-ns/plan", ""} {
+				got, err := selector.Select([]string{"users"}, "", requestedSub, tc.request)
+				if tc.want == "" {
+					var denied *subscription.ModelAccessDeniedError
+					if err == nil || (requestedSub != "" && (!errors.As(err, &denied) || denied.Model != tc.request)) {
+						t.Errorf("subscription %q: expected denial for %q, got %+v, %v", requestedSub, tc.request, got, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Errorf("subscription %q: %v", requestedSub, err)
+					continue
+				}
+				wantID := subscription.RateLimitIDFor("test-ns", "plan", tc.want)
+				if !got.AccessAllowed || got.ResolvedModel != tc.want || got.RateLimitID != wantID || got.BodyRoutedModel != nil {
+					t.Errorf("subscription %q: expected internal model %q with rate limit ID %q, got %+v", requestedSub, tc.want, wantID, got)
+				}
+			}
+		})
+	}
+
+	t.Run("two subscriptions for one service", func(t *testing.T) {
+		names := []string{"published", "twin"}
+		subs := make(models, 0, len(names))
+		grants := map[authpolicy.ModelKey]bool{}
+		for _, name := range names {
+			subs = append(subs, createSubscriptionWithModelRefs(name, []string{"users"}, []map[string]any{
+				{"name": name, "namespace": "llm"},
+			}))
+			grants[authpolicy.ModelKey{Namespace: "llm", Name: name}] = true
+		}
+		selector := subscription.NewSelector(logger.New(false), &fakeLister{subscriptions: subs},
+			&fakeModelLister{items: models{renamed, twin}}, &fakeAccessChecker{authorized: grants})
+		for _, name := range names {
+			got, err := selector.Select([]string{"users"}, "", name, "llm/backend")
+			if err != nil || !got.AccessAllowed || got.ResolvedModel != "llm/"+name {
+				t.Errorf("subscription %q: got %+v, %v", name, got, err)
+			}
+		}
+		_, err := selector.Select([]string{"users"}, "", "", "llm/backend")
+		var multiple *subscription.MultipleSubscriptionsError
+		if !errors.As(err, &multiple) {
+			t.Fatalf("expected explicit selection to be required, got %v", err)
+		}
+	})
 }

@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
+	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
+	"github.com/golang-migrate/migrate/v4/source"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL driver
 	"k8s.io/utils/env"
@@ -22,6 +25,11 @@ const (
 	defaultMaxOpenConns        = 25
 	defaultMaxIdleConns        = 5
 	defaultConnMaxLifetimeSecs = 300
+
+	// migrationLockTimeoutSQL ends a migration that waits for a table lock, because every key lookup waits behind it.
+	// PostgreSQL stops an autovacuum that is in the way after deadlock_timeout, so the limit has to be longer.
+	migrationLockTimeoutSQL = "SELECT set_config('lock_timeout', greatest(3000, 2 * setting::int)::text, false) FROM pg_settings WHERE name = 'deadlock_timeout'"
+	noLockTimeoutSQL        = "SET lock_timeout = 0"
 )
 
 // concurrentMigration defines a migration that must run outside a transaction block.
@@ -68,7 +76,9 @@ func NewPostgresStoreFromURLs(ctx context.Context, log *logger.Logger, writeURL,
 		if err := validateDatabaseURL(readURL); err != nil {
 			return nil, fmt.Errorf("invalid database URL: read-only database %w", err)
 		}
+		readURL = escapeRawAt(readURL)
 	}
+	writeURL = escapeRawAt(writeURL)
 
 	writeDB, err := sql.Open("pgx", writeURL)
 	if err != nil {
@@ -90,13 +100,17 @@ func NewPostgresStoreFromURLs(ctx context.Context, log *logger.Logger, writeURL,
 	// replicas receive DDL through replication; executing it directly against a read-only
 	// endpoint would fail and could also hide a topology where the replica is not actually
 	// following this primary.
-	if err := runMigrations(writeDB, log); err != nil {
+	newerSchema, err := runMigrations(writeDB, log)
+	if err != nil {
 		writeDB.Close()
 		return nil, fmt.Errorf("failed to apply schema migrations: %w", err)
 	}
-	if err := runConcurrentMigrations(ctx, writeDB, log); err != nil {
-		writeDB.Close()
-		return nil, fmt.Errorf("failed to apply concurrent migrations: %w", err)
+	// A newer release may have dropped an index that this build still creates.
+	if !newerSchema {
+		if err := runConcurrentMigrations(ctx, writeDB, log); err != nil {
+			writeDB.Close()
+			return nil, fmt.Errorf("failed to apply concurrent migrations: %w", err)
+		}
 	}
 
 	readDB := writeDB
@@ -139,28 +153,80 @@ func validateDatabaseURL(databaseURL string) error {
 }
 
 // runMigrations applies database schema migrations using golang-migrate.
-func runMigrations(db *sql.DB, log *logger.Logger) error {
+// It reports whether the database already has a newer schema than this build. Such a database is left unchanged.
+func runMigrations(db *sql.DB, log *logger.Logger) (bool, error) {
 	// Create migration source from embedded schema files
-	source, err := iofs.New(schema.FS, ".")
+	files, err := iofs.New(schema.FS, ".")
 	if err != nil {
-		return fmt.Errorf("failed to create schema migration source: %w", err)
+		return false, fmt.Errorf("failed to create schema migration source: %w", err)
+	}
+	latest, err := latestVersion(files)
+	if err != nil {
+		return false, fmt.Errorf("failed to read schema migration files: %w", err)
 	}
 
 	// Create database driver for schema migrations
 	driver, err := postgres.WithInstance(db, &postgres.Config{})
 	if err != nil {
-		return fmt.Errorf("failed to create schema migration driver: %w", err)
+		return false, fmt.Errorf("failed to create schema migration driver: %w", err)
+	}
+
+	return migrateSchema(driver, files, latest, log)
+}
+
+// migrateSchema reads the version and migrates under one hold of the migration lock, so that no other
+// build can change the schema in between. All builds use this lock, one pod at a time gets past it.
+func migrateSchema(driver database.Driver, files source.Driver, latest uint, log *logger.Logger) (bool, error) {
+	if err := driver.Lock(); err != nil {
+		return false, fmt.Errorf("failed to get the schema migration lock: %w", err)
+	}
+	newerSchema, err := migrateLocked(driver, files, latest, log)
+	// A session that keeps the lock blocks every later start until this pod exits.
+	if unlockErr := driver.Unlock(); unlockErr != nil {
+		return false, errors.Join(err, fmt.Errorf("failed to release the schema migration lock: %w", unlockErr))
+	}
+	return newerSchema, err
+}
+
+// lockedDriver is a driver whose migration lock the caller already holds.
+type lockedDriver struct{ database.Driver }
+
+func (lockedDriver) Lock() error   { return nil }
+func (lockedDriver) Unlock() error { return nil }
+
+// migrateLocked applies the migrations of this build unless the database has a newer schema.
+// The caller holds the migration lock.
+func migrateLocked(driver database.Driver, files source.Driver, latest uint, log *logger.Logger) (bool, error) {
+	if err := resetDirtyVersion(driver, files, log); err != nil {
+		return false, err
+	}
+	databaseVersion, _, err := driver.Version()
+	if err != nil {
+		return false, fmt.Errorf("failed to read schema version: %w", err)
+	}
+	if databaseVersion > int(latest) {
+		// The database stores only the last version, so a lower migration that was skipped goes unnoticed.
+		log.Warn("Database schema is newer than this build, no migrations applied",
+			"databaseVersion", databaseVersion, "buildVersion", latest)
+		return true, nil
 	}
 
 	// Create schema migrator
-	m, err := migrate.NewWithInstance("iofs", source, "postgres", driver)
+	m, err := migrate.NewWithInstance("iofs", files, "postgres", lockedDriver{driver})
 	if err != nil {
-		return fmt.Errorf("failed to create schema migrator: %w", err)
+		return false, fmt.Errorf("failed to create schema migrator: %w", err)
+	}
+
+	// Not before the migration lock is held, the wait for another pod's migration can take longer.
+	if err := driver.Run(strings.NewReader(migrationLockTimeoutSQL)); err != nil {
+		return false, fmt.Errorf("failed to limit lock waits: %w", err)
 	}
 
 	// Run schema migrations
 	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
-		return fmt.Errorf("schema migration failed: %w", err)
+		err = fmt.Errorf("schema migration failed: %w", err)
+		// A dirty version stops pods of every release.
+		return false, errors.Join(err, resetDirtyVersion(driver, files, log))
 	}
 
 	version, dirty, _ := m.Version()
@@ -170,7 +236,72 @@ func runMigrations(db *sql.DB, log *logger.Logger) error {
 		log.Info("Database schema applied", "version", version)
 	}
 
+	return false, nil
+}
+
+// resetDirtyVersion sets the version back to the previous migration when it's dirty, so that Up applies the
+// failed or interrupted file again. PostgreSQL may have completed that file after the pod was gone, so every
+// file has to be safe to apply twice.
+//
+// The version is also dirty while another pod migrates, so the caller has to hold the migration lock.
+func resetDirtyVersion(driver database.Driver, files source.Driver, log *logger.Logger) error {
+	version, dirty, err := driver.Version()
+	if err != nil {
+		return fmt.Errorf("failed to read schema version: %w", err)
+	}
+	if !dirty {
+		return nil
+	}
+
+	previous, err := previousVersion(files, version)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("schema version %d is dirty and this build has no migration file for it, "+
+			"start a maas-api release that contains it and do not force the version", version)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read schema migration files: %w", err)
+	}
+	// A backup can hold a lock on schema_migrations. Key lookups don't read that table, so wait for it.
+	if err := driver.Run(strings.NewReader(noLockTimeoutSQL)); err != nil {
+		return fmt.Errorf("failed to turn off lock_timeout: %w", err)
+	}
+	if err := driver.SetVersion(previous, false); err != nil {
+		return fmt.Errorf("failed to reset schema version %d: %w", version, err)
+	}
+	log.Warn("Schema migration failed or was interrupted, it will be applied again", "version", version)
 	return nil
+}
+
+// previousVersion returns the number of the migration before version, or database.NilVersion for the first one.
+// It returns fs.ErrNotExist when this build has no file for version.
+func previousVersion(files source.Driver, version int) (int, error) {
+	first, err := files.First()
+	if err != nil {
+		return 0, err
+	}
+	if version == int(first) {
+		return database.NilVersion, nil
+	}
+	previous, err := files.Prev(uint(version))
+	return int(previous), err
+}
+
+// latestVersion returns the number of the last migration this build contains.
+func latestVersion(files source.Driver) (uint, error) {
+	latest, err := files.First()
+	if err != nil {
+		return 0, err
+	}
+	for {
+		next, err := files.Next(latest)
+		if errors.Is(err, fs.ErrNotExist) {
+			return latest, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		latest = next
+	}
 }
 
 // configureConnectionPool sets optimal connection pool settings.

@@ -73,7 +73,8 @@ setup-envtest: $(SETUP_ENVTEST) ##	download the envtest binaries for ENVTEST_K8S
 
 # setup-envtest stops the build when the binaries cannot be downloaded; the lookup
 # below only reads what it installed (-i), so it cannot fail on the network.
-TEST_FLAGS ?= -race -coverprofile=coverage.out
+# pkg/controller/maas takes about 10 minutes on a GitHub runner, which is the default timeout of go test.
+TEST_FLAGS ?= -race -timeout=20m -coverprofile=coverage.out
 # The group-name pattern sync test reads files outside this module (the
 # maas-api copy and the docs). Go's test
 # result cache cannot see those files, so the check runs with -count=1: a

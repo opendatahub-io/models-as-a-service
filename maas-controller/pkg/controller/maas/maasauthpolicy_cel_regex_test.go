@@ -20,12 +20,11 @@ import (
 // input for some 10,000 inputs.
 
 // resolveForGateway compiles expression as compileForGateway does and returns a
-// function that resolves it against an authorization JSON document the way
+// function that resolves it against the bindings of an authorization document as
 // Authorino's Expression.ResolveFor does. An evaluation error is returned as an
 // error, never as false: gateway guards are negated and composed, and in CEL
-// !error is still an error while !false is true. A document that can't be
-// encoded fails the test, so it can't pass as an evaluation error.
-func resolveForGateway(t *testing.T, expression string) func(document map[string]any) (any, error) {
+// !error is still an error while !false is true.
+func resolveForGateway(t *testing.T, expression string) func(input map[string]any) (any, error) {
 	t.Helper()
 	if err := compileForGateway(expression, nil); err != nil {
 		t.Fatalf("compile %q: %v", expression, err)
@@ -34,16 +33,8 @@ func resolveForGateway(t *testing.T, expression string) func(document map[string
 	if err != nil {
 		t.Fatalf("compile %q: %v", expression, err)
 	}
-	return func(document map[string]any) (any, error) {
+	return func(input map[string]any) (any, error) {
 		t.Helper()
-		encoded, err := json.Marshal(document)
-		if err != nil {
-			t.Fatalf("encode %#v: %v", document, err)
-		}
-		input, err := authorinocel.AuthJsonToCel(string(encoded))
-		if err != nil {
-			t.Fatalf("convert %s: %v", encoded, err)
-		}
 		value, _, err := program.Eval(input)
 		if err != nil {
 			return nil, err
@@ -67,7 +58,10 @@ type authorinoInput struct {
 	auth    map[string]any
 }
 
-func (in authorinoInput) document() map[string]any {
+// Encoding errors must fail the test. Otherwise both expressions could
+// appear to agree on a document that neither evaluated.
+func (in authorinoInput) bindings(t *testing.T) map[string]any {
+	t.Helper()
 	document := map[string]any{}
 	if in.request != nil {
 		document["request"] = in.request
@@ -75,7 +69,15 @@ func (in authorinoInput) document() map[string]any {
 	if in.auth != nil {
 		document["auth"] = in.auth
 	}
-	return document
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatalf("encode %#v: %v", document, err)
+	}
+	input, err := authorinocel.AuthJsonToCel(string(encoded))
+	if err != nil {
+		t.Fatalf("convert %s: %v", encoded, err)
+	}
+	return input
 }
 
 // authorinoOutcome is what resolveForGateway returns, with errors kept apart
@@ -85,8 +87,8 @@ type authorinoOutcome struct {
 	err   bool
 }
 
-func resolveOutcome(resolve func(map[string]any) (any, error), in authorinoInput) authorinoOutcome {
-	value, err := resolve(in.document())
+func resolveOutcome(resolve func(map[string]any) (any, error), input map[string]any) authorinoOutcome {
+	value, err := resolve(input)
 	if err != nil {
 		return authorinoOutcome{err: true}
 	}
@@ -211,8 +213,9 @@ func TestCELStringChecksMatchRegexForm(t *testing.T) {
 	xIsAPIKey, xIsNotAPIKey, xExtractKey := apiKeyCELPredicates(true)
 	regexXIsAPIKey := regexAuthzAPIKey + ` || ` + regexXAPIKey
 
+	noHeaders := []authorinoInput{{request: authorinoRequest()}}
 	authorizationOnly := func(s string) []authorinoInput {
-		return []authorinoInput{{request: authorinoRequest("authorization", s)}, {request: authorinoRequest()}}
+		return []authorinoInput{{request: authorinoRequest("authorization", s)}}
 	}
 	eitherHeader := func(s string) []authorinoInput {
 		return []authorinoInput{
@@ -221,7 +224,6 @@ func TestCELStringChecksMatchRegexForm(t *testing.T) {
 			{request: authorinoRequest("authorization", s, "x-api-key", s)},
 			// Both headers carry an API key when s does, with different keys.
 			{request: authorinoRequest("authorization", "Bearer "+s, "x-api-key", "sk-oai-"+s)},
-			{request: authorinoRequest()},
 		}
 	}
 
@@ -229,42 +231,49 @@ func TestCELStringChecksMatchRegexForm(t *testing.T) {
 		name          string
 		regex, actual string
 		inputs        func(s string) []authorinoInput
+		fixedInputs   []authorinoInput
 	}{
 		{
-			name:   "API key in Authorization",
-			regex:  regexBearerAPIKey,
-			actual: isAPIKey,
-			inputs: authorizationOnly,
+			name:        "API key in Authorization",
+			regex:       regexBearerAPIKey,
+			actual:      isAPIKey,
+			inputs:      authorizationOnly,
+			fixedInputs: noHeaders,
 		},
 		{
-			name:   "not an API key in Authorization",
-			regex:  `!` + regexBearerAPIKey,
-			actual: isNotAPIKey,
-			inputs: authorizationOnly,
+			name:        "not an API key in Authorization",
+			regex:       `!` + regexBearerAPIKey,
+			actual:      isNotAPIKey,
+			inputs:      authorizationOnly,
+			fixedInputs: noHeaders,
 		},
 		{
-			name:   "API key in Authorization or x-api-key",
-			regex:  regexXIsAPIKey,
-			actual: xIsAPIKey,
-			inputs: eitherHeader,
+			name:        "API key in Authorization or x-api-key",
+			regex:       regexXIsAPIKey,
+			actual:      xIsAPIKey,
+			inputs:      eitherHeader,
+			fixedInputs: noHeaders,
 		},
 		{
-			name:   "not an API key, x-api-key enabled",
-			regex:  `!(` + regexXIsAPIKey + `)`,
-			actual: xIsNotAPIKey,
-			inputs: eitherHeader,
+			name:        "not an API key, x-api-key enabled",
+			regex:       `!(` + regexXIsAPIKey + `)`,
+			actual:      xIsNotAPIKey,
+			inputs:      eitherHeader,
+			fixedInputs: noHeaders,
 		},
 		{
 			name: "raw API key, x-api-key enabled",
 			regex: `(` + regexAuthzAPIKey + ` ? request.headers["authorization"].replace("Bearer ", "") : ` +
 				regexXAPIKey + ` ? request.headers["x-api-key"] : "")`,
-			actual: xExtractKey,
-			inputs: eitherHeader,
+			actual:      xExtractKey,
+			inputs:      eitherHeader,
+			fixedInputs: noHeaders,
 		},
 		{
-			name:   "JWT shape",
-			regex:  regexJWTShape,
-			actual: authpolicy.ExternalJWTShape,
+			name:        "JWT shape",
+			regex:       regexJWTShape,
+			actual:      authpolicy.ExternalJWTShape,
+			fixedInputs: noHeaders,
 			inputs: func(s string) []authorinoInput {
 				return append(authorizationOnly(s), authorinoInput{request: authorinoRequest("authorization", "Bearer "+s)})
 			},
@@ -290,13 +299,20 @@ func TestCELStringChecksMatchRegexForm(t *testing.T) {
 			regex := resolveForGateway(t, test.regex)
 			actual := resolveForGateway(t, test.actual)
 			mismatches := &mismatchReporter{t: t}
+			check := func(in authorinoInput) {
+				input := in.bindings(t)
+				want := resolveOutcome(regex, input)
+				got := resolveOutcome(actual, input)
+				if !reflect.DeepEqual(got, want) {
+					mismatches.Errorf("request=%#v auth=%#v: got %+v, want %+v (matches form)", in.request, in.auth, got, want)
+				}
+			}
+			for _, in := range test.fixedInputs {
+				check(in)
+			}
 			for _, s := range corpus {
 				for _, in := range test.inputs(s) {
-					want := resolveOutcome(regex, in)
-					got := resolveOutcome(actual, in)
-					if !reflect.DeepEqual(got, want) {
-						mismatches.Errorf("request=%#v auth=%#v: got %+v, want %+v (matches form)", in.request, in.auth, got, want)
-					}
+					check(in)
 				}
 			}
 			mismatches.done()
@@ -347,7 +363,7 @@ func TestTokenGroupsFollowGroupNameRule(t *testing.T) {
 			check := func(groups []any, want []any) {
 				t.Helper()
 				in := authorinoInput{request: authorinoRequest(), auth: authWithIdentity(id.identity(groups))}
-				got := resolveOutcome(resolveGroups, in)
+				got := resolveOutcome(resolveGroups, in.bindings(t))
 				if !reflect.DeepEqual(got, authorinoOutcome{value: want}) {
 					mismatches.Errorf("groups %#v: got %+v, want %#v", groups, got, want)
 				}
@@ -393,6 +409,7 @@ func TestGatewayAuthPolicyTellsAPIKeysFromJWTs(t *testing.T) {
 	}
 	spec := r.buildGatewayAuthPolicySpec(oidc, true, "", "models-as-a-service", "gateway-ns", "maas-default-gateway", []guardrailHeader{})
 
+	makeGateway := compileGateway(t, spec)
 	const jwt = "Bearer aaa.bbb.ccc"
 	request := func(path string, headers map[string]string) gatewayRequest {
 		if path == "" {
@@ -534,7 +551,7 @@ func TestGatewayAuthPolicyTellsAPIKeysFromJWTs(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			// given
-			gateway := newAuthorinoGateway(t, spec, test.maasAPI)
+			gateway := makeGateway(t, test.maasAPI)
 
 			// when
 			outcome := gateway.evaluate(t, request(test.path, test.headers))
@@ -594,6 +611,13 @@ var allowedCELRegex = []string{
 	// Runs once per evaluation, not per group, and a valid org_id has to pass
 	// the full pattern anyway.
 	`auth.identity["org_id"].matches('` + celCanonicalOrganizationIDPattern + `')`,
+	// Request IDs are high-frequency and must use one bounded pattern across
+	// gateway authorization, callback forwarding, and maas-api normalization.
+	`request.headers["x-request-id"].split(",")[0].matches('` + safeRequestIDPattern + `')`,
+	// Not on model routes, and at most twice for a token request. CEL has no other
+	// way to find a control character.
+	`auth.identity.name.matches('` + displayNamePattern + `')`,
+	`auth.identity.preferred_username.matches('` + displayNamePattern + `')`,
 }
 
 // assertOnlyAllowedRegexCEL fails for any matches() call outside allowedCELRegex.

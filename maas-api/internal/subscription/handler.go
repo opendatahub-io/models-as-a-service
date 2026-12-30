@@ -31,7 +31,9 @@ func (h *Handler) withContext(c *gin.Context) *Handler {
 	if requestLogger := middleware.GetLogger(c); requestLogger != nil {
 		requestHandler.logger = requestLogger
 	} else {
-		requestHandler.logger = h.logger.WithContext(c.Request.Context())
+		requestHandler.logger = h.logger.
+			WithContext(c.Request.Context()).
+			WithRequestID(requestID(c))
 	}
 	return &requestHandler
 }
@@ -268,8 +270,16 @@ func (h *Handler) SelectSubscription(c *gin.Context) {
 		"username", logger.RedactValue(req.Username),
 		"subscription", response.Name,
 		"organizationId", response.OrganizationID,
+		"fairness_id", response.FairnessID,
+		"priority_class", response.PriorityClass,
+		"identity_resolution_outcome", response.IdentityResolutionOutcome,
 	)
 	token.SetOrganizationID(c, response.OrganizationID)
+	token.SetInferenceIdentity(c, token.InferenceIdentity{
+		FairnessID:                response.FairnessID,
+		PriorityClass:             response.PriorityClass,
+		IdentityResolutionOutcome: response.IdentityResolutionOutcome,
+	})
 	c.JSON(http.StatusOK, gatewaySelectResponse(response))
 }
 
@@ -284,6 +294,10 @@ func gatewaySelectResponse(response *SelectResponse) *SelectResponse {
 	trimmed.ModelRefs = nil
 	trimmed.Labels = nil
 	return &trimmed
+}
+
+func requestID(c *gin.Context) string {
+	return middleware.GetRequestID(c)
 }
 
 func decodeSelectRequest(c *gin.Context) (SelectRequest, error) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -16,6 +17,9 @@ import (
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/logger"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/subscription"
 )
+
+// maxDisplayNameLength is the number of characters stored of a display name.
+const maxDisplayNameLength = 256
 
 var (
 	ErrTenantRequired = errors.New("tenant is required")
@@ -103,8 +107,10 @@ type CreateAPIKeyResponse struct {
 // Admins can create keys for other users by specifying a different username.
 func (s *Service) CreateAPIKey(
 	ctx context.Context, username string, userGroups []string, name, description string,
-	expiresIn *time.Duration, ephemeral bool, requestedSubscription string, tenant string, labels map[string]string,
+	expiresIn *time.Duration, ephemeral bool, requestedSubscription string, tenant string, labels map[string]string, origin KeyOrigin,
 ) (*CreateAPIKeyResponse, error) {
+	origin.DisplayName = storableDisplayName(origin.DisplayName)
+
 	// Validate group names against the canonical allowlist (CWE-116/CWE-74 mitigation).
 	// AuthPolicy uses CEL to build JSON arrays from groups, and CEL lacks JSON escaping
 	// functions, so we reject any characters outside the safe allowlist on write.
@@ -180,7 +186,7 @@ func (s *Service) CreateAPIKey(
 	// Note: prefix is NOT stored (security - reduces brute-force attack surface)
 	// userGroups stored as PostgreSQL TEXT[] array (no JSON marshaling needed)
 	// Hash is SHA-256(key_id + secret) where key_id is embedded in the API key as per-key salt
-	if err := s.store.AddKey(ctx, username, keyID, hash, name, description, userGroups, subscriptionName, tenant, &expiresAt, ephemeral, labels); err != nil {
+	if err := s.store.AddKey(ctx, username, keyID, hash, name, description, userGroups, subscriptionName, tenant, &expiresAt, ephemeral, labels, origin); err != nil {
 		return nil, fmt.Errorf("failed to store API key: %w", err)
 	}
 
@@ -201,6 +207,23 @@ func (s *Service) CreateAPIKey(
 	}
 
 	return response, nil
+}
+
+// storableDisplayName drops control characters and invalid UTF-8 from a display
+// name and shortens it to maxDisplayNameLength. The name is only shown, so this
+// is no reason to refuse the key. It does not make every name work: a name claim
+// over 256 bytes is refused earlier, with the identity envelope.
+func storableDisplayName(name string) string {
+	name = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r == unicode.ReplacementChar || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, name))
+	if runes := []rune(name); len(runes) > maxDisplayNameLength {
+		name = strings.TrimSpace(string(runes[:maxDisplayNameLength]))
+	}
+	return name
 }
 
 func (s *Service) GetAPIKey(ctx context.Context, id string) (*ApiKey, error) {
@@ -351,6 +374,12 @@ func (s *Service) BulkRevokeAPIKeys(ctx context.Context, username, subscription,
 		return 0, errors.New("at least one of username or subscription is required")
 	}
 	return s.store.BulkRevoke(ctx, username, subscription, tenant, dryRun)
+}
+
+// BulkRevokeOwnAPIKeys revokes all active keys of one owner, or counts them when
+// dryRun is true.
+func (s *Service) BulkRevokeOwnAPIKeys(ctx context.Context, owner Owner, tenant string, dryRun bool) (int, error) {
+	return s.store.BulkRevokeOwned(ctx, owner, tenant, dryRun)
 }
 
 // BulkRevokeAPIKeysBySubscriptions revokes all active keys for a user within a

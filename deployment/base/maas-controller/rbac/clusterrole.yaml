@@ -109,6 +109,15 @@ rules:
   verbs:
   - create
 - apiGroups:
+  - authorization.observability.openshift.io
+  resources:
+  - persesdashboards
+  - persesdatasources
+  verbs:
+  - create
+  - delete
+  - update
+- apiGroups:
   - autoscaling
   resources:
   - horizontalpodautoscalers

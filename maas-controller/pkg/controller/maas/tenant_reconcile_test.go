@@ -3,9 +3,15 @@ package maas
 
 import (
 	"context"
+	"errors"
+	"maps"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,6 +26,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
@@ -323,7 +331,6 @@ func TestTenantReconcile_AITenantManagedDefaultDeletionCleansPlatformResources(t
 		tenantTestUnstructured(tenantreconcile.GVKCronJob, appNS, tenantreconcile.MaaSAPIKeyCleanupCronJobName("")),
 		tenantTestUnstructured(tenantreconcile.GVKTokenRateLimitPolicy, gatewayNS, tenantreconcile.GatewayTokenRateLimitDefaultDenyPolicyName("")),
 		tenantTestUnstructured(tenantreconcile.GVKDestinationRule, gatewayNS, tenantreconcile.GatewayDestinationRuleName("")),
-		batchTestPolicy("batch-api", batchCreationLimitPolicyPrefix+"batch-gateway-apiserver", tenantNS),
 	}
 
 	cl := fake.NewClientBuilder().
@@ -636,6 +643,60 @@ func TestTenantReconcile_UnexpectedManagementStateSetsFailedPhase(t *testing.T) 
 	readyCond := apimeta.FindStatusCondition(updated.Status.Conditions, tenantreconcile.ReadyConditionType)
 	g.Expect(readyCond).NotTo(BeNil())
 	g.Expect(readyCond.Reason).To(Equal("UnexpectedManagementState"))
+}
+
+func TestTenantReconcile_StopsOnStatusWriteError(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		state      string
+		wantReason string
+	}{
+		{"invalid management state", "InvalidState", "UnexpectedManagementState"},
+		{"missing AuthConfig CRD", managementStateManaged, "DependenciesNotAvailable"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			s := tenantTestScheme(t)
+			utilruntime.Must(gatewayapiv1.Install(s))
+
+			tenant := &maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+				Name:        maasv1alpha1.MaasTenantConfigInstanceName,
+				Namespace:   "models-as-a-service",
+				Annotations: map[string]string{managementStateAnnotation: tt.state},
+			}}
+			config := &maasv1alpha1.Config{ObjectMeta: metav1.ObjectMeta{Name: maasv1alpha1.ConfigInstanceName, UID: "ct-uid"}}
+			gateway := &gatewayapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: testTenantGatewayName, Namespace: testTenantGatewayNamespace}}
+
+			writeErr := errors.New("tenant status update failed")
+			var reasons []string
+			cl := fake.NewClientBuilder().WithScheme(s).
+				WithObjects(tenant, config, gateway).
+				WithStatusSubresource(tenant).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						attempt, ok := obj.(*maasv1alpha1.MaasTenantConfig)
+						g.Expect(ok).To(BeTrue())
+						ready := apimeta.FindStatusCondition(attempt.Status.Conditions, tenantreconcile.ReadyConditionType)
+						g.Expect(ready).NotTo(BeNil())
+						reasons = append(reasons, ready.Reason)
+						if len(reasons) == 1 {
+							g.Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+							return writeErr
+						}
+						return c.SubResource(sub).Update(ctx, obj, opts...)
+					},
+				}).Build()
+			r := &TenantReconciler{
+				Client: cl, Scheme: s, AppNamespace: tenant.Namespace, ManifestPath: t.TempDir(),
+				GatewayName: gateway.Name, GatewayNamespace: gateway.Namespace,
+			}
+
+			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)})
+			g.Expect(reasons).To(Equal([]string{tt.wantReason}))
+			g.Expect(err).To(MatchError(writeErr))
+			g.Expect(res).To(BeZero())
+		})
+	}
 }
 
 func TestTenantReconcile_ConfigMissingSkipsPlatform(t *testing.T) {
@@ -1143,15 +1204,14 @@ func TestTenantReconcile_InvalidTenantIdentifierFailsAfterDeletionCheck(t *testi
 
 func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 	tests := []struct {
-		name              string
-		prereqWarnings    []string
-		replicaWarnings   []string
-		kuadrantWarning   string
-		usageLogsWarning  string
-		batchLimitWarning string
-		wantReason        string
-		wantStatus        metav1.ConditionStatus
-		wantMessage       string
+		name             string
+		prereqWarnings   []string
+		replicaWarnings  []string
+		kuadrantWarning  string
+		usageLogsWarning string
+		wantReason       string
+		wantStatus       metav1.ConditionStatus
+		wantMessage      string
 	}{
 		{
 			name:            "no warnings",
@@ -1217,21 +1277,6 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 			wantMessage:      "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
 		},
 		{
-			name:              "batch creation limit warning only",
-			batchLimitWarning: "batch creation limit not applied: boom",
-			wantReason:        "BatchCreationLimitNotApplied",
-			wantStatus:        metav1.ConditionTrue,
-			wantMessage:       "batch creation limit not applied: boom",
-		},
-		{
-			name:              "batch creation limit warning with usage logging warning",
-			usageLogsWarning:  "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
-			batchLimitWarning: "batch creation limit not applied: boom",
-			wantReason:        "MultipleWarnings",
-			wantStatus:        metav1.ConditionTrue,
-			wantMessage:       "Usage-logs EnvoyFilter not deployed: manifest or CRD not available; batch creation limit not applied: boom",
-		},
-		{
 			name:             "usage logging warning with prerequisite warning",
 			prereqWarnings:   []string{"DSCI monitoring stack not available"},
 			usageLogsWarning: "Usage-logs EnvoyFilter not deployed: manifest or CRD not available",
@@ -1286,7 +1331,7 @@ func TestAggregateWarningsAndSetDegraded(t *testing.T) {
 				Scheme: s,
 			}
 
-			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning, tt.batchLimitWarning)
+			r.aggregateWarningsAndSetDegraded(tenant, prereqReport, runRes, tt.usageLogsWarning)
 
 			degradedCond := apimeta.FindStatusCondition(tenant.Status.Conditions, tenantreconcile.ConditionTypeDegraded)
 			g.Expect(degradedCond).NotTo(BeNil(), "Degraded condition should be set")
@@ -1328,6 +1373,92 @@ func TestTenantCleanup_RemovesGatewayContentEncodingEnvoyFilter(t *testing.T) {
 	got := &unstructured.Unstructured{}
 	got.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
 	g.Expect(apierrors.IsNotFound(cl.Get(ctx, key, got))).To(BeTrue(), "EnvoyFilter %s should be deleted with its tenant", key)
+}
+
+// The operands of a tenant are owned by Config, so deleting the tenant deletes them by name.
+// The names come from the render here, so an operand added to the manifests has to be added
+// to cleanupTenantResources too.
+func TestTenantCleanup_RemovesEveryOperandOfTheTenant(t *testing.T) {
+	const tenantName = "team-red"
+	render := func(t *testing.T, overlay string, tenant *maasv1alpha1.MaasTenantConfig, tenantID string) map[string]client.Object {
+		t.Helper()
+		rendered, err := tenantreconcile.RenderKustomize(
+			filepath.Join("..", "..", "..", "..", "maas-api", "deploy", "overlays", overlay), "opendatahub")
+		require.NoError(t, err)
+		operands, err := tenantreconcile.PostRender(t.Context(), ctrl.Log, tenant, rendered, tenantreconcile.PlatformParams{
+			AppNamespace:                    "opendatahub",
+			ControllerNamespace:             "opendatahub-operator",
+			GatewayNamespace:                testTenantGatewayNamespace,
+			GatewayName:                     testTenantGatewayName,
+			SubscriptionNamespace:           tenant.Namespace,
+			TenantIdentifier:                tenantID,
+			PayloadProcessingAutoscaling:    true,
+			PayloadPreProcessingAutoscaling: true,
+		})
+		require.NoError(t, err)
+		byKey := map[string]client.Object{}
+		for i := range operands {
+			obj := &operands[i]
+			byKey[obj.GetKind()+" "+client.ObjectKeyFromObject(obj).String()] = obj
+		}
+		return byKey
+	}
+
+	for _, overlay := range []string{"odh", "xks"} {
+		t.Run(overlay, func(t *testing.T) {
+			// given the operands of two tenants
+			tenant := newAITenantManagedTenantConfig("ai-tenant-"+tenantName, tenantName)
+			operands := render(t, overlay, tenant, tenantName)
+			remaining := render(t, overlay, newAITenantManagedTenantConfig("ai-tenant-team-blue", "team-blue"), "team-blue")
+			objects := map[string]client.Object{}
+			maps.Copy(objects, operands)
+			maps.Copy(objects, remaining)
+			require.Greater(t, len(objects), len(remaining))
+
+			s := tenantTestScheme(t)
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(slices.Collect(maps.Values(objects))...).Build()
+			r := &TenantReconciler{Client: cl, Scheme: s, AppNamespace: "opendatahub", GatewayNamespace: testTenantGatewayNamespace}
+
+			// when one tenant is deleted
+			require.NoError(t, r.cleanupTenantResources(t.Context(), ctrl.Log, tenant))
+
+			// then only what the other tenant renders is left
+			var left []string
+			for key, obj := range objects {
+				live := &unstructured.Unstructured{}
+				live.SetGroupVersionKind(obj.GetObjectKind().GroupVersionKind())
+				err := cl.Get(t.Context(), client.ObjectKeyFromObject(obj), live)
+				require.NoError(t, client.IgnoreNotFound(err))
+				if err == nil {
+					left = append(left, key)
+				}
+			}
+			assert.ElementsMatch(t, slices.Collect(maps.Keys(remaining)), left)
+		})
+	}
+}
+
+func TestTenantCleanup_SkipsKindsThatAreNotInstalled(t *testing.T) {
+	g := NewWithT(t)
+	s := tenantTestScheme(t)
+	tenant := newAITenantManagedTenantConfig("ai-tenant-team-red", "team-red")
+	filter := tenantTestUnstructured(tenantreconcile.GVKEnvoyFilter, testTenantGatewayNamespace,
+		tenantreconcile.GatewayBodyBufferLimitEnvoyFilterName("team-red"))
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(filter).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if gvk := obj.GetObjectKind().GroupVersionKind(); gvk == tenantreconcile.GVKCertificate {
+					return &apimeta.NoKindMatchError{GroupKind: gvk.GroupKind(), SearchedVersions: []string{gvk.Version}}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &TenantReconciler{Client: cl, Scheme: s, AppNamespace: "opendatahub", GatewayNamespace: testTenantGatewayNamespace}
+
+	g.Expect(r.cleanupTenantResources(t.Context(), ctrl.Log, tenant)).To(Succeed())
+
+	g.Expect(apierrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(filter), filter))).To(BeTrue(),
+		"resources after the kind that isn't installed are still deleted")
 }
 
 func TestRequeueNoLaterThan(t *testing.T) {

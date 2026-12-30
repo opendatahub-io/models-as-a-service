@@ -11,7 +11,8 @@ Red Hat OpenShift AI (RHOAI). MaaS is installed by enabling it in the DataScienc
 | MaaS Version | OCP | Kuadrant (ODH) / RHCL (RHOAI) | Gateway API |
 |--------------|-----|-------------------------------|-------------|
 | v0.0.2       | 4.19.9+ | v1.3+ / v1.2+             | v1.2+       |
-| v0.1.0+      | 4.19.9+ | v1.4.2+ / v1.3            | v1.2+       |
+| v0.1.0 – v0.2.x | 4.19.9+ | v1.4.2+ / v1.3         | v1.2+       |
+| Unreleased (RHOAI 3.6) | 4.19.9+ | v1.4.2+ (except v1.6.0) / v1.5.1+ | v1.2+ |
 
 !!! warning "RHCL v1.4.0 — silent auth bypass"
     RHCL v1.4.0 contains a Wasm shim bug that silently bypasses gateway authentication.
@@ -20,14 +21,27 @@ Red Hat OpenShift AI (RHOAI). MaaS is installed by enabling it in the DataScienc
     [Troubleshooting #16](troubleshooting.md#16-management-endpoints-return-auth_failure-on-rhcl-v140)
     for diagnosis.
 
-!!! warning "RHOAI 3.6 — use RHCL v1.5"
-    For RHOAI 3.6, use **RHCL v1.5.0+** (OLM channel `stable-1.5`). On RHCL 1.4.x,
-    including the 1.4.3 that the default `stable` channel installs, a provider error
-    response without token usage can hang for a caller with two or more
-    MaaSSubscriptions while a TokenRateLimitPolicy is active
-    ([Kuadrant/wasm-shim#425](https://github.com/Kuadrant/wasm-shim/issues/425)).
-    The 1.4 backport is not merged, and `stable-1.4` (1.4.4) is not a confirmed fix.
-    When upgrading, switch the RHCL Subscription channel to `stable-1.5`.
+!!! warning "RHOAI 3.6 — use RHCL v1.5.1"
+    For RHOAI 3.6, use **RHCL v1.5.1+** (OLM channel `stable-1.5`).
+
+    - **RHCL 1.5.0:** the gateway closes every request still open after about 45 s,
+      streamed or not, and the client gets a truncated response with no error. On a
+      fresh install the gateway can also be OOM-killed in a loop. RHOAI 3.6 creates the
+      `maas-telemetry` TelemetryPolicy for every tenant, and RHCL 1.5.0 renders its
+      labels in random order, so it rewrites the gateway's Wasm EnvoyFilter every few
+      seconds and each rewrite drains the listener
+      ([Kuadrant/kuadrant-operator#2398](https://github.com/Kuadrant/kuadrant-operator/pull/2398)).
+    - **RHCL 1.4.x**, including the 1.4.3 that the default `stable` channel installs:
+      a provider error response without token usage can hang for a caller with two or
+      more MaaSSubscriptions while a TokenRateLimitPolicy is active
+      ([Kuadrant/wasm-shim#425](https://github.com/Kuadrant/wasm-shim/issues/425)).
+      The 1.4 backport is not merged, and `stable-1.4` is not a confirmed fix.
+
+    On ODH, community Kuadrant v1.6.0 has the same bug as RHCL 1.5.0. Earlier versions are
+    not affected; on v1.6.0, upgrade to v1.6.1 or later.
+
+    When upgrading, switch the RHCL Subscription channel to `stable-1.5` and check that
+    the installed CSV is `rhcl-operator.v1.5.1` or later.
 
 !!! note "Other Kubernetes flavors"
     Other Kubernetes flavors (e.g., upstream Kubernetes, other distributions) are currently being validated.
@@ -57,7 +71,7 @@ MaaS requires Red Hat OpenShift AI (RHOAI) version 3.0 or later, with the Model 
 component enabled (KServe) and properly configured for deploying models with
 `LLMInferenceService` resources.
 
-A specific requirement for MaaS v0.1.0+ is to set up RHOAI Model Serving with Red Hat Connectivity Link (RHCL) v1.3 or later.
+A specific requirement for MaaS v0.1.0+ is to set up RHOAI Model Serving with Red Hat Connectivity Link (RHCL) v1.3 or later. RHOAI 3.6 requires RHCL v1.5.1 or later; see [Version Compatibility](#version-compatibility).
 
 ## Observability Prerequisites (Recommended)
 

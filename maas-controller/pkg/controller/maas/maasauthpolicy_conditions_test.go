@@ -15,7 +15,7 @@ import (
 	envoytype "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 )
 
-// These tests run the generated gateway AuthPolicy on newAuthorinoGateway, one gateway per
+// These tests run the generated gateway AuthPolicy on Authorino, one gateway per
 // request, and pin what the guarded rules do to each request: whether it is denied, which
 // maas-api endpoints it calls and which success headers reach upstream. They assert
 // outcomes rather than expression text, so a condition can be rewritten without changing
@@ -268,12 +268,12 @@ func conditionsRequests(oidcOn, xAPIKeyOn bool) []conditionsRequest {
 
 // conditionsEvaluate sends request, plus extraHeaders, through a gateway of its own and
 // checks which method authenticated it.
-func conditionsEvaluate(t *testing.T, spec map[string]any, request conditionsRequest, extraHeaders map[string]string) gatewayOutcome {
+func conditionsEvaluate(t *testing.T, gateway gatewayFactory, request conditionsRequest, extraHeaders map[string]string) gatewayOutcome {
 	t.Helper()
 	sent := request.request
 	sent.headers = maps.Clone(sent.headers)
 	maps.Copy(sent.headers, extraHeaders)
-	outcome := newAuthorinoGateway(t, spec, request.replies).evaluate(t, sent)
+	outcome := gateway(t, request.replies).evaluate(t, sent)
 	if outcome.authenticatedBy != request.credential.authMethod {
 		t.Errorf("authenticated by %q, want %q", outcome.authenticatedBy, request.credential.authMethod)
 	}
@@ -332,6 +332,8 @@ func TestGatewayAuthPolicyDeniesClientIdentityHeaders(t *testing.T) {
 		"x-maas-group",
 		"x-maas-exact-groups",
 		"x-maas-keyname",
+		"x-maas-display-name",
+		"x-maas-issuer",
 		"x-maas-subscription-rate-limit-id",
 		"x-maas-organization-id",
 		"x-maas-cost-center",
@@ -370,6 +372,7 @@ func TestGatewayAuthPolicyDeniesClientIdentityHeaders(t *testing.T) {
 
 	for _, variant := range conditionsSpecVariants() {
 		spec := conditionsSpec(t, variant, []string{conditionsFixtureSubHeader})
+		gateway := compileGateway(t, spec)
 		for _, credential := range conditionsCredentialsFor(variant.oidc != nil, variant.xAPIKeyOn) {
 			request := newConditionsRequest(credential, route, &selection)
 			for _, tc := range cases {
@@ -383,7 +386,7 @@ func TestGatewayAuthPolicyDeniesClientIdentityHeaders(t *testing.T) {
 					t.Parallel()
 
 					// when
-					outcome := conditionsEvaluate(t, spec, request, extraHeaders)
+					outcome := conditionsEvaluate(t, gateway, request, extraHeaders)
 
 					// then
 					if outcome.allowed != tc.wantAllowed {
@@ -403,13 +406,14 @@ func TestGatewayAuthPolicyDeniesClientIdentityHeaders(t *testing.T) {
 
 func TestGatewayAuthPolicyDeniesSubscriptionHeadersWhenNoneConfigured(t *testing.T) {
 	spec := conditionsSpec(t, conditionsSpecVariants()[0], nil)
+	gateway := compileGateway(t, spec)
 	selection := conditionsSelections()[0]
 	request := newConditionsRequest(conditionsCredentials()[0], conditionsRoutes()[0], &selection)
 
-	if outcome := conditionsEvaluate(t, spec, request, nil); !outcome.allowed {
+	if outcome := conditionsEvaluate(t, gateway, request, nil); !outcome.allowed {
 		t.Fatalf("request without %s denied (%v, %q), want allowed", conditionsFixtureSubHeader, outcome.status, outcome.body)
 	}
-	outcome := conditionsEvaluate(t, spec, request, map[string]string{conditionsFixtureSubHeader: "value"})
+	outcome := conditionsEvaluate(t, gateway, request, map[string]string{conditionsFixtureSubHeader: "value"})
 	if outcome.allowed {
 		t.Fatalf("%s allowed with no subscription headers configured, want denied", conditionsFixtureSubHeader)
 	}
@@ -425,6 +429,7 @@ func TestGatewayAuthPolicyAllowsEveryConfiguredSubscriptionHeader(t *testing.T) 
 	t.Parallel()
 	configured := []string{conditionsFixtureSubHeader, "x-grid-region"}
 	spec := conditionsSpec(t, conditionsSpecVariants()[0], configured)
+	gateway := compileGateway(t, spec)
 	selection := conditionsSelections()[0]
 	request := newConditionsRequest(conditionsCredentials()[0], conditionsRoutes()[0], &selection)
 	cases := []struct {
@@ -442,7 +447,7 @@ func TestGatewayAuthPolicyAllowsEveryConfiguredSubscriptionHeader(t *testing.T) 
 			t.Parallel()
 
 			// when
-			outcome := conditionsEvaluate(t, spec, request, tc.headers)
+			outcome := conditionsEvaluate(t, gateway, request, tc.headers)
 
 			// then
 			if outcome.allowed != tc.wantAllowed {
@@ -496,6 +501,7 @@ func conditionsWantHeaders(request conditionsRequest) map[string]string {
 func TestGatewayAuthPolicyOptionalFieldValues(t *testing.T) {
 	t.Parallel()
 	spec := conditionsSpec(t, conditionsSpecVariants()[0], []string{conditionsFixtureSubHeader})
+	gateway := compileGateway(t, spec)
 	cases := []struct {
 		name  string
 		value any
@@ -516,7 +522,7 @@ func TestGatewayAuthPolicyOptionalFieldValues(t *testing.T) {
 			request := newConditionsRequest(conditionsCredentials()[0], conditionsRoutes()[0], &selection)
 
 			// when
-			outcome := conditionsEvaluate(t, spec, request, nil)
+			outcome := conditionsEvaluate(t, gateway, request, nil)
 
 			// then
 			if !outcome.allowed {
@@ -543,12 +549,13 @@ func TestGatewayAuthPolicyAllowedRequests(t *testing.T) {
 	t.Parallel()
 	for _, variant := range conditionsSpecVariants() {
 		spec := conditionsSpec(t, variant, []string{conditionsFixtureSubHeader})
+		gateway := compileGateway(t, spec)
 		for _, request := range conditionsRequests(variant.oidc != nil, variant.xAPIKeyOn) {
 			t.Run(variant.name+"/"+request.name, func(t *testing.T) {
 				t.Parallel()
 
 				// when
-				outcome := conditionsEvaluate(t, spec, request, nil)
+				outcome := conditionsEvaluate(t, gateway, request, nil)
 
 				// then
 				if !outcome.allowed {
@@ -587,6 +594,7 @@ func TestGatewayAuthPolicyAllowedRequests(t *testing.T) {
 func TestGatewayAuthPolicyNullOptionalFieldsSetNoHeader(t *testing.T) {
 	t.Parallel()
 	spec := conditionsSpec(t, conditionsSpecVariants()[0], []string{conditionsFixtureSubHeader})
+	gateway := compileGateway(t, spec)
 	selection := conditionsSelections()[0]
 	selection.fields = maps.Clone(selection.fields)
 	selection.fields["rateLimitId"] = nil
@@ -609,7 +617,7 @@ func TestGatewayAuthPolicyNullOptionalFieldsSetNoHeader(t *testing.T) {
 			t.Parallel()
 
 			// when
-			outcome := conditionsEvaluate(t, spec, tc.request, nil)
+			outcome := conditionsEvaluate(t, gateway, tc.request, nil)
 
 			// then
 			if !outcome.allowed {
@@ -659,6 +667,7 @@ func TestGatewayAuthPolicyIgnoresXAPIKeyWhenDisabled(t *testing.T) {
 func TestGatewayAuthPolicyGuardrailGuardInvariant(t *testing.T) {
 	t.Parallel()
 	spec := conditionsSpec(t, conditionsSpecVariants()[0], nil)
+	gateway := compileGateway(t, spec)
 	checksKnown := requiredMap(spec, "defaults", "rules", "authorization", "guardrail-checks-known")
 	if _, cached := checksKnown["cache"]; cached {
 		t.Error("guardrail-checks-known must not be cached: a cached allow could outlive a failed selection")
@@ -677,7 +686,7 @@ func TestGatewayAuthPolicyGuardrailGuardInvariant(t *testing.T) {
 		request := newConditionsRequest(conditionsCredentials()[0], conditionsRoutes()[0], &selection)
 
 		// when
-		outcome := conditionsEvaluate(t, spec, request, nil)
+		outcome := conditionsEvaluate(t, gateway, request, nil)
 
 		// then
 		if outcome.allowed {
@@ -694,7 +703,7 @@ func TestGatewayAuthPolicyGuardrailGuardInvariant(t *testing.T) {
 			t.Parallel()
 
 			// when
-			outcome := conditionsEvaluate(t, spec, request, nil)
+			outcome := conditionsEvaluate(t, gateway, request, nil)
 
 			// then
 			if !outcome.allowed {

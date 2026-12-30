@@ -17,7 +17,7 @@ import (
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
 
-// The cases run each request through newAuthorinoGateway and assert what other
+// The cases run each request through Authorino and assert what other
 // components get: the calls maas-api receives, the headers sent upstream, the identity
 // TokenRateLimitPolicy reads and the deny response. Every failure the harness reports
 // also fails the case.
@@ -54,25 +54,30 @@ var celTestInvalidAPIKey = map[string]any{"valid": false, "tenant": "", "reason"
 // guardrail checks.
 func celTestSubscriptionInfo() map[string]any {
 	return map[string]any{
-		"name":                    "gold",
-		"namespace":               "models-as-a-service",
-		"phase":                   "Active",
-		"accessAllowed":           true,
-		"resolvedModel":           "llm/model-a",
-		"rateLimitId":             "a1b2c3",
-		"objective":               "gold-objective",
-		"fairnessId":              "models-as-a-service",
-		"organizationId":          celTestOrganizationID,
-		"costCenter":              "cc-42",
-		"selectedGuardrailChecks": map[string]any{},
-		"headers":                 map[string]any{"x-grid-team": []any{"blue"}},
+		"name":                      "gold",
+		"namespace":                 "models-as-a-service",
+		"phase":                     "Active",
+		"accessAllowed":             true,
+		"resolvedModel":             "llm/model-a",
+		"rateLimitId":               "a1b2c3",
+		"objective":                 "gold-objective",
+		"fairnessId":                "models-as-a-service",
+		"priorityClass":             "sheddable",
+		"identityResolutionOutcome": "subscription",
+		"organizationId":            celTestOrganizationID,
+		"costCenter":                "cc-42",
+		"selectedGuardrailChecks":   map[string]any{},
+		"headers":                   map[string]any{"x-grid-team": []any{"blue"}},
 	}
 }
+
+// celTestSubject is the sub claim of celTestOIDCClaims, whose login name is alice.
+const celTestSubject = "7d1f6a52-0b0c-4f43-9b52-4e3c7a0f8d11"
 
 func celTestOIDCClaims() map[string]any {
 	return map[string]any{
 		"iss":                "https://issuer.example.com/realms/test",
-		"sub":                "7d1f6a52-0b0c-4f43-9b52-4e3c7a0f8d11",
+		"sub":                celTestSubject,
 		"aud":                []any{"maas-api", "account"},
 		"azp":                "maas-client",
 		"token_use":          "access",
@@ -91,13 +96,11 @@ type celPolicyVariant struct {
 	subscriptionKeys []string
 }
 
-// celPolicyVariants are the policy shapes the reconciler generates. A reconciled gateway
-// policy gets a guardrail catalog, possibly empty. The bootstrap policy, which the tenant
-// reconcile creates before any MaaSAuthPolicy exists, has none and so no guardrail rule.
+// celPolicyVariants are the policy shapes the reconciler generates. Gateway policies
+// always get a guardrail catalog, possibly empty; nil would drop the guardrail rule.
 func celPolicyVariants() map[string]celPolicyVariant {
 	noGuardrails := []guardrailHeader{}
 	return map[string]celPolicyVariant{
-		"bootstrap": {},
 		"default":   {guardrails: noGuardrails},
 		"x-api-key": {xAPIKeyEnabled: true, guardrails: noGuardrails},
 		"oidc-audience": {guardrails: noGuardrails, oidc: &oidcConfig{
@@ -112,6 +115,12 @@ func celPolicyVariants() map[string]celPolicyVariant {
 			IssuerURL: "https://issuer.example.com/realms/test",
 			ClientID:  "maas-client",
 			TTL:       300,
+		}},
+		"oidc-subject": {guardrails: noGuardrails, oidc: &oidcConfig{
+			IssuerURL:  "https://issuer.example.com/realms/test",
+			ClientID:   "maas-client",
+			TTL:        300,
+			UseOIDCSub: true,
 		}},
 		"tenant-guardrails": {
 			tenantID:         "tenant-abc",
@@ -168,8 +177,10 @@ type gatewayPolicyCase struct {
 }
 
 func gatewayPolicyCases() []gatewayPolicyCase {
-	everyVariant := []string{"default", "x-api-key", "oidc-audience", "oidc-no-audience", "tenant-guardrails"}
+	everyVariant := []string{"default", "x-api-key", "oidc-audience", "oidc-no-audience", "oidc-subject", "tenant-guardrails"}
+	// oidcVariants identify users by their login name, oidc-subject by the subject.
 	oidcVariants := []string{"oidc-audience", "oidc-no-audience"}
+	keyMetadataHeaders := []string{"x-maas-display-name", "x-maas-issuer"}
 	accessDenied := `{"error":{"message":"Access denied","type":"authorization_error","code":403}}`
 	validateAndSelect := []string{validateEndpoint, selectEndpoint}
 	guardrailSubscription := celTestSubscriptionInfo()
@@ -205,16 +216,13 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 	}
 	clientIdentityHeaderRequest := apiKeyRequest(celTestModelPath)
 	clientIdentityHeaderRequest.headers["x-maas-username"] = "mallory"
+	clientFlowControlHeaderRequest := apiKeyRequest(celTestModelPath)
+	clientFlowControlHeaderRequest.headers["x-llm-d-inference-fairness-id"] = "spoofed"
+	clientFlowControlHeaderRequest.headers["x-llm-d-inference-priority-class"] = "spoofed"
+	clientFlowControlHeaderRequest.headers["x-maas-identity-resolution-outcome"] = "spoofed"
 	bodyRoutedRequest := apiKeyRequest("/v1/chat/completions")
 	bodyRoutedRequest.headers["x-gateway-model-name"] = "llm/model-b"
 	validKey := celTestAPIKeyValidation("system:authenticated")
-	// batch-gateway serves the Batch API paths behind this policy, also on an install
-	// that has only the bootstrap policy.
-	batchVariants := append([]string{"bootstrap"}, everyVariant...)
-	batchIdentityHeaderRequest := apiKeyRequest("/v1/batches")
-	batchIdentityHeaderRequest.headers["x-maas-username"] = "mallory"
-	batchModelHeaderRequest := apiKeyRequest("/v1/batches")
-	batchModelHeaderRequest.headers["x-gateway-model-name"] = "llm/model-a"
 
 	return []gatewayPolicyCase{
 		{
@@ -490,11 +498,157 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 				"x-maas-organization-id": celTestOrganizationID,
 			},
 			// Organization-scoped tokens carry no group header.
-			wantNoHeaders:         []string{"x-maas-group"},
+			wantNoHeaders:         append([]string{"x-maas-group"}, keyMetadataHeaders...),
 			wantRateLimitIdentity: true,
 			wantRateLimitIdentityFields: map[string]any{
 				"userid": "alice",
 				"groups": []any{celTestOrganizationID + "/users"},
+			},
+		},
+		{
+			name:             "OIDC identity on a model route of a tenant that uses the subject",
+			variants:         []string{"oidc-subject"},
+			request:          oidcRequest(celTestModelPath, celTestOIDCClaims()),
+			maasAPI:          maasAPIReplies{selectEndpoint: celTestSubscriptionInfo()},
+			wantAllowed:      true,
+			wantMaaSAPICalls: []string{selectEndpoint},
+			wantSelectBody: map[string]any{
+				"groups":                []any{celTestOrganizationID + "/users"},
+				"username":              celTestSubject,
+				"requestedSubscription": "",
+				"requestedModel":        "llm/model-a",
+			},
+			wantHeaders:                 map[string]string{"x-maas-username": celTestSubject},
+			wantNoHeaders:               keyMetadataHeaders,
+			wantRateLimitIdentity:       true,
+			wantRateLimitIdentityFields: map[string]any{"userid": celTestSubject},
+		},
+		{
+			name:        "OIDC identity that creates an API key",
+			variants:    oidcVariants,
+			request:     oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) { claims["name"] = "Alice Łąka" })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-username": "alice", "x-maas-display-name": "Alice Łąka"},
+			// Without an issuer, maas-api stores a key as owned by a login name.
+			wantNoHeaders:      []string{"x-maas-issuer"},
+			wantIdentityClaims: map[string]any{"sub": celTestSubject, "preferred_username": "alice"},
+		},
+		{
+			name:        "OIDC identity that creates an API key in a tenant that uses the subject",
+			variants:    []string{"oidc-subject"},
+			request:     oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) { claims["name"] = "Alice Łąka" })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{
+				"x-maas-username":     celTestSubject,
+				"x-maas-display-name": "Alice Łąka",
+				"x-maas-issuer":       "https://issuer.example.com/realms/test",
+			},
+			// The envelope does not depend on the claim, /v1/me returns it.
+			wantIdentityClaims: map[string]any{"sub": celTestSubject, "preferred_username": "alice"},
+		},
+		{
+			name:     "OIDC identity whose name has a control character is shown by login name",
+			variants: append([]string{"oidc-subject"}, oidcVariants...),
+			request: oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) {
+				claims["name"] = "Alice\r\nX-MaaS-Issuer: https://other.example.com"
+			})),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-display-name": "alice"},
+		},
+		{
+			// maas-api refuses the envelope of such a token, but reads the headers of one without aud.
+			name:        "OIDC identity whose name is not text does not lose its other headers",
+			variants:    append([]string{"oidc-subject"}, oidcVariants...),
+			request:     oidcRequest("/v1/subscriptions", oidcClaims(func(claims map[string]any) { claims["name"] = map[string]any{"first": "Alice"} })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-display-name": "alice"},
+		},
+		{
+			name:             "OIDC identity with an empty login name is identified by the subject",
+			variants:         oidcVariants,
+			request:          oidcRequest(celTestModelPath, oidcClaims(func(claims map[string]any) { claims["preferred_username"] = "" })),
+			maasAPI:          maasAPIReplies{selectEndpoint: celTestSubscriptionInfo()},
+			wantAllowed:      true,
+			wantMaaSAPICalls: []string{selectEndpoint},
+			wantSelectBody: map[string]any{
+				"groups":                []any{celTestOrganizationID + "/users"},
+				"username":              celTestSubject,
+				"requestedSubscription": "",
+				"requestedModel":        "llm/model-a",
+			},
+			wantHeaders:                 map[string]string{"x-maas-username": celTestSubject},
+			wantRateLimitIdentity:       true,
+			wantRateLimitIdentityFields: map[string]any{"userid": celTestSubject},
+		},
+		{
+			name:        "OIDC identity with a null login name is identified by the subject",
+			variants:    oidcVariants,
+			request:     oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) { claims["preferred_username"] = nil })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-username": celTestSubject, "x-maas-display-name": ""},
+		},
+		{
+			name:        "OIDC identity whose login name is not text is identified by the subject",
+			variants:    oidcVariants,
+			request:     oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) { claims["preferred_username"] = []any{"bob"} })),
+			wantAllowed: true,
+			wantHeaders: map[string]string{"x-maas-username": celTestSubject},
+		},
+		{
+			// A plain header carries "<nil>" for null, which is a user name to maas-api.
+			name:     "OIDC identity with a null subject has no user name",
+			variants: []string{"oidc-subject", "oidc-no-audience"},
+			request: oidcRequest("/maas-api/v1/api-keys", map[string]any{
+				"iss": "https://issuer.example.com/realms/test", "sub": nil, "azp": "maas-client",
+			}),
+			wantAllowed:   true,
+			wantHeaders:   map[string]string{"x-maas-username": ""},
+			wantNoHeaders: []string{"x-maas-identity"},
+		},
+		{
+			name:     "OIDC identity whose subject is not text has no user name",
+			variants: []string{"oidc-subject", "oidc-no-audience"},
+			request: oidcRequest("/maas-api/v1/api-keys", map[string]any{
+				"iss": "https://issuer.example.com/realms/test", "sub": []any{"alice"}, "azp": "maas-client",
+			}),
+			wantAllowed:   true,
+			wantHeaders:   map[string]string{"x-maas-username": ""},
+			wantNoHeaders: []string{"x-maas-identity"},
+		},
+		{
+			// A null claim made the group header fail, and Authorino then dropped others at random.
+			name:     "OIDC identity with null groups creates an API key like one without groups",
+			variants: append([]string{"oidc-subject"}, oidcVariants...),
+			request: oidcRequest("/maas-api/v1/api-keys", oidcClaims(func(claims map[string]any) {
+				delete(claims, "org_id")
+				claims["groups"] = nil
+			})),
+			wantAllowed:        true,
+			wantHeaders:        map[string]string{"x-maas-group": `["system:authenticated"]`, "x-maas-display-name": "alice"},
+			wantIdentityClaims: map[string]any{"sub": celTestSubject, "groups": nil},
+		},
+		{
+			name:     "OIDC identity with null groups on a model route",
+			variants: append([]string{"oidc-subject"}, oidcVariants...),
+			// The organization does not make a difference.
+			request:               oidcRequest(celTestModelPath, oidcClaims(func(claims map[string]any) { claims["groups"] = nil })),
+			maasAPI:               maasAPIReplies{selectEndpoint: celTestSubscriptionInfo()},
+			wantAllowed:           true,
+			wantMaaSAPICalls:      []string{selectEndpoint},
+			wantRateLimitIdentity: true,
+			wantRateLimitIdentityFields: map[string]any{
+				"groups": []any{},
+			},
+		},
+		{
+			name:        "TokenReview identity that creates an API key has no name or issuer to store",
+			variants:    []string{"oidc-subject"},
+			request:     tokenReviewRequest("/maas-api/v1/api-keys", []string{"system:authenticated"}),
+			wantAllowed: true,
+			wantHeaders: map[string]string{
+				"x-maas-username":     "system:serviceaccount:ns:sa",
+				"x-maas-display-name": "",
+				"x-maas-issuer":       "",
 			},
 		},
 		{
@@ -706,81 +860,40 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 			wantRateLimitIdentity: true,
 		},
 		{
-			// A batch path names no model, so the request is authenticated and no
-			// subscription is selected. batch-gateway reads the user from X-MaaS-Username.
-			name:             "valid API key on a batch path",
-			variants:         batchVariants,
-			request:          apiKeyRequest("/v1/batches"),
-			maasAPI:          maasAPIReplies{validateEndpoint: validKey},
+			name:             "client-supplied inference identity headers are replaced",
+			variants:         everyVariant,
+			request:          clientFlowControlHeaderRequest,
+			maasAPI:          maasAPIReplies{validateEndpoint: validKey, selectEndpoint: celTestSubscriptionInfo()},
 			wantAllowed:      true,
-			wantMaaSAPICalls: []string{validateEndpoint},
+			wantMaaSAPICalls: validateAndSelect,
 			wantHeaders: map[string]string{
-				"x-maas-username":     "alice",
-				"x-maas-group":        `["system:authenticated"]`,
-				"x-maas-subscription": "gold",
-			},
-			wantNoHeaders: []string{"x-maas-subscription-rate-limit-id", "x-maas-cost-center"},
-			// Creating a job or a file publishes the identity the batch creation limit counts on.
-			wantRateLimitIdentity: true,
-		},
-		{
-			name:        "TokenReview identity on a batch path",
-			variants:    batchVariants,
-			request:     tokenReviewRequest("/v1/files", []string{"dev"}),
-			wantAllowed: true,
-			wantHeaders: map[string]string{
-				"x-maas-username": "system:serviceaccount:ns:sa",
-				"x-maas-group":    `["system:authenticated","dev"]`,
+				"x-llm-d-inference-fairness-id":      "models-as-a-service",
+				"x-gateway-inference-fairness-id":    "models-as-a-service",
+				"x-llm-d-inference-priority-class":   "sheddable",
+				"x-maas-identity-resolution-outcome": "subscription",
 			},
 			wantRateLimitIdentity: true,
 		},
 		{
-			name:        "OIDC identity on a batch path",
-			variants:    oidcVariants,
-			request:     oidcRequest("/v1/batches/batch_abc", celTestOIDCClaims()),
-			wantAllowed: true,
-			wantHeaders: map[string]string{"x-maas-username": "alice"},
-		},
-		{
-			name:             "client-supplied identity header on a batch path is denied",
-			variants:         batchVariants,
-			request:          batchIdentityHeaderRequest,
-			maasAPI:          maasAPIReplies{validateEndpoint: validKey},
-			wantMaaSAPICalls: []string{validateEndpoint},
-			wantDenyBody:     accessDenied,
-			wantReason:       "unauthorized",
-			wantDeniedBy:     "deny-client-identity-headers",
-		},
-		{
-			// Where no ext-proc replaces x-gateway-model-name, as on the batch route, a
-			// client can send it. The policy then takes the request for a model request,
-			// which adds that model's subscription check to authentication.
-			name:     "model header on a batch path selects a subscription",
-			variants: batchVariants,
-			request:  batchModelHeaderRequest,
-			maasAPI:  maasAPIReplies{validateEndpoint: validKey, selectEndpoint: celTestSubscriptionInfo()},
-			wantSelectBody: map[string]any{
-				"groups":                []any{"system:authenticated"},
-				"username":              "alice",
-				"requestedSubscription": "gold",
-				"requestedModel":        "llm/model-a",
-			},
-			wantAllowed:           true,
-			wantMaaSAPICalls:      validateAndSelect,
-			wantRateLimitIdentity: true,
-		},
-		{
-			name:     "model header on a batch path for a model without access is denied",
-			variants: batchVariants,
-			request:  batchModelHeaderRequest,
+			name:     "old maas-api selection does not activate a priority class",
+			variants: everyVariant,
+			request:  clientFlowControlHeaderRequest,
 			maasAPI: maasAPIReplies{
 				validateEndpoint: validKey,
-				selectEndpoint:   subscription(func(info map[string]any) { info["accessAllowed"] = false }),
+				selectEndpoint: subscription(func(info map[string]any) {
+					delete(info, "priorityClass")
+					delete(info, "identityResolutionOutcome")
+				}),
 			},
 			wantMaaSAPICalls: validateAndSelect,
-			wantDenyBody:     accessDenied,
-			wantReason:       "unauthorized",
-			wantDeniedBy:     "require-group-membership",
+			wantAllowed:      true,
+			wantHeaders: map[string]string{
+				"x-llm-d-inference-fairness-id":      "models-as-a-service",
+				"x-gateway-inference-fairness-id":    "models-as-a-service",
+				"x-llm-d-inference-priority-class":   "",
+				"x-maas-identity-resolution-outcome": "subscription",
+			},
+			wantRateLimitIdentity: true,
 		},
 		{
 			name:         "OIDC token for another client is denied",
@@ -837,6 +950,10 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 
 func TestGatewayAuthPolicyOnAuthorino(t *testing.T) {
 	variants := celPolicyVariants()
+	gateways := map[string]gatewayFactory{}
+	for name, variant := range variants {
+		gateways[name] = compileGateway(t, variant.spec(t))
+	}
 	for _, tc := range gatewayPolicyCases() {
 		for _, variantName := range tc.variants {
 			variant, ok := variants[variantName]
@@ -845,7 +962,7 @@ func TestGatewayAuthPolicyOnAuthorino(t *testing.T) {
 			}
 			t.Run(tc.name+"/"+variantName, func(t *testing.T) {
 				// given
-				gateway := newAuthorinoGateway(t, variant.spec(t), tc.maasAPI)
+				gateway := gateways[variantName](t, tc.maasAPI)
 
 				// when
 				outcome := gateway.evaluate(t, tc.request)
@@ -950,8 +1067,53 @@ func assertDenyResponse(t *testing.T, outcome gatewayOutcome, wantBody, wantReas
 	}
 }
 
-// Every policy variant compiles on RHCL's Authorino. newAuthorinoGateway runs the same
-// check; this one fails fast, without starting Authorino.
+// maas-api takes user name and issuer together for the owner of an API key. A tenant that
+// uses the subject sends both with every request for keys, also for a token without aud,
+// which has no identity envelope. A tenant that uses the login name sends no issuer.
+func TestGatewayAuthPolicySendsKeyOwner(t *testing.T) {
+	variants := celPolicyVariants()
+	bySubject := compileGateway(t, variants["oidc-subject"].spec(t))
+	byLoginName := compileGateway(t, variants["oidc-no-audience"].spec(t))
+	withoutAudience := celTestOIDCClaims()
+	delete(withoutAudience, "aud")
+	issuer, ok := celTestOIDCClaims()["iss"].(string)
+	if !ok {
+		t.Fatal("celTestOIDCClaims has no issuer")
+	}
+
+	for _, path := range []string{
+		"/maas-api/v1/api-keys",
+		"/maas-api/v1/api-keys/search",
+		"/maas-api/v1/api-keys/bulk-revoke",
+		"/maas-api/v1/api-keys/" + celTestKeyID,
+		"/v1/api-keys/search",
+	} {
+		for name, claims := range map[string]map[string]any{"token with aud": celTestOIDCClaims(), "token without aud": withoutAudience} {
+			t.Run(path+"/"+name, func(t *testing.T) {
+				// when
+				subject := bySubject(t, nil).evaluate(t, oidcRequest(path, claims))
+				loginName := byLoginName(t, nil).evaluate(t, oidcRequest(path, claims))
+
+				// then
+				if _, hasAudience := claims["aud"]; hasAudience {
+					// The envelope has the same issuer, which maas-api compares with the header.
+					assertIdentityClaims(t, subject.headers["x-maas-identity"], map[string]any{"iss": issuer, "sub": celTestSubject})
+				}
+				if !subject.allowed || subject.headers["x-maas-username"] != celTestSubject || subject.headers["x-maas-issuer"] != issuer {
+					t.Errorf("tenant that uses the subject: allowed = %v, user name = %q, issuer = %q, want %q of %q",
+						subject.allowed, subject.headers["x-maas-username"], subject.headers["x-maas-issuer"], celTestSubject, issuer)
+				}
+				if got, sent := loginName.headers["x-maas-issuer"]; !loginName.allowed || loginName.headers["x-maas-username"] != "alice" || sent {
+					t.Errorf("tenant that uses the login name: allowed = %v, user name = %q, issuer = %q (sent: %v), want alice without issuer",
+						loginName.allowed, loginName.headers["x-maas-username"], got, sent)
+				}
+			})
+		}
+	}
+}
+
+// Every policy variant compiles on RHCL's Authorino. compileGateway runs the same
+// check. This one fails fast, without starting Authorino.
 func TestGatewayAuthPolicyCELCompilesForRHCL(t *testing.T) {
 	for name, variant := range celPolicyVariants() {
 		t.Run(name, func(t *testing.T) {
@@ -960,8 +1122,8 @@ func TestGatewayAuthPolicyCELCompilesForRHCL(t *testing.T) {
 	}
 }
 
-// A request without an Authorization header is unauthenticated, on a model path and on a
-// batch path, and no authentication `when` fails on the missing header.
+// A request without an Authorization header is unauthenticated, and no authentication
+// `when` fails on the missing header.
 func TestGatewayAuthPolicyWithoutAuthorizationHeader(t *testing.T) {
 	variants := celPolicyVariants()
 	oidcVariant, ok := variants["oidc-audience"]
@@ -976,19 +1138,17 @@ func TestGatewayAuthPolicyWithoutAuthorizationHeader(t *testing.T) {
 		guardrails:     []guardrailHeader{},
 	}
 	for name, variant := range variants {
-		for _, path := range []string{celTestModelPath, "/v1/batches"} {
-			t.Run(name+path, func(t *testing.T) {
-				// given
-				gateway := newAuthorinoGateway(t, variant.spec(t), nil)
+		t.Run(name, func(t *testing.T) {
+			// given
+			gateway := newAuthorinoGateway(t, variant.spec(t), nil)
 
-				// when
-				outcome := gateway.evaluate(t, gatewayRequest{path: path})
+			// when
+			outcome := gateway.evaluate(t, gatewayRequest{path: celTestModelPath})
 
-				// then
-				if outcome.allowed || outcome.status != envoytype.StatusCode_Unauthorized || outcome.authenticatedBy != "" {
-					t.Errorf("allowed = %v, status = %v, authenticated by %q, want Unauthorized", outcome.allowed, outcome.status, outcome.authenticatedBy)
-				}
-			})
-		}
+			// then
+			if outcome.allowed || outcome.status != envoytype.StatusCode_Unauthorized || outcome.authenticatedBy != "" {
+				t.Errorf("allowed = %v, status = %v, authenticated by %q, want Unauthorized", outcome.allowed, outcome.status, outcome.authenticatedBy)
+			}
+		})
 	}
 }

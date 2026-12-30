@@ -89,8 +89,8 @@ var (
 
 func init() {
 	// CRD enum is LLMInferenceService;ExternalModel (see api/maas/v1alpha1/maasmodelref_types.go). Register both.
-	backendHandlerFactories["LLMInferenceService"] = func(r *MaaSModelRefReconciler) BackendHandler { return &llmisvcHandler{r} }
-	backendHandlerFactories["llmisvc"] = func(r *MaaSModelRefReconciler) BackendHandler { return &llmisvcHandler{r} } // alias for backwards compatibility
+	backendHandlerFactories["LLMInferenceService"] = func(r *MaaSModelRefReconciler) BackendHandler { return &llmisvcHandler{r: r} }
+	backendHandlerFactories["llmisvc"] = func(r *MaaSModelRefReconciler) BackendHandler { return &llmisvcHandler{r: r} } // alias for backwards compatibility
 	backendHandlerFactories["ExternalModel"] = func(r *MaaSModelRefReconciler) BackendHandler { return &externalModelHandler{r: r} }
 
 	routeResolverFactories["LLMInferenceService"] = func() RouteResolver { return &llmisvcRouteResolver{} }

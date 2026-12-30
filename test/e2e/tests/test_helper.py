@@ -1551,6 +1551,7 @@ def _create_test_subscription(
     model_namespace=MODEL_NAMESPACE,
     unlimited=False,
     inference_priority=None,
+    inference_priority_class=None,
     organization_id=None,
     token_metadata_org_id=None,
 ):
@@ -1568,6 +1569,7 @@ def _create_test_subscription(
         model_namespace: Namespace containing the referenced MaaSModelRefs
         unlimited: Grant access without a token budget; token_limit and window are ignored
         inference_priority: Optional spec.inferencePriority (llm-d flow-control priority)
+        inference_priority_class: Optional spec.inferencePriorityClass (critical or sheddable)
         organization_id: Stable spec.organization.id association
         token_metadata_org_id: Legacy attribution ID, only for migration/precedence tests
     """
@@ -1596,6 +1598,8 @@ def _create_test_subscription(
         spec["priority"] = int(priority)
     if inference_priority is not None:
         spec["inferencePriority"] = int(inference_priority)
+    if inference_priority_class is not None:
+        spec["inferencePriorityClass"] = inference_priority_class
     if organization_id is not None:
         spec["organization"] = {"id": organization_id}
     if token_metadata_org_id is not None:
@@ -2805,7 +2809,7 @@ def _create_llmis(
     name: str,
     namespace: str,
     gateway_name: str,
-    gateway_namespace: str = "openshift-ingress",
+    gateway_namespace: str = GATEWAY_NAMESPACE,
     model_name: str = "facebook/opt-125m",
     scheduler: bool = False,
     *,
@@ -2818,7 +2822,7 @@ def _create_llmis(
         name: LLMIS name
         namespace: Namespace to create LLMIS in
         gateway_name: Gateway name to route through
-        gateway_namespace: Gateway namespace (default: openshift-ingress)
+        gateway_namespace: Gateway namespace (default: GATEWAY_NAMESPACE)
         model_name: spec.model.name (the model identity used for BBR/ResolvedModelAlias).
             Defaults to "facebook/opt-125m"; override to test model-identity-collision
             scenarios where two LLMISs intentionally share a model name.
@@ -2847,7 +2851,7 @@ def _create_llmis(
         mode_args = ["--mode", "random"]
         ready_path = "/health/ready"
     llmis = {
-        "apiVersion": "serving.kserve.io/v1alpha1",
+        "apiVersion": "serving.kserve.io/v1alpha2",
         "kind": "LLMInferenceService",
         "metadata": {
             "name": name,

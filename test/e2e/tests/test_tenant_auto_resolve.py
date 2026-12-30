@@ -22,7 +22,6 @@ import pytest
 
 from multitenancy_helpers import (
     GATEWAY_NAMESPACE,
-    MODEL_BACKEND_READY_TIMEOUT,
     _apply,
     apply_gateway_fixture,
     bootstrap_aitenant_tenant,
@@ -33,9 +32,8 @@ from multitenancy_helpers import (
     require_aitenant_crd,
     require_tenant_namespace_discovery,
     wait_for_gateway_programmed,
-    wait_for_httproute_accepted,
     wait_for_llmisvc_backend_ready,
-    wait_for_status_phase,
+    wait_for_llmisvc_route_ready,
     apply_gateway_access_label,
 )
 from test_helper import (
@@ -93,19 +91,7 @@ class TestTenantAutoResolve:
             bootstrap_aitenant_tenant(case)
 
             _create_llmis(model_name, case["tenant_ns"], case["gateway_name"], GATEWAY_NAMESPACE)
-            wait_for_httproute_accepted(
-                f"{model_name}-kserve-route",
-                case["tenant_ns"],
-                case["gateway_name"],
-                timeout=180,
-            )
-            wait_for_llmisvc_backend_ready(
-                model_name,
-                case["tenant_ns"],
-                case["gateway_name"],
-                GATEWAY_NAMESPACE,
-                timeout=MODEL_BACKEND_READY_TIMEOUT,
-            )
+            wait_for_llmisvc_backend_ready(model_name, case["tenant_ns"], case["gateway_name"])
 
             _create_maas_model_ref_with_tenant(model_name, case["tenant_ns"], model_name)
 
@@ -136,12 +122,7 @@ class TestTenantAutoResolve:
             bootstrap_aitenant_tenant(case)
 
             _create_llmis(model_name, case["tenant_ns"], case["gateway_name"], GATEWAY_NAMESPACE)
-            wait_for_httproute_accepted(
-                f"{model_name}-kserve-route",
-                case["tenant_ns"],
-                case["gateway_name"],
-                timeout=180,
-            )
+            wait_for_llmisvc_route_ready(model_name, case["tenant_ns"], case["gateway_name"])
 
             _create_maas_model_ref_with_tenant(
                 model_name, case["tenant_ns"], model_name,
@@ -180,12 +161,7 @@ class TestTenantAutoResolve:
             apply_gateway_access_label(case["tenant_ns"], case["gateway_name"])
 
             _create_llmis(model_name, case["tenant_ns"], case["gateway_name"], GATEWAY_NAMESPACE)
-            wait_for_httproute_accepted(
-                f"{model_name}-kserve-route",
-                case["tenant_ns"],
-                case["gateway_name"],
-                timeout=180,
-            )
+            wait_for_llmisvc_route_ready(model_name, case["tenant_ns"], case["gateway_name"])
 
             _create_maas_model_ref_with_tenant(model_name, case["tenant_ns"], model_name)
 

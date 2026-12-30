@@ -69,7 +69,7 @@ kubectl patch maastenantconfig default-tenant -n models-as-a-service --type=merg
 
 This creates:
 
-- **TelemetryPolicy** (`maas-telemetry`) - Adds canonical `tenant_name`, `tenant_namespace`, `subscription`, `organization_id`, and `model` labels to supported Limitador metrics (user and group labels disabled by default)
+- **TelemetryPolicy** (`maas-telemetry`) - Adds canonical `tenant_name`, `tenant_namespace`, `subscription`, `organization_id`, `priority_class`, `identity_resolution_outcome`, and `model` labels to supported Limitador metrics (user and group labels disabled by default). Priority class and identity-resolution labels are bounded to their contract values.
 - **Istio Telemetry** (`latency-per-subscription`) - Adds producer scope, subscription, and organization labels to gateway latency; organization is controlled by `metrics.captureOrganization` and defaults to enabled
 
 **Verify:**
@@ -162,6 +162,7 @@ On a cluster with a local LokiStack, the Secret alone does not make the maas-api
     Tenant attribution (`tenant_name` and `service.namespace`) is always included from controller-resolved values. Cluster attribution is owned by the telemetry collector.
     Organization ID (`organization_id`) is included by default when the field is set on the `MaaSSubscription`. Set `MaasTenantConfig.spec.telemetry.logs.captureOrganization` to `false` to omit it. Independent of `metrics.captureOrganization`.
     Cost center is included when that field is set on the `MaaSSubscription`.
+    Inference identity correlation is always included: `fairness_id`, `priority_class`, `identity_resolution_outcome`, and `request_id`. `fairness_id` is the AITenant fairness ID for subscription-attributed traffic and is `unattributed` on explicitly allowlisted unmapped routes.
     Review GDPR/privacy requirements, retention, and dashboard access before enabling either setting.
 
 To include user identity (`user_id`) in those logs:

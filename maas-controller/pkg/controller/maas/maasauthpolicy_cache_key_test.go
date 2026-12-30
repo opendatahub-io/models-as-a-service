@@ -346,6 +346,26 @@ func TestSubscriptionInfoCacheKeyIgnoresSubscriptionHeaderForAPIKeys(t *testing.
 	}
 }
 
+// After a switch of the claim, a selection cached for the other user name must not be served.
+func TestSubscriptionInfoCacheKeyFollowsOIDCIdentityMode(t *testing.T) {
+	authorizationJSON := gatewayIdentityCacheKeyAuthorizationJSON(t, map[string]any{
+		"iss": "https://issuer.example.com", "sub": "subject-1", "preferred_username": "user-1", "groups": []any{"group-1"},
+	}, "subscription-1", "namespace-1/model-1")
+	keyFor := func(useOIDCSub bool) string {
+		obj := gatewayAuthPolicySpecTestObject(t, &oidcConfig{IssuerURL: "https://issuer.example.com", UseOIDCSub: useOIDCSub})
+		key, err := compileAuthorinoCEL(t, nestedStringRequired(t, obj,
+			"spec", "defaults", "rules", "metadata", "subscription-info", "cache", "key", "expression")).ResolveFor(authorizationJSON)
+		if err != nil {
+			t.Fatalf("resolve cache key: %v", err)
+		}
+		return cacheKeyString(t, key, fmt.Sprintf("UseOIDCSub=%v", useOIDCSub))
+	}
+
+	if loginName, subject := keyFor(false), keyFor(true); loginName == subject {
+		t.Fatalf("both modes share the cache key %q", loginName)
+	}
+}
+
 func TestGatewaySubscriptionCacheKeysIsolateAuthorizationIdentities(t *testing.T) {
 	obj := gatewayAuthPolicySpecTestObject(t, nil)
 	expressions := []struct {

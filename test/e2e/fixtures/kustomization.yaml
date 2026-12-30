@@ -33,7 +33,6 @@ resources:
 patches:
   - target:
       group: serving.kserve.io
-      version: v1alpha1
       kind: LLMInferenceService
       name: facebook-opt-125m-simulated
       namespace: llm

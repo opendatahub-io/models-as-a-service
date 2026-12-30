@@ -159,22 +159,28 @@ spec:
 
               Phase semantics with governance:
                 - Pending: the model is not yet ready — either the backend is initializing
-                  or no active MaaSSubscription + MaaSAuthPolicy pairing has been found.
+                  or no MaaSSubscription + MaaSAuthPolicy pairing has been found.
                 - Ready: the model backend is healthy AND at least one governance pairing
-                  (MaaSSubscription + MaaSAuthPolicy) is active. Authorized inference is possible.
-                - Unhealthy: the model has active governance but the backend (routes, gateways,
-                  or inference service) has a runtime/health failure. GovernanceAttached remains
-                  True while RuntimeReady is False.
+                  (MaaSSubscription + MaaSAuthPolicy) exists, whatever the parents' phase.
+                - Unhealthy: the model is governed but has no usable endpoint. Either the
+                  backend (routes, gateways, or inference service) has a runtime/health
+                  failure and RuntimeReady is False, or the backend is healthy, RuntimeReady
+                  stays True, and the Gateway's OpenShift Route lookup failed
+                  (OpenShiftRouteLookupReady is False). GovernanceAttached remains True.
                 - Failed: a non-recoverable reconciliation error occurred.
                 - Invalid: the resource spec is missing or structurally invalid.
 
               Condition types:
                 - Ready: overall readiness (True only when both governance and runtime are healthy).
-                - GovernanceAttached: whether the model is covered by at least one active
-                  MaaSSubscription + MaaSAuthPolicy pairing. No admin CR names, namespaces,
+                - GovernanceAttached: whether the model is covered by at least one
+                  MaaSSubscription + MaaSAuthPolicy pairing in its tenant, whatever the
+                  parents' phase. A parent being deleted doesn't pair, and the model's
+                  AITenant must exist and not be in deletion. No admin CR names, namespaces,
                   or UIDs appear in any status field.
                 - RuntimeReady: whether the model backend is healthy and serving, independent
                   of governance state.
+                - OpenShiftRouteLookupReady: whether the controller can currently resolve the
+                  Gateway's OpenShift Route endpoint.
                 - ModelIdentityUnique: whether this model's ResolvedModelAlias collides with
                   another MaaSModelRef in the same namespace resolving to the same tenant.
                   False on a collision — body-based routing cannot disambiguate two
@@ -188,8 +194,11 @@ spec:
                   Conditions represent the latest available observations of the model's state.
                   Condition types include:
                     - Ready: overall readiness (governance + runtime).
-                    - GovernanceAttached: active MaaSSubscription + MaaSAuthPolicy pairing exists.
+                    - GovernanceAttached: a MaaSSubscription + MaaSAuthPolicy pairing in the
+                      model's tenant exists, whatever the parents' phase.
                     - RuntimeReady: backend is healthy and serving.
+                    - OpenShiftRouteLookupReady: whether the controller can currently resolve
+                      the Gateway's OpenShift Route endpoint.
                     - ModelIdentityUnique: no other MaaSModelRef in this namespace resolves to the
                       same model alias and the same tenant (see MaaSModelStatus doc for details).
                 items:
@@ -277,7 +286,7 @@ spec:
                   Phase represents the current phase of the model.
                   Pending = awaiting governance pairing or backend readiness.
                   Ready = governed and runtime-healthy.
-                  Unhealthy = governed but runtime-failed.
+                  Unhealthy = governed but the backend failed or the OpenShift Route lookup failed.
                   Failed = reconciliation error.
                   Invalid = bad spec.
                 enum:
