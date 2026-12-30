@@ -409,6 +409,86 @@ func (b heldBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// TestMaaSAuthPolicyReconciler_OIDCIdentityModeEvents switches the claim that identifies OIDC
+// users. The annotation and the condition do not raise the generation of the AITenant.
+func TestMaaSAuthPolicyReconciler_OIDCIdentityModeEvents(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS is not set; run through make test")
+	}
+	g := NewWithT(t)
+	ctx := t.Context()
+
+	// given a tenant with external OIDC whose mode is not recorded yet
+	clock := clocktesting.NewFakeClock(time.Now().Truncate(time.Second))
+	c, _ := startAccessManager(t, true, clock)
+	tenant := &maasv1alpha1.AITenant{}
+	key := client.ObjectKey{Namespace: tenantreconcile.DefaultAITenantNamespace, Name: "own"}
+	g.Expect(c.Get(ctx, key, tenant)).To(Succeed())
+	tenant.Spec.OIDC = &maasv1alpha1.TenantExternalOIDCConfig{IssuerURL: "https://issuer.example.com/realms/test", ClientID: "maas-client"}
+	g.Expect(c.Update(ctx, tenant)).To(Succeed())
+	generation := tenant.Generation
+
+	// settled reports the policy as enforced once it has the expression. The policies of the
+	// tenant are Active after that and not polled, so only an event can bring the next change.
+	settled := func(g Gomega, username string) {
+		g.Eventually(func(g Gomega) {
+			policy, err := getGatewayPolicy(ctx, c, ownGatewayPolicy)
+			g.Expect(err).NotTo(HaveOccurred())
+			headers := []string{"spec", "defaults", "rules", "response", "success", "headers"}
+			expression, _, err := unstructured.NestedString(policy.Object, append(headers, "X-MaaS-Username-Token", "plain", "expression")...)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(expression).To(Equal(username))
+			_, issuer, err := unstructured.NestedMap(policy.Object, append(headers, "X-MaaS-Issuer")...)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(issuer).To(Equal(username == celTokenSubject))
+			_, oidc, err := unstructured.NestedMap(policy.Object, "spec", "defaults", "rules", "authentication", "oidc-identities")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(oidc).To(BeTrue())
+
+			reportedEnforced.applyTo(policy, clock.Now())
+			g.Expect(c.Status().Update(ctx, policy)).To(Succeed())
+		}).WithTimeout(8 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+		for _, name := range []string{"one", "two"} {
+			g.Eventually(func(g Gomega) {
+				policy := &maasv1alpha1.MaaSAuthPolicy{}
+				g.Expect(c.Get(ctx, client.ObjectKey{Namespace: ownTenantNS, Name: name}, policy)).To(Succeed())
+				g.Expect(policy.Status.Phase).To(Equal(maasv1alpha1.PhaseActive))
+			}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(Succeed())
+		}
+	}
+	settled(g, celTokenLoginName)
+
+	annotate := func(annotations map[string]string) func() error {
+		return func() error {
+			before := tenant.DeepCopy()
+			tenant.Annotations = annotations
+			return c.Patch(ctx, tenant, client.MergeFrom(before))
+		}
+	}
+	for _, step := range []struct {
+		name     string
+		change   func() error
+		username string
+	}{
+		{name: "condition recorded", username: celTokenSubject, change: func() error {
+			apimeta.SetStatusCondition(&tenant.Status.Conditions, identityModeRecorded("NewTenant"))
+			return c.Status().Update(ctx, tenant)
+		}},
+		{name: "annotation set", change: annotate(map[string]string{tenantreconcile.AnnotationUseOIDCSub: "false"}), username: celTokenLoginName},
+		{name: "annotation removed", change: annotate(nil), username: celTokenSubject},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			g := NewWithT(t)
+			// when
+			g.Expect(step.change()).To(Succeed())
+
+			// then
+			settled(g, step.username)
+			g.Expect(tenant.Generation).To(Equal(generation))
+		})
+	}
+}
+
 // startAccessManager runs the controller against a new API server that holds accessFixture.
 func startAccessManager(t *testing.T, authPolicyCRDAtStart bool, clock *clocktesting.FakeClock) (client.WithWatch, *heldWatch) {
 	t.Helper()

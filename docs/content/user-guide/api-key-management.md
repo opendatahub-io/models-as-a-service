@@ -184,7 +184,8 @@ A verified SSO organization administrator can search other users' keys in a subs
 
 | Field | Description |
 |-------|-------------|
-| `filters.username` | Filter by username. Admin-only; non-admin users can search only their own keys. |
+| `filters.username` | Filter by username. Admin-only; non-admin users can search only their own keys. For users of an external OIDC provider this can be the `sub` claim of their token, see [User identity](../advanced-administration/external-oidc.md#user-identity). |
+| `filters.identityFormat` | Filter by what the username of a key is: `sub` for the `sub` claim of an external OIDC user, `name` for a login name or an OpenShift user name |
 | `filters.subscription` | Filter by MaaS Subscription name or `namespace/name` alias. When omitted, delegated subscription administrators search all subscriptions they administer. |
 | `filters.status` | Filter by one or more statuses: `active`, `revoked`, `expired` |
 | `filters.includeEphemeral` | Include ephemeral keys (default: false) |
@@ -228,6 +229,8 @@ curl -sS "${MAAS_API_URL}/maas-api/v1/api-keys/${KEY_ID}" \
   }
 }
 ```
+
+Keys of external OIDC users also have a `displayName`, because their `username` can be a `sub` claim, and in that case the `issuer` of the token.
 
 ---
 

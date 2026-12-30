@@ -31,6 +31,12 @@ type UserContext struct {
 	Groups         []string `json:"groups"`
 	Tenant         string   `json:"tenant"`
 	OrganizationID string   `json:"organizationId,omitempty"`
+	// DisplayName is stored with a new API key for display.
+	DisplayName string `json:"displayName,omitempty"`
+	// Issuer is set when the tenant identifies the user by the subject claim. Then
+	// Username and Issuer together are the owner of an API key. A login name and a
+	// Kubernetes user have no issuer.
+	Issuer string `json:"issuer,omitempty"`
 }
 
 const organizationIDContextKey = "organization_id"

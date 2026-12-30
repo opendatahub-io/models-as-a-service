@@ -16,7 +16,7 @@ from grid_inventory_fixtures import (
     cleanup_grid_inventory_resources,
     new_grid_inventory_resources,
 )
-from grid_oidc_helpers import request_grid_token
+from grid_oidc_helpers import oidc_username, request_grid_token
 from test_helper import (
     MODEL_NAMESPACE,
     _apply_cr,
@@ -30,7 +30,9 @@ from test_helper import (
 @dataclass(frozen=True)
 class GridGovernanceKey:
     key_id: str
+    # Login name at the identity provider, and the user name MaaS gives the key.
     username: str
+    owner: str
     subscription: str
     secret: str
 
@@ -55,6 +57,7 @@ def create_governance_api_key(
     suffix: str,
 ) -> GridGovernanceKey:
     token = request_grid_token(username)
+    owner = oidc_username(token)
     response = _request_with_gateway_retry(
         requests.post,
         f"{maas_api_base_url}/v1/api-keys",
@@ -75,6 +78,7 @@ def create_governance_api_key(
     return GridGovernanceKey(
         key_id=payload["id"],
         username=username,
+        owner=owner,
         subscription=subscription,
         secret=payload["key"],
     )

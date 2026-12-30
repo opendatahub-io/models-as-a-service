@@ -1,6 +1,10 @@
 package api_keys
 
-import "time"
+import (
+	"time"
+
+	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/token"
+)
 
 // Status represents the lifecycle state of an API key.
 // API keys follow a one-way state transition: active → revoked/expired.
@@ -26,6 +30,8 @@ type ApiKey struct {
 	Name           string            `json:"name"`
 	Description    string            `json:"description,omitempty"`
 	Username       string            `json:"username,omitempty"`
+	DisplayName    string            `json:"displayName,omitempty"`  // Name of the user at creation (display only)
+	Issuer         string            `json:"issuer,omitempty"`       // Identity provider of the user, set only when Username is the subject claim
 	Subscription   string            `json:"subscription,omitempty"` // MaaSSubscription name bound at mint time
 	Tenant         string            `json:"tenant,omitempty"`
 	Groups         []string          `json:"groups,omitempty"` // User's groups at creation (immutable snapshot for authorization)
@@ -35,6 +41,37 @@ type ApiKey struct {
 	LastUsedAt     string            `json:"lastUsedAt,omitempty"`     // Tracks when key was last used for validation
 	Ephemeral      bool              `json:"ephemeral"`                // Short-lived programmatic key
 	Labels         map[string]string `json:"labels,omitempty"`         // Structured key-value pairs for API key metadata
+}
+
+// KeyOrigin describes the token a key was created with.
+type KeyOrigin struct {
+	// DisplayName is the name of the user at the identity provider. It is stored
+	// for people who look at the key.
+	DisplayName string
+	// Issuer is the identity provider. It is empty when the key is owned by a
+	// login name or by a Kubernetes user. With the user name it is the owner of
+	// the key, see Owner.
+	Issuer string
+}
+
+// Owner is who API keys belong to. A user whom the tenant identifies by the
+// subject claim has the issuer of the token. A login name and a Kubernetes user
+// have none. The same text can name a user of either kind, so a name alone is
+// no owner.
+type Owner struct {
+	Username string
+	Issuer   string
+}
+
+// OwnerOf returns the owner that the user of a request is.
+func OwnerOf(user *token.UserContext) Owner {
+	return Owner{Username: user.Username, Issuer: user.Issuer}
+}
+
+// Owns reports whether the key belongs to the owner. appendOwnerFilter is the
+// same rule for a query.
+func (o Owner) Owns(key *ApiKey) bool {
+	return key.Username == o.Username && key.Issuer == o.Issuer
 }
 
 // ValidationResult holds the result of API key validation (for Authorino HTTP callback).
@@ -102,6 +139,15 @@ type SearchFilters struct {
 	Subscription      *string  `json:"subscription,omitempty"` // Filter by bound subscription name
 	SubscriptionNames []string `json:"-"`
 
+	// Owner limits the search to the keys of one owner. It is set for a user who
+	// searches their own keys, and is not part of the request.
+	Owner *Owner `json:"-"`
+
+	// IdentityFormat selects keys by what Username holds: "sub" for the subject
+	// claim, "name" for a login name or a Kubernetes user name. The two are told
+	// apart by the stored issuer.
+	IdentityFormat *string `json:"identityFormat,omitempty"`
+
 	// Ephemeral key filter
 	IncludeEphemeral *bool `json:"includeEphemeral,omitempty"` // Include ephemeral keys in results (default: false)
 
@@ -137,6 +183,18 @@ var ValidSortFields = map[string]bool{
 var ValidSortOrders = map[string]bool{
 	"asc":  true,
 	"desc": true,
+}
+
+// Identity formats for filtering.
+const (
+	IdentityFormatName = "name"
+	IdentityFormatSub  = "sub"
+)
+
+// ValidIdentityFormats allowlist for identity format filtering.
+var ValidIdentityFormats = map[string]bool{
+	IdentityFormatName: true,
+	IdentityFormatSub:  true,
 }
 
 // ValidStatuses allowlist for status filtering.

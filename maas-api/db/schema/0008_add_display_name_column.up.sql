@@ -1,8 +1,7 @@
--- Schema for API Key Management: 0008_add_display_name_column.up.sql
--- Description: Add display_name — the caller's display name at the time the key was minted.
---
--- 3.5.x applies this at startup and records schema version 8. Keep the file so a
--- database already at version 9 can start, and so ADD COLUMN is a no-op when the
--- column is already present.
-
+-- 0008_add_display_name_column.up.sql
+-- Adds display_name: an immutable, display-only snapshot of the user's
+-- human-friendly name captured at key creation time. Authorization always
+-- uses the sub-based username column; display_name is never consulted for
+-- access decisions. Empty string for keys minted before this column existed
+-- or when the identity provider supplies no display name.
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEFAULT '';

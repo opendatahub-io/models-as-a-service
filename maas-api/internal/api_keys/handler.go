@@ -436,7 +436,7 @@ func (h *Handler) isAuthorizedForKey(
 	if user.Tenant != key.Tenant {
 		return false, nil, nil
 	}
-	if user.Username == key.Username {
+	if OwnerOf(user).Owns(key) {
 		return true, nil, nil
 	}
 	var delegatedAudit *delegatedAdminAuditEvent
@@ -657,6 +657,7 @@ func (h *Handler) CreateAPIKey(c *gin.Context) {
 		strings.TrimSpace(req.Subscription),
 		user.Tenant,
 		req.Labels,
+		KeyOrigin{DisplayName: user.DisplayName, Issuer: user.Issuer},
 	)
 	if err != nil {
 		h.logger.Error("Failed to create API key", "error", err)
@@ -940,6 +941,17 @@ func validateSearchAPIKeysRequest(c *gin.Context, req *SearchAPIKeysRequest) boo
 		}
 	}
 
+	if req.Filters.IdentityFormat != nil {
+		trimmed := strings.TrimSpace(*req.Filters.IdentityFormat)
+		if trimmed != "" && !ValidIdentityFormats[trimmed] {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": fmt.Sprintf("invalid identityFormat '%s': must be name or sub", *req.Filters.IdentityFormat),
+			})
+			return false
+		}
+		req.Filters.IdentityFormat = &trimmed
+	}
+
 	if req.Sort.By != "" && !ValidSortFields[req.Sort.By] {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "invalid sort.by: must be one of: created_at, expires_at, last_used_at, name",
@@ -1028,7 +1040,8 @@ func (h *Handler) SearchAPIKeys(c *gin.Context) {
 		return
 	}
 
-	targetUsername := strings.TrimSpace(req.Filters.Username)
+	// Compared as it is: user names that differ in white space only are different users.
+	targetUsername := req.Filters.Username
 	requestedSubscription := ""
 	if req.Filters.Subscription != nil {
 		requestedSubscription = strings.TrimSpace(*req.Filters.Subscription)
@@ -1112,7 +1125,7 @@ func (h *Handler) SearchAPIKeys(c *gin.Context) {
 		}
 	}
 
-	if !applySelfServiceSearchScope(delegatedAdmin, isAdmin, &targetUsername, user) {
+	if !applySelfServiceSearchScope(delegatedAdmin, isAdmin, &targetUsername, req.Filters, user) {
 		h.emitDelegatedAdminAudit(c, delegatedAudit)
 		c.JSON(http.StatusForbidden, gin.H{
 			"error": "non-admin users can only search their own API keys",
@@ -1199,6 +1212,7 @@ func applySelfServiceSearchScope(
 	delegatedAdmin bool,
 	isAdmin bool,
 	targetUsername *string,
+	filters *SearchFilters,
 	user *token.UserContext,
 ) bool {
 	if delegatedAdmin || isAdmin {
@@ -1208,6 +1222,9 @@ func applySelfServiceSearchScope(
 		return false
 	}
 	*targetUsername = user.Username
+	// The name alone also covers the keys of an owner of the other kind.
+	owner := OwnerOf(user)
+	filters.Owner = &owner
 	return true
 }
 
@@ -1330,7 +1347,8 @@ func (h *Handler) BulkRevokeAPIKeys(c *gin.Context) {
 		return
 	}
 
-	req.Username = strings.TrimSpace(req.Username)
+	// The user name is compared as it is: names that differ in white space only are
+	// different users.
 	req.Subscription = strings.TrimSpace(req.Subscription)
 
 	if req.Username == "" && req.Subscription == "" {
@@ -1415,6 +1433,11 @@ func (h *Handler) BulkRevokeAPIKeys(c *gin.Context) {
 	scopeDesc := h.bulkRevokeScopeDescription(req)
 	logScope := h.bulkRevokeLogScope(req)
 	bulkRevoke := func(dryRun bool) (int, error) {
+		if !needsAdmin {
+			// A user who names themselves revokes their own keys. The name alone
+			// also covers the keys of an owner of the other kind.
+			return h.service.BulkRevokeOwnAPIKeys(c.Request.Context(), OwnerOf(user), user.Tenant, dryRun)
+		}
 		if req.Username != "" && len(delegatedSubscriptionNames) > 0 {
 			return h.service.BulkRevokeAPIKeysBySubscriptions(
 				c.Request.Context(),

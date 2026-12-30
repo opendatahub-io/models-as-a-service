@@ -189,6 +189,24 @@ func executeSearchRequest(t *testing.T, handler *Handler, requestBody string, us
 	return response
 }
 
+// executeBulkRevokeRequest returns the status of a bulk revoke and the number of keys it covers.
+func executeBulkRevokeRequest(t *testing.T, handler *Handler, user *token.UserContext, request BulkRevokeRequest) (int, int) {
+	t.Helper()
+	body, err := json.Marshal(request)
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/api-keys/bulk-revoke", strings.NewReader(string(body)))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("user", user)
+	handler.BulkRevokeAPIKeys(c)
+	var response BulkRevokeResponse
+	if w.Code == http.StatusOK {
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	}
+	return w.Code, response.RevokedCount
+}
+
 type metricsCall struct {
 	tenant, result string
 }
@@ -444,6 +462,7 @@ func TestValidateAPIKey_RecordsValidationMetric(t *testing.T) {
 	resp, err := service.CreateAPIKey(
 		context.Background(), "alice", []string{"system:authenticated"},
 		"Val Key", "", nil, false, "", "redteam", nil,
+		KeyOrigin{},
 	)
 	require.NoError(t, err)
 
@@ -499,6 +518,7 @@ func TestValidateAPIKeyHandler_EmptyGroupsInResponse(t *testing.T) {
 	resp, err := service.CreateAPIKey(
 		t.Context(), "alice", nil,
 		"Empty Groups Key", "", nil, false, "", "redteam", nil,
+		KeyOrigin{},
 	)
 	require.NoError(t, err)
 
@@ -609,12 +629,12 @@ func TestSearchAPIKeys_EmptyRequest(t *testing.T) {
 
 	// Create test keys
 	ctx := context.Background()
-	err := store.AddKey(ctx, testUser.Username, "key-1", "hash-1", "Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err := store.AddKey(ctx, testUser.Username, "key-1", "hash-1", "Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, testUser.Username, "key-2", "hash-2", "Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err = store.AddKey(ctx, testUser.Username, "key-2", "hash-2", "Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 	// Create a revoked key
-	err = store.AddKey(ctx, testUser.Username, "key-3", "hash-3", "Key 3", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err = store.AddKey(ctx, testUser.Username, "key-3", "hash-3", "Key 3", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 	err = store.Revoke(ctx, "key-3")
 	require.NoError(t, err)
@@ -660,7 +680,7 @@ func TestSearchAPIKeys_Pagination(t *testing.T) {
 		keyID := fmt.Sprintf("key-%d", i)
 		keyHash := fmt.Sprintf("hash-%d", i)
 		name := fmt.Sprintf("Key %d", i)
-		err := store.AddKey(ctx, testUser.Username, keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+		err := store.AddKey(ctx, testUser.Username, keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 		require.NoError(t, err)
 	}
 
@@ -761,10 +781,11 @@ func TestSearchAPIKeys_StatusFilter(t *testing.T) {
 	}
 
 	// Create active and revoked keys
-	err := store.AddKey(ctx, testUser.Username, "active-key", "active-hash", "Active Key", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err := store.AddKey(ctx, testUser.Username, "active-key", "active-hash", "Active Key", "", []string{"system:authenticated"}, testSubscriptionName,
+		"test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 	err = store.AddKey(ctx, testUser.Username, "revoked-key", "revoked-hash", "Revoked Key", "", []string{"system:authenticated"}, testSubscriptionName,
-		"test-tenant", nil, false, nil)
+		"test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 	err = store.Revoke(ctx, "revoked-key")
 	require.NoError(t, err)
@@ -888,9 +909,9 @@ func TestSearchAPIKeys_SubscriptionFilter(t *testing.T) {
 		Tenant:   "test-tenant",
 	}
 
-	err := store.AddKey(ctx, testUser.Username, "key-sub-a", "hash-a", "Key A", "", []string{"system:authenticated"}, "subscription-a", "test-tenant", nil, false, nil)
+	err := store.AddKey(ctx, testUser.Username, "key-sub-a", "hash-a", "Key A", "", []string{"system:authenticated"}, "subscription-a", "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, testUser.Username, "key-sub-b", "hash-b", "Key B", "", []string{"system:authenticated"}, "subscription-b", "test-tenant", nil, false, nil)
+	err = store.AddKey(ctx, testUser.Username, "key-sub-b", "hash-b", "Key B", "", []string{"system:authenticated"}, "subscription-b", "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	t.Run("FilterBySubscription", func(t *testing.T) {
@@ -948,11 +969,11 @@ func TestSearchAPIKeys_Sorting(t *testing.T) {
 	}
 
 	// Create keys with different names
-	err := store.AddKey(ctx, testUser.Username, "key-1", "hash-1", "Charlie", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err := store.AddKey(ctx, testUser.Username, "key-1", "hash-1", "Charlie", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, testUser.Username, "key-2", "hash-2", "Alice", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err = store.AddKey(ctx, testUser.Username, "key-2", "hash-2", "Alice", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, testUser.Username, "key-3", "hash-3", "Bob", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err = store.AddKey(ctx, testUser.Username, "key-3", "hash-3", "Bob", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	t.Run("DefaultSort_CreatedAtDesc", func(t *testing.T) {
@@ -1075,7 +1096,7 @@ func TestSearchAPIKeys_AdminVsRegularUser(t *testing.T) {
 			keyID := fmt.Sprintf("%s-key-%d", username, i)
 			keyHash := fmt.Sprintf("%s-hash-%d", username, i)
 			name := fmt.Sprintf("%s Key %d", username, i)
-			err := store.AddKey(ctx, username, keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+			err := store.AddKey(ctx, username, keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 			require.NoError(t, err)
 		}
 	}
@@ -1200,14 +1221,14 @@ func TestSearchAPIKeys_AdminFiltersByUsernameAndStatus(t *testing.T) {
 			keyID := fmt.Sprintf("%s-active-%d", username, i)
 			keyHash := fmt.Sprintf("%s-hash-active-%d", username, i)
 			name := fmt.Sprintf("%s Active Key %d", username, i)
-			err := store.AddKey(ctx, username, keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+			err := store.AddKey(ctx, username, keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 			require.NoError(t, err)
 		}
 		// Create 1 revoked key
 		keyID := fmt.Sprintf("%s-revoked", username)
 		keyHash := fmt.Sprintf("%s-hash-revoked", username)
 		name := fmt.Sprintf("%s Revoked Key", username)
-		err := store.AddKey(ctx, username, keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+		err := store.AddKey(ctx, username, keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 		require.NoError(t, err)
 		err = store.Revoke(ctx, keyID)
 		require.NoError(t, err)
@@ -1281,7 +1302,7 @@ func TestBulkRevokeAPIKeys(t *testing.T) {
 		keyID := fmt.Sprintf("alice-key-%d", i)
 		keyHash := fmt.Sprintf("alice-hash-%d", i)
 		name := fmt.Sprintf("Alice Key %d", i)
-		err := store.AddKey(ctx, "alice", keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+		err := store.AddKey(ctx, "alice", keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 		require.NoError(t, err)
 	}
 
@@ -1289,7 +1310,7 @@ func TestBulkRevokeAPIKeys(t *testing.T) {
 		keyID := fmt.Sprintf("bob-key-%d", i)
 		keyHash := fmt.Sprintf("bob-hash-%d", i)
 		name := fmt.Sprintf("Bob Key %d", i)
-		err := store.AddKey(ctx, "bob", keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+		err := store.AddKey(ctx, "bob", keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 		require.NoError(t, err)
 	}
 
@@ -1346,7 +1367,7 @@ func TestBulkRevokeAPIKeys(t *testing.T) {
 			keyID := fmt.Sprintf("alice-key-%d", i)
 			keyHash := fmt.Sprintf("alice-hash-%d", i)
 			name := fmt.Sprintf("Alice Key %d", i)
-			err := store.AddKey(ctx, "alice", keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+			err := store.AddKey(ctx, "alice", keyID, keyHash, name, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 			require.NoError(t, err)
 		}
 
@@ -1612,9 +1633,10 @@ func TestGetAPIKeyHandler(t *testing.T) {
 	}
 
 	// Add keys to store
-	err := store.AddKey(context.Background(), aliceKey.Username, aliceKey.ID, "hash1", aliceKey.Name, "", aliceKey.Groups, testSubscriptionName, "test-tenant", nil, false, nil)
+	err := store.AddKey(context.Background(), aliceKey.Username, aliceKey.ID, "hash1", aliceKey.Name, "", aliceKey.Groups, testSubscriptionName,
+		"test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(context.Background(), bobKey.Username, bobKey.ID, "hash2", bobKey.Name, "", bobKey.Groups, testSubscriptionName, "test-tenant", nil, false, nil)
+	err = store.AddKey(context.Background(), bobKey.Username, bobKey.ID, "hash2", bobKey.Name, "", bobKey.Groups, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Helper function to test successful key retrieval
@@ -1711,7 +1733,8 @@ func testRevokeKeySuccess(t *testing.T, user *token.UserContext) {
 	handler := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
 
 	// Create alice's key
-	err := store.AddKey(context.Background(), "alice", "alice-key-1", "hash1", "Alice's Key", "", []string{"tier-free"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err := store.AddKey(context.Background(), "alice", "alice-key-1", "hash1", "Alice's Key", "", []string{"tier-free"}, testSubscriptionName,
+		"test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
@@ -1755,7 +1778,8 @@ func TestRevokeAPIKeyHandler(t *testing.T) {
 		handler := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
 
 		// Create alice's key
-		err := store.AddKey(context.Background(), "alice", "alice-key-1", "hash1", "Alice's Key", "", []string{"tier-free"}, testSubscriptionName, "test-tenant", nil, false, nil)
+		err := store.AddKey(context.Background(), "alice", "alice-key-1", "hash1", "Alice's Key", "", []string{"tier-free"}, testSubscriptionName,
+			"test-tenant", nil, false, nil, KeyOrigin{})
 		require.NoError(t, err)
 
 		// Bob trying to revoke Alice's key
@@ -1825,7 +1849,8 @@ func TestRevokeAPIKeyHandler(t *testing.T) {
 		handler := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
 
 		// Create and immediately revoke alice's key
-		err := store.AddKey(context.Background(), "alice", "alice-key-1", "hash1", "Alice's Key", "", []string{"tier-free"}, testSubscriptionName, "test-tenant", nil, false, nil)
+		err := store.AddKey(context.Background(), "alice", "alice-key-1", "hash1", "Alice's Key", "", []string{"tier-free"}, testSubscriptionName,
+			"test-tenant", nil, false, nil, KeyOrigin{})
 		require.NoError(t, err)
 		err = store.Revoke(context.Background(), "alice-key-1")
 		require.NoError(t, err)
@@ -1998,28 +2023,31 @@ func TestCleanupExpiredEphemeralKeys(t *testing.T) {
 	ctx := context.Background()
 
 	// Create regular active key (should NOT be deleted)
-	err := store.AddKey(ctx, "alice", "regular-key", "hash-1", "Regular Key", "", []string{"users"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err := store.AddKey(ctx, "alice", "regular-key", "hash-1", "Regular Key", "", []string{"users"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create active ephemeral key with future expiration (should NOT be deleted)
 	futureExpiry := time.Now().Add(30 * time.Minute)
-	err = store.AddKey(ctx, "alice", "active-ephemeral", "hash-2", "Active Ephemeral", "", []string{"users"}, testSubscriptionName, "test-tenant", &futureExpiry, true, nil)
+	err = store.AddKey(ctx, "alice", "active-ephemeral", "hash-2", "Active Ephemeral", "", []string{"users"}, testSubscriptionName,
+		"test-tenant", &futureExpiry, true, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create expired ephemeral key (should be deleted)
 	pastExpiry := time.Now().Add(-1 * time.Hour)
-	err = store.AddKey(ctx, "alice", "expired-ephemeral", "hash-3", "Expired Ephemeral", "", []string{"users"}, testSubscriptionName, "test-tenant", &pastExpiry, true, nil)
+	err = store.AddKey(ctx, "alice", "expired-ephemeral", "hash-3", "Expired Ephemeral", "", []string{"users"}, testSubscriptionName,
+		"test-tenant", &pastExpiry, true, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create another expired ephemeral key (should be deleted)
 	pastExpiry2 := time.Now().Add(-2 * time.Hour)
-	err = store.AddKey(ctx, "bob", "expired-ephemeral-2", "hash-4", "Expired Ephemeral 2", "", []string{"users"}, testSubscriptionName, "test-tenant", &pastExpiry2, true, nil)
+	err = store.AddKey(ctx, "bob", "expired-ephemeral-2", "hash-4", "Expired Ephemeral 2", "", []string{"users"}, testSubscriptionName,
+		"test-tenant", &pastExpiry2, true, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create expired ephemeral key within 30-minute grace period (should NOT be deleted)
 	recentExpiry := time.Now().Add(-10 * time.Minute)
 	err = store.AddKey(ctx, "alice", "recently-expired-ephemeral", "hash-5", "Recently Expired Ephemeral", "", []string{"users"}, testSubscriptionName,
-		"test-tenant", &recentExpiry, true, nil)
+		"test-tenant", &recentExpiry, true, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	t.Run("DeletesExpiredEphemeralKeys", func(t *testing.T) {
@@ -2077,9 +2105,12 @@ func TestRevokeTenantAPIKeys(t *testing.T) {
 		service := NewServiceWithLogger(store, cfg, fixedSubSelector{}, logger.Development())
 		handler := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
 
-		require.NoError(t, store.AddKey(ctx, "alice", "tenant-delete-1", "tenant-delete-hash-1", "Key 1", "", []string{"users"}, testSubscriptionName, "test-tenant", nil, false, nil))
-		require.NoError(t, store.AddKey(ctx, "bob", "tenant-delete-2", "tenant-delete-hash-2", "Key 2", "", []string{"users"}, testSubscriptionName, "test-tenant", nil, false, nil))
-		require.NoError(t, store.AddKey(ctx, "carol", "other-tenant-key", "other-tenant-hash", "Other", "", []string{"users"}, testSubscriptionName, "other-tenant", nil, false, nil))
+		require.NoError(t, store.AddKey(ctx, "alice", "tenant-delete-1", "tenant-delete-hash-1", "Key 1", "", []string{"users"}, testSubscriptionName,
+			"test-tenant", nil, false, nil, KeyOrigin{}))
+		require.NoError(t, store.AddKey(ctx, "bob", "tenant-delete-2", "tenant-delete-hash-2", "Key 2", "", []string{"users"}, testSubscriptionName,
+			"test-tenant", nil, false, nil, KeyOrigin{}))
+		require.NoError(t, store.AddKey(ctx, "carol", "other-tenant-key", "other-tenant-hash", "Other", "", []string{"users"}, testSubscriptionName,
+			"other-tenant", nil, false, nil, KeyOrigin{}))
 
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -2166,7 +2197,7 @@ func TestRevokeSubscriptionAPIKeys(t *testing.T) {
 		{id: "other-subscription", subscription: "sub-keep", tenant: "test-tenant"},
 		{id: "other-tenant", subscription: "sub-delete", tenant: "other-tenant"},
 	} {
-		require.NoError(t, store.AddKey(ctx, "alice", key.id, key.id+"-hash", key.id, "", []string{"users"}, key.subscription, key.tenant, nil, false, nil))
+		require.NoError(t, store.AddKey(ctx, "alice", key.id, key.id+"-hash", key.id, "", []string{"users"}, key.subscription, key.tenant, nil, false, nil, KeyOrigin{}))
 	}
 
 	w := httptest.NewRecorder()
@@ -2213,18 +2244,20 @@ func TestSearchExcludesEphemeralByDefault(t *testing.T) {
 	}
 
 	// Create regular keys
-	err := store.AddKey(ctx, testUser.Username, "regular-key-1", "hash-1", "Regular Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err := store.AddKey(ctx, testUser.Username, "regular-key-1", "hash-1", "Regular Key 1", "", []string{"system:authenticated"}, testSubscriptionName,
+		"test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, testUser.Username, "regular-key-2", "hash-2", "Regular Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+	err = store.AddKey(ctx, testUser.Username, "regular-key-2", "hash-2", "Regular Key 2", "", []string{"system:authenticated"}, testSubscriptionName,
+		"test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create ephemeral keys
 	futureExpiry := time.Now().Add(1 * time.Hour)
 	err = store.AddKey(ctx, testUser.Username, "ephemeral-key-1", "hash-3", "Ephemeral Key 1", "", []string{"system:authenticated"}, testSubscriptionName,
-		"test-tenant", &futureExpiry, true, nil)
+		"test-tenant", &futureExpiry, true, nil, KeyOrigin{})
 	require.NoError(t, err)
 	err = store.AddKey(ctx, testUser.Username, "ephemeral-key-2", "hash-4", "Ephemeral Key 2", "", []string{"system:authenticated"}, testSubscriptionName,
-		"test-tenant", &futureExpiry, true, nil)
+		"test-tenant", &futureExpiry, true, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	t.Run("DefaultSearchExcludesEphemeral", func(t *testing.T) {
@@ -2272,18 +2305,18 @@ func TestSearchAPIKeys_ExpiredStatusComputation(t *testing.T) {
 	// Create a key that expired yesterday (stored as active, but past expiration)
 	pastExpiry := time.Now().Add(-24 * time.Hour)
 	err := store.AddKey(ctx, testUser.Username, "expired-key", "expired-hash", "Expired Key", "", []string{"system:authenticated"}, testSubscriptionName,
-		"test-tenant", &pastExpiry, false, nil)
+		"test-tenant", &pastExpiry, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create an active key with future expiration
 	futureExpiry := time.Now().Add(24 * time.Hour)
 	err = store.AddKey(ctx, testUser.Username, "active-key", "active-hash", "Active Key", "", []string{"system:authenticated"}, testSubscriptionName,
-		"test-tenant", &futureExpiry, false, nil)
+		"test-tenant", &futureExpiry, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create an active key with no expiration
 	err = store.AddKey(ctx, testUser.Username, "permanent-key", "permanent-hash", "Permanent Key", "", []string{"system:authenticated"}, testSubscriptionName,
-		"test-tenant", nil, false, nil)
+		"test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	t.Run("SearchReturnsExpiredStatusForPastExpirationKeys", func(t *testing.T) {
@@ -2337,13 +2370,13 @@ func TestGetAPIKey_ExpiredStatusComputation(t *testing.T) {
 	// Create a key that expired yesterday
 	pastExpiry := time.Now().Add(-24 * time.Hour)
 	err := store.AddKey(ctx, testUser.Username, "expired-key", "expired-hash", "Expired Key", "", []string{"system:authenticated"}, testSubscriptionName,
-		"test-tenant", &pastExpiry, false, nil)
+		"test-tenant", &pastExpiry, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create an active key with future expiration
 	futureExpiry := time.Now().Add(24 * time.Hour)
 	err = store.AddKey(ctx, testUser.Username, "active-key", "active-hash", "Active Key", "", []string{"system:authenticated"}, testSubscriptionName,
-		"test-tenant", &futureExpiry, false, nil)
+		"test-tenant", &futureExpiry, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	t.Run("GetExpiredKeyReturnsExpiredStatus", func(t *testing.T) {
@@ -2442,7 +2475,7 @@ func TestCrossTenantAccessRejected(t *testing.T) {
 			h := NewHandler(logger.Development(), svc, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
 
 			ctx := context.Background()
-			err := store.AddKey(ctx, "alice", "ta-key-1", "hash-ta1", "TA Key", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+			err := store.AddKey(ctx, "alice", "ta-key-1", "hash-ta1", "TA Key", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 			require.NoError(t, err)
 
 			w := httptest.NewRecorder()
@@ -2476,11 +2509,11 @@ func TestSearchAPIKeys_TenantIsolation(t *testing.T) {
 	ctx := context.Background()
 
 	// Create keys for two tenants under same username
-	err := store.AddKey(ctx, "alice", "key-ta-1", "hash-ta1", "TA Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+	err := store.AddKey(ctx, "alice", "key-ta-1", "hash-ta1", "TA Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, "alice", "key-ta-2", "hash-ta2", "TA Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+	err = store.AddKey(ctx, "alice", "key-ta-2", "hash-ta2", "TA Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, "alice", "key-tb-1", "hash-tb1", "TB Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-b", nil, false, nil)
+	err = store.AddKey(ctx, "alice", "key-tb-1", "hash-tb1", "TB Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-b", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Tenant-A user should only see tenant-A keys
@@ -2556,15 +2589,15 @@ func TestBulkRevokeAPIKeys_TenantIsolation(t *testing.T) {
 	ctx := context.Background()
 
 	// Create 2 keys for "alice" in tenant-a
-	err := store.AddKey(ctx, "alice", "ta-key-1", "hash-ta1", "TA Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+	err := store.AddKey(ctx, "alice", "ta-key-1", "hash-ta1", "TA Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, "alice", "ta-key-2", "hash-ta2", "TA Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+	err = store.AddKey(ctx, "alice", "ta-key-2", "hash-ta2", "TA Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Create 2 keys for "alice" in tenant-b
-	err = store.AddKey(ctx, "alice", "tb-key-1", "hash-tb1", "TB Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-b", nil, false, nil)
+	err = store.AddKey(ctx, "alice", "tb-key-1", "hash-tb1", "TB Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-b", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, "alice", "tb-key-2", "hash-tb2", "TB Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-b", nil, false, nil)
+	err = store.AddKey(ctx, "alice", "tb-key-2", "hash-tb2", "TB Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-b", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// Admin from tenant-a bulk revokes "alice"
@@ -2617,9 +2650,9 @@ func TestBulkRevokeAPIKeys_BySubscription(t *testing.T) {
 
 	ctx := context.Background()
 
-	require.NoError(t, store.AddKey(ctx, "alice", "sub-a-key-1", "h1", "Key 1", "", nil, "sub-alpha", "test-tenant", nil, false, nil))
-	require.NoError(t, store.AddKey(ctx, "bob", "sub-a-key-2", "h2", "Key 2", "", nil, "sub-alpha", "test-tenant", nil, false, nil))
-	require.NoError(t, store.AddKey(ctx, "alice", "sub-b-key-1", "h3", "Key 3", "", nil, "sub-beta", "test-tenant", nil, false, nil))
+	require.NoError(t, store.AddKey(ctx, "alice", "sub-a-key-1", "h1", "Key 1", "", nil, "sub-alpha", "test-tenant", nil, false, nil, KeyOrigin{}))
+	require.NoError(t, store.AddKey(ctx, "bob", "sub-a-key-2", "h2", "Key 2", "", nil, "sub-alpha", "test-tenant", nil, false, nil, KeyOrigin{}))
+	require.NoError(t, store.AddKey(ctx, "alice", "sub-b-key-1", "h3", "Key 3", "", nil, "sub-beta", "test-tenant", nil, false, nil, KeyOrigin{}))
 
 	t.Run("AdminCanRevokeBySubscription", func(t *testing.T) {
 		adminUser := &token.UserContext{
@@ -2675,9 +2708,9 @@ func TestBulkRevokeAPIKeys_BySubscription(t *testing.T) {
 		service2 := NewServiceWithLogger(store2, cfg, fixedSubSelector{}, logger.Development())
 		handler2 := NewHandler(logger.Development(), service2, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
 
-		require.NoError(t, store2.AddKey(ctx, "alice", "combo-1", "ch1", "K1", "", nil, "sub-x", "test-tenant", nil, false, nil))
-		require.NoError(t, store2.AddKey(ctx, "alice", "combo-2", "ch2", "K2", "", nil, "sub-y", "test-tenant", nil, false, nil))
-		require.NoError(t, store2.AddKey(ctx, "bob", "combo-3", "ch3", "K3", "", nil, "sub-x", "test-tenant", nil, false, nil))
+		require.NoError(t, store2.AddKey(ctx, "alice", "combo-1", "ch1", "K1", "", nil, "sub-x", "test-tenant", nil, false, nil, KeyOrigin{}))
+		require.NoError(t, store2.AddKey(ctx, "alice", "combo-2", "ch2", "K2", "", nil, "sub-y", "test-tenant", nil, false, nil, KeyOrigin{}))
+		require.NoError(t, store2.AddKey(ctx, "bob", "combo-3", "ch3", "K3", "", nil, "sub-x", "test-tenant", nil, false, nil, KeyOrigin{}))
 
 		adminUser := &token.UserContext{
 			Username: "admin",
@@ -2718,9 +2751,9 @@ func TestBulkRevokeAPIKeys_DryRun(t *testing.T) {
 
 	ctx := context.Background()
 
-	require.NoError(t, store.AddKey(ctx, "alice", "dr-key-1", "dh1", "DK1", "", nil, "sub-a", "test-tenant", nil, false, nil))
-	require.NoError(t, store.AddKey(ctx, "alice", "dr-key-2", "dh2", "DK2", "", nil, "sub-a", "test-tenant", nil, false, nil))
-	require.NoError(t, store.AddKey(ctx, "alice", "dr-key-3", "dh3", "DK3", "", nil, "sub-b", "test-tenant", nil, false, nil))
+	require.NoError(t, store.AddKey(ctx, "alice", "dr-key-1", "dh1", "DK1", "", nil, "sub-a", "test-tenant", nil, false, nil, KeyOrigin{}))
+	require.NoError(t, store.AddKey(ctx, "alice", "dr-key-2", "dh2", "DK2", "", nil, "sub-a", "test-tenant", nil, false, nil, KeyOrigin{}))
+	require.NoError(t, store.AddKey(ctx, "alice", "dr-key-3", "dh3", "DK3", "", nil, "sub-b", "test-tenant", nil, false, nil, KeyOrigin{}))
 
 	t.Run("DryRunDoesNotMutate", func(t *testing.T) {
 		adminUser := &token.UserContext{
@@ -2793,9 +2826,9 @@ func TestSearchAPIKeys_AdminCrossTenantIsolation(t *testing.T) {
 	ctx := context.Background()
 
 	// Create keys for "alice" in tenant-a
-	err := store.AddKey(ctx, "alice", "ta-key-1", "hash-ta1", "TA Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+	err := store.AddKey(ctx, "alice", "ta-key-1", "hash-ta1", "TA Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, "alice", "ta-key-2", "hash-ta2", "TA Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+	err = store.AddKey(ctx, "alice", "ta-key-2", "hash-ta2", "TA Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	t.Run("AdminFromTenantBSeesNoKeys", func(t *testing.T) {
@@ -2836,9 +2869,9 @@ func TestSearchAPIKeys_EmptyTenantNoResults(t *testing.T) {
 	ctx := context.Background()
 
 	// Create keys in tenant-a
-	err := store.AddKey(ctx, "alice", "ta-key-1", "hash-ta1", "TA Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+	err := store.AddKey(ctx, "alice", "ta-key-1", "hash-ta1", "TA Key 1", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
-	err = store.AddKey(ctx, "alice", "ta-key-2", "hash-ta2", "TA Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil)
+	err = store.AddKey(ctx, "alice", "ta-key-2", "hash-ta2", "TA Key 2", "", []string{"system:authenticated"}, testSubscriptionName, "tenant-a", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	// User from tenant-c (no keys exist) searches
@@ -2891,7 +2924,7 @@ func TestSearchAPIKeys_NoAuthContext(t *testing.T) {
 	// Seed data so we can verify no keys leak when there is no auth context.
 	ctx := context.Background()
 	err := store.AddKey(ctx, "alice", "key-1", "hash-1", "Key 1", "",
-		[]string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil)
+		[]string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{})
 	require.NoError(t, err)
 
 	t.Run("returns empty list when no auth headers at all", func(t *testing.T) {
@@ -3412,21 +3445,21 @@ func TestSearchAPIKeys_ByLabels(t *testing.T) {
 	// Create keys with different labels
 	err := store.AddKey(ctx, testUser.Username, "key-1", "hash-1", "Key 1", "",
 		[]string{}, testSubscriptionName, "test-tenant", nil, false,
-		map[string]string{"cmdb_id": "AST123", "env": "prod"})
+		map[string]string{"cmdb_id": "AST123", "env": "prod"}, KeyOrigin{})
 	require.NoError(t, err)
 
 	err = store.AddKey(ctx, testUser.Username, "key-2", "hash-2", "Key 2", "",
 		[]string{}, testSubscriptionName, "test-tenant", nil, false,
-		map[string]string{"cmdb_id": "AST456", "env": "dev"})
+		map[string]string{"cmdb_id": "AST456", "env": "dev"}, KeyOrigin{})
 	require.NoError(t, err)
 
 	err = store.AddKey(ctx, testUser.Username, "key-3", "hash-3", "Key 3", "",
 		[]string{}, testSubscriptionName, "test-tenant", nil, false,
-		map[string]string{"cost_center": "CC-001"})
+		map[string]string{"cost_center": "CC-001"}, KeyOrigin{})
 	require.NoError(t, err)
 
 	err = store.AddKey(ctx, testUser.Username, "key-4", "hash-4", "Key 4", "",
-		[]string{}, testSubscriptionName, "test-tenant", nil, false, nil) // No labels
+		[]string{}, testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{}) // No labels
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -3514,7 +3547,7 @@ func TestGetAPIKey_WithLabels(t *testing.T) {
 	}
 
 	err := store.AddKey(ctx, testUser.Username, "test-key-id", "hash", "Test Key", "Description",
-		[]string{}, testSubscriptionName, "test-tenant", nil, false, labels)
+		[]string{}, testSubscriptionName, "test-tenant", nil, false, labels, KeyOrigin{})
 	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
@@ -3720,6 +3753,7 @@ func addSubscriptionAdminTestKey(
 		nil,
 		false,
 		nil,
+		KeyOrigin{},
 	)
 	require.NoError(t, err)
 }
@@ -4877,4 +4911,362 @@ func TestBulkRevokeAPIKeys_PlatformAdminPreservesUsernameOnlyScope(t *testing.T)
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
 	assert.Equal(t, 2, response.RevokedCount)
 	assert.Zero(t, resolver.scopeCalls)
+}
+
+func TestCreateAPIKey_StoresKeyOriginOfUser(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := NewMockStore()
+	service := NewServiceWithLogger(store, &config.Config{}, fixedSubSelector{}, logger.Development())
+	handler := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/api-keys", strings.NewReader(`{"name":"key"}`))
+	c.Set("user", &token.UserContext{
+		Username: "user-1", Groups: []string{"users"}, Tenant: "test-tenant",
+		DisplayName: "Alice Lead", Issuer: "https://keycloak.example.com/realms/test",
+	})
+	handler.CreateAPIKey(c)
+
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	var created CreateAPIKeyResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+	key, err := store.Get(t.Context(), created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "user-1", key.Username)
+	assert.Equal(t, "Alice Lead", key.DisplayName)
+	assert.Equal(t, "https://keycloak.example.com/realms/test", key.Issuer)
+}
+
+func TestSearchAPIKeys_IdentityFormatFilter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const issuer = "https://keycloak.example.com/realms/test"
+	store := NewMockStore()
+	service := NewServiceWithLogger(store, &config.Config{}, fixedSubSelector{}, logger.Development())
+	handler := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
+	// An administrator sees the keys of every owner, and the filter narrows them.
+	user := &token.UserContext{Username: "admin", Groups: []string{"admin-users"}, Tenant: "test-tenant"}
+	for id, origin := range map[string]KeyOrigin{"key-name": {}, "key-sub": {DisplayName: "Test User", Issuer: issuer}} {
+		require.NoError(t, store.AddKey(t.Context(), "test-user", id, "hash-"+id, id, "", []string{"system:authenticated"}, testSubscriptionName, "test-tenant", nil, false, nil, origin))
+	}
+
+	for name, tc := range map[string]struct {
+		body     string
+		wantCode int
+		wantIDs  []string
+	}{
+		"login name":     {body: `{"filters": {"identityFormat": "name"}}`, wantCode: http.StatusOK, wantIDs: []string{"key-name"}},
+		"subject":        {body: `{"filters": {"identityFormat": " sub "}}`, wantCode: http.StatusOK, wantIDs: []string{"key-sub"}},
+		"empty":          {body: `{"filters": {"identityFormat": ""}}`, wantCode: http.StatusOK, wantIDs: []string{"key-name", "key-sub"}},
+		"not set":        {body: `{}`, wantCode: http.StatusOK, wantIDs: []string{"key-name", "key-sub"}},
+		"unknown format": {body: `{"filters": {"identityFormat": "email"}}`, wantCode: http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/api-keys/search", strings.NewReader(tc.body))
+			c.Set("user", user)
+
+			handler.SearchAPIKeys(c)
+
+			require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+			if tc.wantCode != http.StatusOK {
+				assert.Contains(t, w.Body.String(), "identityFormat")
+				return
+			}
+			var response SearchAPIKeysResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			ids := make([]string, 0, len(response.Data))
+			for _, key := range response.Data {
+				ids = append(ids, key.ID)
+				if key.ID == "key-sub" {
+					assert.Equal(t, issuer, key.Issuer)
+					assert.Equal(t, "Test User", key.DisplayName)
+				}
+			}
+			assert.ElementsMatch(t, tc.wantIDs, ids)
+		})
+	}
+}
+
+// TestCreateAPIKey_OwnerIsNameOfToken sends requests over HTTP, which drops spaces around a
+// header value. The owner has to be the name as it is in the token, because "bob" owns the keys
+// of another user.
+func TestCreateAPIKey_OwnerIsNameOfToken(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const nbsp = "\xc2\xa0"
+
+	for name, tc := range map[string]struct {
+		username    string // the gateway sends it, and it is the login name or the subject
+		usesSubject bool   // the gateway also sends the issuer
+		otherClaim  string // the subject or the login name that the tenant does not use
+		noEnvelope  bool
+	}{
+		"login name with U+00A0":              {username: "bob" + nbsp, otherClaim: "user-1"},
+		"login name in spaces":                {username: " bob ", otherClaim: "user-1"},
+		"subject with U+00A0":                 {username: "bob" + nbsp, usesSubject: true, otherClaim: "alice"},
+		"subject in spaces":                   {username: " bob ", usesSubject: true, otherClaim: "alice"},
+		"login name with U+00A0, no envelope": {username: "bob" + nbsp, noEnvelope: true},
+		// Without the spaces, which HTTP drops, the header fits both claims.
+		"login name in spaces around the subject": {username: " bob ", otherClaim: "bob"},
+		"subject in spaces around the login name": {username: " bob ", usesSubject: true, otherClaim: "bob"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// given a key of another user
+			store := NewMockStore()
+			require.NoError(t, store.AddKey(t.Context(), "bob", "key-of-bob", "hash", "key-of-bob", "", []string{"users"},
+				testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{}))
+			service := NewServiceWithLogger(store, &config.Config{}, fixedSubSelector{}, logger.Development())
+			handler := NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{})
+			tokenHandler := token.NewHandler(logger.Development(), "test-tenant")
+			router := gin.New()
+			router.Use(tokenHandler.ExtractVerifiedIdentityOptional(), tokenHandler.ExtractUserInfo())
+			router.POST("/v1/api-keys", handler.CreateAPIKey)
+			router.POST("/v1/api-keys/search", handler.SearchAPIKeys)
+			router.DELETE("/v1/api-keys/:id", handler.RevokeAPIKey)
+			server := httptest.NewServer(router)
+			defer server.Close()
+
+			subject, loginName := tc.otherClaim, tc.username
+			if tc.usesSubject {
+				subject, loginName = tc.username, tc.otherClaim
+			}
+			envelope, err := json.Marshal(map[string]any{"source": "oidc", "claims": map[string]any{
+				"iss": "https://issuer.example.com", "sub": subject, "aud": "maas-api", "azp": "maas-client", "preferred_username": loginName,
+			}})
+			require.NoError(t, err)
+			send := func(method, path, body string) (int, string) {
+				t.Helper()
+				request, err := http.NewRequestWithContext(t.Context(), method, server.URL+path, strings.NewReader(body))
+				require.NoError(t, err)
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set(constant.HeaderUsername, tc.username)
+				request.Header.Set(constant.HeaderGroup, `["users"]`)
+				if tc.usesSubject {
+					request.Header.Set(constant.HeaderIssuer, "https://issuer.example.com")
+				}
+				if !tc.noEnvelope {
+					request.Header.Set(constant.HeaderIdentity, string(envelope))
+				}
+				response, err := server.Client().Do(request)
+				require.NoError(t, err)
+				defer response.Body.Close()
+				answer, err := io.ReadAll(response.Body)
+				require.NoError(t, err)
+				return response.StatusCode, string(answer)
+			}
+
+			// when
+			status, body := send(http.MethodPost, "/v1/api-keys", `{"name":"key"}`)
+
+			// then the key belongs to the user of the token
+			require.Equal(t, http.StatusCreated, status, body)
+			var created CreateAPIKeyResponse
+			require.NoError(t, json.Unmarshal([]byte(body), &created))
+			key, err := store.Get(t.Context(), created.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.username, key.Username)
+
+			// and the keys of bob stay out of reach
+			status, body = send(http.MethodPost, "/v1/api-keys/search", "{}")
+			require.Equal(t, http.StatusOK, status, body)
+			assert.NotContains(t, body, "key-of-bob")
+			assert.Contains(t, body, created.ID)
+			status, _ = send(http.MethodDelete, "/v1/api-keys/key-of-bob", "")
+			assert.Equal(t, http.StatusNotFound, status)
+		})
+	}
+}
+
+// TestOwnerFilterIsExact covers the owner in a search and in a bulk revoke. User names that
+// differ in white space only are different users, and "bob" owns the keys of another one.
+func TestOwnerFilterIsExact(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const nbsp = "\xc2\xa0"
+	admin := &token.UserContext{Username: "admin", Groups: []string{"admin-users"}, Tenant: "test-tenant"}
+
+	newHandler := func(t *testing.T, owners map[string]string) (*Handler, *MockStore) {
+		t.Helper()
+		store := NewMockStore()
+		for id, owner := range owners {
+			require.NoError(t, store.AddKey(t.Context(), owner, id, "hash-"+id, id, "", []string{"users"},
+				testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{}))
+		}
+		service := NewServiceWithLogger(store, &config.Config{}, fixedSubSelector{}, logger.Development())
+		return NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{}), store
+	}
+	searchFor := func(t *testing.T, owner string) string {
+		t.Helper()
+		body, err := json.Marshal(SearchAPIKeysRequest{Filters: &SearchFilters{Username: owner}})
+		require.NoError(t, err)
+		return string(body)
+	}
+
+	for name, owner := range map[string]string{"spaces": " bob ", "U+00A0": "bob" + nbsp} {
+		t.Run(name, func(t *testing.T) {
+			// given keys of two users whose names differ in white space only
+			handler, store := newHandler(t, map[string]string{"key-of-bob": "bob", "key-of-owner": owner})
+			callers := map[string]*token.UserContext{
+				"administrator": admin,
+				"owner":         {Username: owner, Groups: []string{"users"}, Tenant: "test-tenant"},
+			}
+
+			for caller, user := range callers {
+				// when
+				found := executeSearchRequest(t, handler, searchFor(t, owner), user)
+				status, count := executeBulkRevokeRequest(t, handler, user, BulkRevokeRequest{Username: owner, DryRun: true})
+
+				// then
+				require.Len(t, found.Data, 1, caller)
+				assert.Equal(t, "key-of-owner", found.Data[0].ID, caller)
+				assert.Equal(t, http.StatusOK, status, caller)
+				assert.Equal(t, 1, count, caller)
+			}
+
+			// when the administrator revokes the keys of the owner
+			status, count := executeBulkRevokeRequest(t, handler, admin, BulkRevokeRequest{Username: owner})
+
+			// then bob keeps his
+			require.Equal(t, http.StatusOK, status)
+			assert.Equal(t, 1, count)
+			key, err := store.Get(t.Context(), "key-of-owner")
+			require.NoError(t, err)
+			assert.Equal(t, StatusRevoked, key.Status)
+			key, err = store.Get(t.Context(), "key-of-bob")
+			require.NoError(t, err)
+			assert.Equal(t, StatusActive, key.Status)
+		})
+	}
+
+	t.Run("white space only", func(t *testing.T) {
+		// given
+		handler, _ := newHandler(t, map[string]string{"key-of-bob": "bob", "key-of-carol": "carol"})
+
+		// when
+		found := executeSearchRequest(t, handler, searchFor(t, "   "), admin)
+		status, count := executeBulkRevokeRequest(t, handler, admin, BulkRevokeRequest{Username: "   ", Subscription: testSubscriptionName, DryRun: true})
+
+		// then it names an owner without keys, not every owner
+		assert.Empty(t, found.Data)
+		assert.Equal(t, http.StatusOK, status)
+		assert.Zero(t, count)
+	})
+}
+
+// TestKeysBelongToUserNameAndIssuer covers the operations on keys whose owners have the same
+// user name. A login name and a subject with the same text are different users, and so are
+// equal subjects of two issuers.
+func TestKeysBelongToUserNameAndIssuer(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		name        = "7d1f6a52-0b0c-4f43-9b52-4e3c7a0f8d11"
+		issuer      = "https://issuer.example.com/realms/a"
+		otherIssuer = "https://issuer.example.com/realms/b"
+	)
+	keyOwners := map[string]Owner{
+		"key-of-login-name":    {Username: name},
+		"key-of-subject":       {Username: name, Issuer: issuer},
+		"key-of-other-subject": {Username: name, Issuer: otherIssuer},
+	}
+	newHandler := func(t *testing.T) (*Handler, *MockStore) {
+		t.Helper()
+		store := NewMockStore()
+		for id, owner := range keyOwners {
+			require.NoError(t, store.AddKey(t.Context(), owner.Username, id, "hash-"+id, id, "", []string{"users"},
+				testSubscriptionName, "test-tenant", nil, false, nil, KeyOrigin{Issuer: owner.Issuer}))
+		}
+		service := NewServiceWithLogger(store, &config.Config{}, fixedSubSelector{}, logger.Development())
+		return NewHandler(logger.Development(), service, newMockAdminChecker(), nil, noopSubscriptionAdminResolver{}), store
+	}
+	// byID calls a handler for one key and returns its status.
+	byID := func(handle gin.HandlerFunc, method string, user *token.UserContext, id string) int {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(method, "/v1/api-keys/"+id, nil)
+		c.Set("user", user)
+		c.Params = gin.Params{{Key: "id", Value: id}}
+		handle(c)
+		return w.Code
+	}
+	// revoked returns the keys of the store that are revoked.
+	revoked := func(t *testing.T, store *MockStore) []string {
+		t.Helper()
+		var ids []string
+		for id := range keyOwners {
+			key, err := store.Get(t.Context(), id)
+			require.NoError(t, err)
+			if key.Status == StatusRevoked {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+
+	for caller, tc := range map[string]struct {
+		user *token.UserContext
+		want []string // the keys that the caller reaches
+	}{
+		"login name or Kubernetes user": {
+			user: &token.UserContext{Username: name, Groups: []string{"users"}, Tenant: "test-tenant"},
+			want: []string{"key-of-login-name"},
+		},
+		"subject": {
+			user: &token.UserContext{Username: name, Groups: []string{"users"}, Tenant: "test-tenant", Issuer: issuer},
+			want: []string{"key-of-subject"},
+		},
+		"subject of another issuer": {
+			user: &token.UserContext{Username: name, Groups: []string{"users"}, Tenant: "test-tenant", Issuer: otherIssuer},
+			want: []string{"key-of-other-subject"},
+		},
+		// An administrator names a user by name alone, which covers every owner of that name.
+		"administrator": {
+			user: &token.UserContext{Username: "admin", Groups: []string{"admin-users"}, Tenant: "test-tenant"},
+			want: []string{"key-of-login-name", "key-of-subject", "key-of-other-subject"},
+		},
+	} {
+		t.Run(caller, func(t *testing.T) {
+			// given
+			handler, store := newHandler(t)
+			search, err := json.Marshal(SearchAPIKeysRequest{
+				Filters: &SearchFilters{Username: name}, Pagination: &PaginationParams{Limit: len(tc.want)},
+			})
+			require.NoError(t, err)
+
+			// when the caller lists the keys, reads and revokes each of them
+			found := executeSearchRequest(t, handler, string(search), tc.user)
+			var listed, read, revokedByID []string
+			for _, key := range found.Data {
+				listed = append(listed, key.ID)
+			}
+			for id := range keyOwners {
+				if byID(handler.GetAPIKey, http.MethodGet, tc.user, id) == http.StatusOK {
+					read = append(read, id)
+				}
+			}
+			status, count := executeBulkRevokeRequest(t, handler, tc.user, BulkRevokeRequest{Username: name, DryRun: true})
+			for id := range keyOwners {
+				if byID(handler.RevokeAPIKey, http.MethodDelete, tc.user, id) == http.StatusOK {
+					revokedByID = append(revokedByID, id)
+				}
+			}
+
+			// then
+			assert.ElementsMatch(t, tc.want, listed)
+			assert.False(t, found.HasMore, "the keys of other owners count for the next page")
+			assert.ElementsMatch(t, tc.want, read)
+			assert.Equal(t, http.StatusOK, status)
+			assert.Equal(t, len(tc.want), count)
+			assert.ElementsMatch(t, tc.want, revokedByID)
+			assert.ElementsMatch(t, tc.want, revoked(t, store))
+
+			// when the caller revokes the keys of the name at once
+			handler, store = newHandler(t)
+			status, count = executeBulkRevokeRequest(t, handler, tc.user, BulkRevokeRequest{Username: name})
+
+			// then
+			assert.Equal(t, http.StatusOK, status)
+			assert.Equal(t, len(tc.want), count)
+			assert.ElementsMatch(t, tc.want, revoked(t, store))
+		})
+	}
 }

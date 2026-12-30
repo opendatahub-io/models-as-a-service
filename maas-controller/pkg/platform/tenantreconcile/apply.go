@@ -212,12 +212,26 @@ func isControlledByOther(obj metav1.Object, configUID types.UID) bool {
 
 // isTenantNeutralOperand reports whether every tenant renders u identically under one
 // name. It then carries no tenant tracking labels: each tenant's apply would relabel it,
-// and istiod pushes to every gateway whenever a Service changes. Tenant deletion
+// istiod pushes to every gateway whenever a Service changes, and TenantReconciler
+// reconciles tenants whenever a NetworkPolicy changes. Tenant deletion
 // (cleanupTenantResources) and watches do not rely on these labels; Config garbage
 // collection removes it.
 func isTenantNeutralOperand(u *unstructured.Unstructured) bool {
-	gvk := u.GroupVersionKind()
-	return (gvk == GVKService || gvk == GVKServiceMonitor) && u.GetName() == maasAPIMetricsServiceMonitorName
+	switch u.GroupVersionKind() {
+	case GVKService, GVKServiceMonitor:
+		return u.GetName() == maasAPIMetricsServiceMonitorName
+	case GVKNetworkPolicy:
+		return IsSharedNetworkPolicyName(u.GetName())
+	}
+	return false
+}
+
+// IsSharedNetworkPolicyName reports whether tenants share the NetworkPolicy called name.
+// It lists the policies named per tenant (see patchNetworkPolicyResource), so a policy
+// added to the manifests counts as shared without a change here.
+func IsSharedNetworkPolicyName(name string) bool {
+	return !strings.HasPrefix(name, baseMaaSAPIGatewayNetworkPolicyName) &&
+		!strings.HasPrefix(name, PayloadProcessingName)
 }
 
 func setTenantTrackingLabels(obj *unstructured.Unstructured, tenant client.Object) {

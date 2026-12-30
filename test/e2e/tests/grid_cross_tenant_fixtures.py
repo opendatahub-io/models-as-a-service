@@ -10,7 +10,7 @@ import pytest
 import requests
 
 from grid_inventory_fixtures import ORGANIZATION_A
-from grid_oidc_helpers import request_tenant_b_token
+from grid_oidc_helpers import oidc_username, request_tenant_b_token
 from multitenancy_helpers import provision_tenant_model
 from test_helper import (
     _apply_cr,
@@ -41,6 +41,7 @@ def grid_cross_tenant_context(
     auth_policy_name = f"grid-xt-{suffix}-access"
     model_name = f"grid-xt-{suffix}-model"
     namespace = tenant_b["namespace"]
+    owner = oidc_username(request_tenant_b_token("charlie_sec_lead"), tenant_b["name"])
 
     try:
         provision_tenant_model(model_name, namespace, tenant_b["gateway_name"])
@@ -56,7 +57,7 @@ def grid_cross_tenant_context(
                     "modelRefs": [{"name": model_name, "namespace": namespace}],
                     "subjects": {
                         "groups": [{"name": "Product-Security"}],
-                        "users": ["charlie_sec_lead"],
+                        "users": [owner],
                     },
                 },
             }
@@ -72,7 +73,7 @@ def grid_cross_tenant_context(
                 "spec": {
                     "owner": {
                         "groups": [{"name": "Product-Security"}],
-                        "users": ["charlie_sec_lead"],
+                        "users": [owner],
                     },
                     "organization": {"id": ORGANIZATION_A},
                     "modelRefs": [

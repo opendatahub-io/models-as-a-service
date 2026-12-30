@@ -255,10 +255,10 @@ func TestPatchMaaSAPIEgressRestrict_preservesEmptyDenyAllOnUpgrade(t *testing.T)
 	}
 	require.NoError(t, patchMaaSAPIEgressRestrictNetworkPolicy(np, params))
 
-	egress, found, err := unstructured.NestedSlice(np.Object, "spec", "egress")
+	// An empty list means the same but bumps the generation on every apply.
+	_, found, err := unstructured.NestedFieldNoCopy(np.Object, "spec", "egress")
 	require.NoError(t, err)
-	require.True(t, found)
-	require.Empty(t, egress)
+	require.False(t, found, "spec.egress has to be left out")
 }
 
 func TestPatchMaaSAPIEgressRestrict_rejectsIncompleteAdditionalWhenRestrictive(t *testing.T) {

@@ -57,12 +57,13 @@ func TestRedactHeader(t *testing.T) {
 
 func TestRedactHeaders(t *testing.T) {
 	headers := http.Header{
-		"Authorization":   []string{"Bearer secret-token"},
-		"X-API-Key":       []string{"api-key-123"},
-		"Content-Type":    []string{"application/json"},
-		"X-Request-ID":    []string{"abc-123"},
-		"X-MaaS-Username": []string{"user@example.com"},
-		"X-MaaS-Identity": []string{`{"source":"oidc","claims":{"sub":"secret"}}`},
+		"Authorization":       []string{"Bearer secret-token"},
+		"X-API-Key":           []string{"api-key-123"},
+		"Content-Type":        []string{"application/json"},
+		"X-Request-ID":        []string{"abc-123"},
+		"X-MaaS-Username":     []string{"user@example.com"},
+		"X-MaaS-Identity":     []string{`{"source":"oidc","claims":{"sub":"secret"}}`},
+		"X-MaaS-Display-Name": []string{"Alice Lead"},
 	}
 
 	redacted := logger.RedactHeaders(headers, false)
@@ -82,6 +83,8 @@ func TestRedactHeaders(t *testing.T) {
 		"X-MaaS-Username should be redacted (PII)")
 	assert.Equal(t, "present", redacted["X-Maas-Identity"],
 		"X-MaaS-Identity should be redacted")
+	assert.Equal(t, "present", redacted["X-Maas-Display-Name"],
+		"X-MaaS-Display-Name should be redacted (PII)")
 }
 
 func TestRedactHeaders_WithHashPrefix(t *testing.T) {
