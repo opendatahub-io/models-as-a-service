@@ -54,10 +54,10 @@ generate: ## Add new migrations to db/schema/migrations.sum
 	go test ./db/schema -run '^TestMigrationsSumMatchesFiles$$' -update
 
 .PHONY: precommit
-precommit: ## Prepare a commit: generate, lint and test
-	$(MAKE) generate
-	$(MAKE) lint
-	$(MAKE) test
+precommit: generate lint test ## Prepare a commit: generate, lint and test
+
+# The tests read what generate writes, also with make -j.
+.NOTPARALLEL: precommit
 
 .PHONY: record-releases
 record-releases: ## Add the migrations of new RHOAI releases to db/released

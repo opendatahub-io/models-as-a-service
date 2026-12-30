@@ -41,8 +41,6 @@ make -C maas-controller test                 # unit tests with -race
 
 ```bash
 make precommit   # adds new migrations to db/schema/migrations.sum, then lint and test
-make lint
-make test
 ```
 
 ### maas-discovery (from maas-discovery/)
