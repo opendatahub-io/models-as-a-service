@@ -34,7 +34,7 @@ func TestGatewayClaimProtectsDelayedLegacyDelete(t *testing.T) {
 	}
 	c, _ := startAccessManager(t, true, clocktesting.NewFakeClock(time.Now()))
 	infra := tenantreconcile.DefaultAITenantNamespace
-	tenants := &AITenantReconciler{Client: c, APIReader: c, Scheme: c.Scheme(), AITenantNamespace: infra}
+	tenants := &AITenantReconciler{Client: c, APIReader: c, Scheme: c.Scheme(), AITenantNamespace: infra, AppNamespace: "opendatahub"}
 	for _, action := range []string{"retarget", "forced", "replacement"} {
 		t.Run(action, func(t *testing.T) {
 			g := NewWithT(t)

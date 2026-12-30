@@ -65,7 +65,7 @@ The `MaasTenantConfig/default-tenant` object in each tenant namespace owns MaaS-
 
 The Gateway namespace is controller configuration, not an `AITenant` spec field. The Gateway must already exist, normally after network or cluster administrator approval. The controller only reads the Gateway and reports the resolved reference in `status.gatewayRef`; it does not create, label, annotate, reconcile, adopt, or delete Gateway resources.
 
-When you change `spec.gateway.name`, the tenant keeps its claim on the previous Gateway until it claims the new one. If the new Gateway is missing, the webhook rejects attempts to assign the previous Gateway to another tenant. Create the missing Gateway or correct the first tenant's reference, then retry the assignment after the controller releases the previous claim. The first tenant can also switch back to its previous Gateway.
+When you change `spec.gateway.name`, the tenant keeps its claim on the previous Gateway until it has claimed the new one and its maas-api HTTPRoute has left the previous one. Until then, the webhook rejects attempts to assign the previous Gateway to another tenant. Create a missing Gateway, or fix what [keeps the route](#gatewayclaimed) in place, then retry the assignment after the controller releases the previous claim. The first tenant can also switch back to its previous Gateway, unless another tenant already names it in its spec.
 
 ### Experimental large-response buffer
 
@@ -104,12 +104,12 @@ The controller creates tenant-admin Roles but does not create RoleBindings from 
 
 The controller sets `status.gatewayRef` before it claims the Gateway. Check `GatewayClaimed` to see whether this tenant holds the exclusive claim. Treat a missing condition or an `observedGeneration` that differs from `metadata.generation` as `Unknown`.
 
-Even at the current generation, `GatewayClaimed` reflects the controller's last observation. The controller does not watch claim ConfigMaps, so manual edits may go unnoticed until the next reconciliation. Downgrading to a controller that predates this condition leaves its last value in place.
+Even at the current generation, `GatewayClaimed` reflects the controller's last observation. The controller only notices when a claim ConfigMap is deleted, so manual edits may go unnoticed until the next reconciliation. Downgrading to a controller that predates this condition leaves its last value in place.
 
 | Status | Reason | Meaning |
 |--------|--------|---------|
-| `True` | `Claimed` | This tenant holds the claim. |
-| `False` | `ClaimedByAnotherTenant` | Another tenant holds the claim. The message names it. The controller tries again every 30 seconds. |
+| `True` | `Claimed` | This tenant holds the claim. The message names a previous Gateway that it still keeps. |
+| `False` | `ClaimedByAnotherTenant` | Another tenant holds the claim. The message names it. The controller tries again when the claim is released, and every 30 seconds. |
 | `Unknown` | `ClaimPending` | `gatewayRef` has changed and the new Gateway is not claimed yet, for example because it does not exist. |
 | `Unknown` | `GetFailed` | The controller could not read or write the claim, the claim on the requested Gateway is still being released, or the record does not reliably identify the Gateway and its holder. |
 | `Unknown` | `Unknown` | The last reconciliation ended before the claim was checked. `Ready` has the cause. |
@@ -117,6 +117,8 @@ Even at the current generation, `GatewayClaimed` reflects the controller's last 
 Admission can reject a second tenant before it gets a status. If both tenants already exist, for example after concurrent requests or an upgrade, the one that loses the claim reports `False`.
 
 When a tenant moves from `gw-a` to a missing `gw-b`, it keeps its claim on `gw-a` and reports `Unknown` with reason `ClaimPending` for `gw-b`. Wait for the controller to release `gw-a` before assigning it to another tenant. If the new claim succeeds but releasing the old one fails, `GatewayClaimed` is `True` for `gw-b` while `Ready` is `False` with reason `GatewayClaimFailed`.
+
+When `gw-b` exists, the tenant holds both claims until its maas-api HTTPRoute is attached to `gw-b`. Normally that takes seconds. The route stays on `gw-a` while `MaasTenantConfig` can't be applied, is `Unmanaged`, or the route itself has the annotation `opendatahub.io/managed: "false"`. A second tenant that already asks for `gw-a` then reports `ClaimedByAnotherTenant` with the name of the route. Fix the cause of the `MaasTenantConfig` condition `Ready`, or edit the route if it opted out. The controller then releases `gw-a` and the second tenant continues without further action.
 
 ### AITenantConsumerPortalStatus
 

@@ -228,7 +228,7 @@ func (r *AITenantReconciler) revocationOperandsReady(ctx context.Context, aitena
 	if strings.TrimSpace(r.AppNamespace) == "" {
 		return false
 	}
-	tenantID := tenantIDForRevocation(aitenant)
+	tenantID := maasAPITenantID(aitenant.Name)
 
 	var sa corev1.ServiceAccount
 	if err := r.get(ctx, types.NamespacedName{Namespace: r.AppNamespace, Name: aitenantAPIKeyCleanupServiceAccountName}, &sa); err != nil {
@@ -247,12 +247,12 @@ func (r *AITenantReconciler) revocationOperandsReady(ctx context.Context, aitena
 	return dep.Status.AvailableReplicas > 0
 }
 
-func tenantIDForRevocation(aitenant *maasv1alpha1.AITenant) string {
-	tenantID := aitenant.Name
-	if tenantID == tenantreconcile.DefaultAITenantName {
+// maasAPITenantID returns the identifier in the names of the tenant's maas-api objects.
+func maasAPITenantID(aitenantName string) string {
+	if aitenantName == tenantreconcile.DefaultAITenantName {
 		return ""
 	}
-	return tenantID
+	return aitenantName
 }
 
 func (r *AITenantReconciler) revocationOperandsRecoverable(ctx context.Context) (bool, error) {
