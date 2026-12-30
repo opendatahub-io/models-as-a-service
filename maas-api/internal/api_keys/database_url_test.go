@@ -98,6 +98,11 @@ func TestEscapeRawAt(t *testing.T) {
 			want: "postgresql://db.example.com?user=a%40b%40c",
 		},
 		{
+			name: "no credentials, @ in another parameter",
+			url:  "postgresql://db.example.com?application_name=a@b&user=user&password=pass",
+			want: "postgresql://db.example.com?application_name=a%40b&user=user&password=pass",
+		},
+		{
 			name: "no credentials, database in query",
 			url:  "postgresql://db.example.com?user=maas@server&password=pw&dbname=maas",
 			want: "postgresql://db.example.com?user=maas%40server&password=pw&dbname=maas",
@@ -160,6 +165,7 @@ func FuzzEscapeRawAt(f *testing.F) {
 			"postgresql://%[1]s:%[2]s@db.example.com?dbname=db",
 			"postgresql://other:%[2]s@db.example.com?dbname=db&user=%[1]s",
 			"postgresql://db.example.com:5432?user=%[1]s&password=%[2]s&dbname=db&application_name=/x",
+			"postgresql://db.example.com?application_name=a@b&user=%[1]s&password=%[2]s&dbname=db",
 			"postgresql://db.example.com/db?user=%[1]s&password=%[2]s",
 		} {
 			raw := fmt.Sprintf(format, user, password)
