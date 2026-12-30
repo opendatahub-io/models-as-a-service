@@ -118,7 +118,7 @@ Admission can reject a second tenant before it gets a status. If both tenants al
 
 When a tenant moves from `gw-a` to a missing `gw-b`, it keeps its claim on `gw-a` and reports `Unknown` with reason `ClaimPending` for `gw-b`. Wait for the controller to release `gw-a` before assigning it to another tenant. If the new claim succeeds but releasing the old one fails, `GatewayClaimed` is `True` for `gw-b` while `Ready` is `False` with reason `GatewayClaimFailed`.
 
-When `gw-b` exists, the tenant holds both claims until its maas-api HTTPRoute is attached to `gw-b`. Normally that takes seconds. The route stays on `gw-a` while `MaasTenantConfig` can't be applied, is `Unmanaged`, or the route itself has the annotation `opendatahub.io/managed: "false"`. A second tenant that already asks for `gw-a` then reports `ClaimedByAnotherTenant` with the name of the route. Fix the cause of the `MaasTenantConfig` condition `Ready`, or edit the route if it opted out. The controller then releases `gw-a` and the second tenant continues without further action.
+When `gw-b` exists, the tenant holds both claims until its maas-api HTTPRoute has left `gw-a`. Normally that takes seconds. The route stays on `gw-a` while `MaasTenantConfig` can't be applied, is `Unmanaged`, or the route itself has the annotation `opendatahub.io/managed: "false"`. A second tenant that already asks for `gw-a` then reports `ClaimedByAnotherTenant` with the name of the route. Fix the cause of the `MaasTenantConfig` condition `Ready`, or edit the route if it opted out. The controller then releases `gw-a` and the second tenant continues without further action.
 
 ### AITenantConsumerPortalStatus
 
