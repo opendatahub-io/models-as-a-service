@@ -6,8 +6,10 @@ import "strings"
 // stays the same.
 //
 // Up to 3.5 maas-api accepted a raw '@' there. Since version 5.11 pgx takes the first '@' as the end of the
-// credentials and the rest of the password as the host. Other URL forms that worked with 3.5 and that pgx rejects
-// now aren't covered.
+// credentials and the rest of the password as the host.
+//
+// The parameters after the '?' stay as they are. pgx is stricter there too, for example it rejects a raw space.
+// Its error names the parameter, and a repair here could drop a TLS setting.
 func encodeCredentials(databaseURL string) string {
 	scheme, rest, _ := strings.Cut(databaseURL, "://")
 
