@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	appsv1 "k8s.io/api/apps/v1"
 	batcv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -2372,12 +2373,39 @@ func TestAITenantReconcile_GatewayChangeDuringDeletionReleasesOriginalLabels(t *
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(apierrors.IsNotFound(cl.Get(ctx, key, tenant))).To(BeTrue())
 	g.Expect(apierrors.IsNotFound(cl.Get(ctx, client.ObjectKey{Namespace: tenant.Namespace, Name: gatewayClaimName(original)}, &corev1.ConfigMap{}))).To(BeTrue())
-	g.Expect(r.ownsGatewayClaim(ctx, peer, occupied)).To(BeTrue())
+	g.Expect(r.canCleanUpGateway(ctx, peer, occupied, "")).To(BeTrue())
 	var got corev1.Namespace
 	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(infra), &got)).To(Succeed())
 	g.Expect(got.Labels).NotTo(HaveKey("a"))
 	g.Expect(got.Labels).To(HaveKeyWithValue("shared", "true"))
 	g.Expect(got.Annotations).To(HaveKeyWithValue(gatewayLabelsAnnotation, `{"shared":["team-b"]}`))
+}
+
+func otherTenant(name, gateway string) *maasv1alpha1.AITenant {
+	tenant := &maasv1alpha1.AITenant{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: tenantreconcile.DefaultAITenantNamespace, UID: "other",
+	}}
+	if gateway != "" {
+		tenant.Spec.Gateway = &maasv1alpha1.AITenantGatewayRef{Name: gateway}
+	}
+	return tenant
+}
+
+func inNamespace(tenant *maasv1alpha1.AITenant, namespace string) *maasv1alpha1.AITenant {
+	tenant.Namespace = namespace
+	return tenant
+}
+
+func withStatusGateway(tenant *maasv1alpha1.AITenant, gateway string) *maasv1alpha1.AITenant {
+	tenant.Status.GatewayRef = maasv1alpha1.TenantGatewayRef{Namespace: "openshift-ingress", Name: gateway}
+	return tenant
+}
+
+func terminating(tenant *maasv1alpha1.AITenant, finalizer string) *maasv1alpha1.AITenant {
+	now := metav1.Now()
+	tenant.DeletionTimestamp = &now
+	tenant.Finalizers = []string{finalizer}
+	return tenant
 }
 
 func TestAITenantGatewayCleanupRequiresMatchingClaim(t *testing.T) {
@@ -2386,13 +2414,24 @@ func TestAITenantGatewayCleanupRequiresMatchingClaim(t *testing.T) {
 		deletePolicy, removeLabel           bool
 		unmanaged                           bool
 		claimData                           map[string]string
+		other                               *maasv1alpha1.AITenant
 	}{
-		{name: "missing claim", spec: "gw-a", target: "gw-a"},
+		{name: "missing claim", spec: "gw-a", target: "gw-a", deletePolicy: true, removeLabel: true},
+		{name: "missing claim, gateway in another spec", spec: "gw-a", target: "gw-a", other: otherTenant("team-b", "gw-a")},
+		{name: "missing claim, gateway is the default of another tenant", spec: "gw-a", target: "gw-a", other: otherTenant("gw-a", "")},
+		{name: "missing claim, gateway in another status", spec: "gw-a", target: "gw-a", other: withStatusGateway(otherTenant("team-b", "gw-b"), "gw-a")},
+		{name: "missing claim, tenant recreated", spec: "gw-a", target: "gw-a", other: otherTenant(tenantreconcile.DefaultAITenantName, "gw-a")},
+		{name: "missing claim, another tenant still cleans up", spec: "gw-a", target: "gw-a", other: terminating(otherTenant("team-b", "gw-a"), aitenantFinalizer)},
+		{name: "missing claim, another tenant has cleaned up", spec: "gw-a", target: "gw-a", other: terminating(otherTenant("team-b", "gw-a"), metav1.FinalizerDeleteDependents), deletePolicy: true, removeLabel: true},
+		{name: "missing claim, tenant outside the AITenant namespace", spec: "gw-a", target: "gw-a", other: inNamespace(otherTenant("team-b", "gw-a"), "elsewhere"), deletePolicy: true, removeLabel: true},
+		{name: "missing claim, another tenant on another gateway", spec: "gw-a", target: "gw-a", other: otherTenant("team-b", "gw-b"), deletePolicy: true, removeLabel: true},
 		{name: "empty claim data", spec: "gw-a", claimed: "gw-a", target: "gw-a", claimData: map[string]string{}},
 		{name: "mismatched claim data", spec: "gw-a", claimed: "gw-a", target: "gw-a", claimData: map[string]string{"gatewayNamespace": "openshift-ingress", "gatewayName": "gw-b"}},
 		{name: "unmanaged policy", spec: "gw-a", claimed: "gw-a", target: "gw-a", unmanaged: true, removeLabel: true},
-		{name: "owned status only", status: "gw-a", spec: "gw-b", claimed: "gw-a", target: "gw-a", deletePolicy: true},
-		{name: "owned spec only", status: "gw-b", spec: "gw-a", claimed: "gw-a", target: "gw-b", removeLabel: true},
+		{name: "owned status only", status: "gw-a", spec: "gw-b", claimed: "gw-a", target: "gw-a", deletePolicy: true, removeLabel: true},
+		{name: "owned status only, spec gateway used by another tenant", status: "gw-a", spec: "gw-b", claimed: "gw-a", target: "gw-a", other: otherTenant("team-b", "gw-b"), deletePolicy: true},
+		{name: "owned spec only", status: "gw-b", spec: "gw-a", claimed: "gw-a", target: "gw-b", deletePolicy: true, removeLabel: true},
+		{name: "owned spec only, status gateway used by another tenant", status: "gw-b", spec: "gw-a", claimed: "gw-a", target: "gw-b", other: otherTenant("team-b", "gw-b"), removeLabel: true},
 		{name: "different policy target", spec: "gw-a", claimed: "gw-a", target: "gw-b", removeLabel: true},
 		{name: "retargeted default", spec: "gw-a", claimed: "gw-a", target: "gw-a", deletePolicy: true, removeLabel: true},
 	} {
@@ -2418,8 +2457,21 @@ func TestAITenantGatewayCleanupRequiresMatchingClaim(t *testing.T) {
 				policy.SetAnnotations(map[string]string{ManagedByODHOperator: "false"})
 			}
 			singleton := tenantGatewayPolicy(t, legacyDefaultGatewayName, maasGatewayAuthPolicyName)
-			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(infra, policy, singleton).Build()
-			r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, AppNamespace: infra.Name, GatewayNamespace: policy.GetNamespace(), GatewayName: legacyDefaultGatewayName}
+			objects := []client.Object{infra, policy, singleton}
+			if tt.other != nil {
+				objects = append(objects, tt.other)
+			}
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(objects...).Build()
+			// The cache can miss a tenant that has just been created or moved.
+			cached := interceptor.NewClient(cl, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*maasv1alpha1.AITenantList); ok {
+						return errors.New("AITenants must be listed live")
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+			r := &AITenantReconciler{Client: cached, Scheme: s, APIReader: cl, AppNamespace: infra.Name, GatewayNamespace: policy.GetNamespace(), GatewayName: legacyDefaultGatewayName}
 			if tt.claimed != "" {
 				ref := maasv1alpha1.TenantGatewayRef{Namespace: r.GatewayNamespace, Name: tt.claimed}
 				g.Expect(r.ensureGatewayClaim(ctx, tenant, ref)).To(Succeed())
@@ -2448,6 +2500,303 @@ func TestAITenantGatewayCleanupRequiresMatchingClaim(t *testing.T) {
 			}
 		})
 	}
+}
+
+// deletedTenantsWithoutClaim returns a reconciler for tenants that are being
+// deleted after the garbage collector has removed the claim on "gw-a".
+func deletedTenantsWithoutClaim(t *testing.T, funcs interceptor.Funcs, tenants ...*maasv1alpha1.AITenant) (*AITenantReconciler, *unstructured.Unstructured) {
+	t.Helper()
+	g := NewWithT(t)
+	s := aitenantTestScheme(t)
+	policy := tenantGatewayPolicy(t, "gw-a", "gw-a-maas-auth")
+	objects := []client.Object{policy, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "opendatahub", Labels: map[string]string{"route": "true"},
+		Annotations: map[string]string{gatewayLabelsAnnotation: `{"route":["gw-a"]}`},
+	}}}
+	for _, tenant := range tenants {
+		tenant.Annotations = map[string]string{aitenantAPIKeysRevokedAnnotation: "true"}
+		objects = append(objects, tenant)
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&maasv1alpha1.AITenant{}).WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
+	r := &AITenantReconciler{Client: cl, Scheme: s, APIReader: cl, AppNamespace: "opendatahub", TenantNamespace: "models-as-a-service", GatewayNamespace: policy.GetNamespace()}
+	ref := r.gatewayRefFor(tenants[0])
+	g.Expect(r.ensureGatewayClaim(t.Context(), tenants[0], ref)).To(Succeed())
+	g.Expect(cl.Delete(t.Context(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: tenants[0].Namespace, Name: gatewayClaimName(ref)}})).To(Succeed())
+	return r, policy
+}
+
+func expectGatewayResources(t *testing.T, r *AITenantReconciler, policy *unstructured.Unstructured, present bool) {
+	t.Helper()
+	g := NewWithT(t)
+	err := r.Get(t.Context(), client.ObjectKeyFromObject(policy), policy.DeepCopy())
+	var infra corev1.Namespace
+	g.Expect(r.Get(t.Context(), client.ObjectKey{Name: r.AppNamespace}, &infra)).To(Succeed())
+	if present {
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(infra.Labels).To(HaveKeyWithValue("route", "true"))
+		g.Expect(infra.Annotations).To(HaveKey(gatewayLabelsAnnotation))
+		return
+	}
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the AuthPolicy should be deleted")
+	g.Expect(infra.Labels).NotTo(HaveKey("route"))
+	g.Expect(infra.Annotations).NotTo(HaveKey(gatewayLabelsAnnotation))
+}
+
+// Foreground deletion and the deletion of the AITenant namespace remove the
+// claim while the AITenant finalizer still waits.
+func TestAITenantReconcile_DeletionAfterClaimIsGarbageCollected(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{"normal", 0},
+		{"forced", time.Nanosecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// given
+			g := NewWithT(t)
+			tenant := terminating(otherTenant("team-a", "gw-a"), aitenantFinalizer)
+			r, policy := deletedTenantsWithoutClaim(t, interceptor.Funcs{}, tenant)
+			r.DeletionTimeout = tt.timeout
+
+			// when
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)})
+
+			// then
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(tenant), tenant))).To(BeTrue())
+			expectGatewayResources(t, r, policy, false)
+		})
+	}
+}
+
+func TestAITenantReconcile_LastDeletedTenantCleansUpGateway(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		order        []string
+		spec, status string
+	}{
+		{"holder first", []string{"team-a", "team-b"}, "gw-a", "gw-a"},
+		{"refused tenant first", []string{"team-b", "team-a"}, "gw-a", "gw-a"},
+		{"refused tenant edited towards the gateway", []string{"team-a", "team-b"}, "gw-a", "gw-b"},
+		{"refused tenant edited away from the gateway", []string{"team-a", "team-b"}, "gw-b", "gw-a"},
+	} {
+		order := tt.order
+		t.Run(tt.name, func(t *testing.T) {
+			// given
+			g := NewWithT(t)
+			holder := terminating(otherTenant("team-a", "gw-a"), aitenantFinalizer)
+			refused := withStatusGateway(terminating(otherTenant("team-b", tt.spec), aitenantFinalizer), tt.status)
+			holder.UID, refused.UID = "a", "b"
+			// The garbage collector removes this finalizer after ours is gone.
+			holder.Finalizers = append(holder.Finalizers, metav1.FinalizerDeleteDependents)
+			r, policy := deletedTenantsWithoutClaim(t, interceptor.Funcs{}, holder, refused)
+			var logs []string
+			ctx := ctrl.LoggerInto(t.Context(), funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{}))
+			reconcile := func(name string) {
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Namespace: holder.Namespace, Name: name}})
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+
+			// when
+			reconcile(order[0])
+
+			// then
+			expectGatewayResources(t, r, policy, true)
+			for _, kept := range []string{"AuthPolicy gw-a-maas-auth", "labels of namespace opendatahub"} {
+				g.Expect(logs).To(ContainElement(And(ContainSubstring(kept), ContainSubstring(order[1]))))
+			}
+
+			// when
+			reconcile(order[1])
+
+			// then
+			expectGatewayResources(t, r, policy, false)
+			g.Expect(logs).To(ContainElement(And(ContainSubstring("deleted"), ContainSubstring("gw-a-maas-auth"))))
+		})
+	}
+}
+
+// The default tenant uses maas-gateway-auth even while another tenant holds the
+// claim on the default Gateway.
+func TestAITenantReconcile_DefaultGatewayAuthPolicy(t *testing.T) {
+	const defaultTenant, second = tenantreconcile.DefaultAITenantName, "team-b"
+	for _, tt := range []struct {
+		name, claimedBy, movedTo string
+		deleted                  []string
+		kept                     bool
+	}{
+		{name: "no claim, default tenant deleted first", deleted: []string{defaultTenant, second}},
+		{name: "no claim, second tenant deleted first", deleted: []string{second, defaultTenant}},
+		{name: "claimed by the default tenant, second tenant deleted last", claimedBy: defaultTenant, deleted: []string{defaultTenant, second}},
+		{name: "claimed by the second tenant, default tenant deleted first", claimedBy: second, deleted: []string{defaultTenant, second}},
+		{name: "claimed by the second tenant, second tenant deleted first", claimedBy: second, deleted: []string{second, defaultTenant}},
+		{name: "no claim, default tenant lives", deleted: []string{second}, kept: true},
+		{name: "claimed by the default tenant, default tenant lives", claimedBy: defaultTenant, deleted: []string{second}, kept: true},
+		{name: "claimed by the second tenant, default tenant lives", claimedBy: second, deleted: []string{second}, kept: true},
+		{name: "default tenant is moving away", claimedBy: defaultTenant, movedTo: "gw-missing", deleted: []string{second}, kept: true},
+		{name: "default tenant has moved away", movedTo: "gw-b", deleted: []string{second}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// given
+			g := NewWithT(t)
+			ctx := t.Context()
+			s := aitenantTestScheme(t)
+			tenants := map[string]*maasv1alpha1.AITenant{}
+			policy := tenantGatewayPolicy(t, legacyDefaultGatewayName, maasGatewayAuthPolicyName)
+			objects := []client.Object{policy}
+			for _, name := range []string{defaultTenant, second} {
+				tenant := withStatusGateway(otherTenant(name, legacyDefaultGatewayName), legacyDefaultGatewayName)
+				tenant.UID = types.UID(name)
+				tenant.Finalizers = []string{aitenantFinalizer}
+				tenant.Annotations = map[string]string{aitenantAPIKeysRevokedAnnotation: "true"}
+				tenants[name] = tenant
+				objects = append(objects, tenant)
+			}
+			cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&maasv1alpha1.AITenant{}).WithObjects(objects...).Build()
+			r := &AITenantReconciler{
+				Client: cl, Scheme: s, APIReader: cl, AppNamespace: "opendatahub", TenantNamespace: "models-as-a-service",
+				GatewayNamespace: policy.GetNamespace(), GatewayName: legacyDefaultGatewayName,
+			}
+			if tt.claimedBy != "" {
+				g.Expect(r.ensureGatewayClaim(ctx, tenants[tt.claimedBy], r.gatewayRefFor(tenants[tt.claimedBy]))).To(Succeed())
+			}
+			if tt.movedTo != "" {
+				moved := tenants[defaultTenant]
+				g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(moved), moved)).To(Succeed())
+				moved.Spec.Gateway.Name = tt.movedTo
+				g.Expect(cl.Update(ctx, moved)).To(Succeed())
+				g.Expect(cl.Status().Update(ctx, withStatusGateway(moved, tt.movedTo))).To(Succeed())
+			}
+
+			// when
+			for _, name := range tt.deleted {
+				g.Expect(cl.Delete(ctx, tenants[name])).To(Succeed())
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenants[name])})
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+
+			// then
+			err := cl.Get(ctx, client.ObjectKeyFromObject(policy), policy)
+			if tt.kept {
+				g.Expect(err).NotTo(HaveOccurred())
+			} else {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the AuthPolicy should be deleted")
+			}
+		})
+	}
+}
+
+func TestAITenantReconcile_RetriesWhenTenantsCannotBeListed(t *testing.T) {
+	// given
+	g := NewWithT(t)
+	failure := errors.New("temporary list error")
+	fail := true
+	tenant := terminating(otherTenant("team-a", "gw-a"), aitenantFinalizer)
+	r, policy := deletedTenantsWithoutClaim(t, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*maasv1alpha1.AITenantList); ok && fail {
+				fail = false
+				return failure
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}, tenant)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)}
+
+	// when
+	_, err := r.Reconcile(t.Context(), req)
+
+	// then
+	g.Expect(err).To(MatchError(failure))
+	expectGatewayResources(t, r, policy, true)
+	g.Expect(r.Get(t.Context(), req.NamespacedName, tenant)).To(Succeed())
+
+	// when
+	_, err = r.Reconcile(t.Context(), req)
+
+	// then
+	g.Expect(err).NotTo(HaveOccurred())
+	expectGatewayResources(t, r, policy, false)
+}
+
+// Forced deletion has a single pass, so nothing comes back for what a
+// concurrent write kept it from cleaning up.
+func TestAITenantReconcile_ForcedDeletionRetriesConflicts(t *testing.T) {
+	// given
+	g := NewWithT(t)
+	ctx := t.Context()
+	s := aitenantTestScheme(t)
+	tenant := otherTenant("team-a", "gw-a")
+	infra := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "opendatahub", Labels: map[string]string{"route": "true"},
+		Annotations: map[string]string{gatewayLabelsAnnotation: `{"route":["gw-a"]}`},
+	}}
+	tenantNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ai-tenant-team-a"}}
+	applyAITenantMetadata(tenantNamespace, tenant, tenantNamespace.Name)
+	policy := tenantGatewayPolicy(t, "gw-a", "gw-a-maas-auth")
+	written := map[string]bool{}
+	writeConcurrently := func(ctx context.Context, c client.WithWatch, obj client.Object) error {
+		if written[obj.GetName()] {
+			return nil
+		}
+		written[obj.GetName()] = true
+		live, ok := obj.DeepCopyObject().(client.Object)
+		if !ok {
+			return errors.New("not a client.Object")
+		}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), live); err != nil {
+			return err
+		}
+		annotations := live.GetAnnotations()
+		setMapValue(&annotations, "concurrent", "true")
+		live.SetAnnotations(annotations)
+		return c.Update(ctx, live)
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(tenant).WithObjects(infra, tenantNamespace, policy).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				_, isPolicy := obj.(*unstructured.Unstructured)
+				_, isClaim := obj.(*corev1.ConfigMap)
+				if isPolicy || isClaim {
+					if err := writeConcurrently(ctx, c, obj); err != nil {
+						return err
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*corev1.Namespace); ok {
+					if err := writeConcurrently(ctx, c, obj); err != nil {
+						return err
+					}
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &AITenantReconciler{
+		Client: cl, Scheme: s, APIReader: cl, AppNamespace: infra.Name, TenantNamespace: "models-as-a-service",
+		GatewayNamespace: policy.GetNamespace(), DeletionTimeout: time.Nanosecond,
+	}
+	tenant.Finalizers = []string{aitenantFinalizer}
+	tenant.Annotations = map[string]string{aitenantAPIKeysRevokedAnnotation: "true"}
+	g.Expect(cl.Create(ctx, tenant)).To(Succeed())
+	ref := r.gatewayRefFor(tenant)
+	g.Expect(r.ensureGatewayClaim(ctx, tenant, ref)).To(Succeed())
+	g.Expect(cl.Delete(ctx, tenant)).To(Succeed())
+
+	// when
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)})
+
+	// then
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(written).To(HaveLen(4))
+	expectGatewayResources(t, r, policy, false)
+	g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(tenantNamespace), tenantNamespace)).To(Succeed())
+	g.Expect(tenantNamespace.Annotations).NotTo(HaveKey(aitenantNameAnnotation))
+	g.Expect(tenantNamespace.Labels).NotTo(HaveKey(aiGatewayTenantLabel))
+	claim := client.ObjectKey{Namespace: tenant.Namespace, Name: gatewayClaimName(ref)}
+	g.Expect(apierrors.IsNotFound(cl.Get(ctx, claim, &corev1.ConfigMap{}))).To(BeTrue())
 }
 
 func TestAITenantGatewayCleanupUsesLiveClaim(t *testing.T) {

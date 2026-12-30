@@ -17,6 +17,7 @@ limitations under the License.
 package maas
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -384,6 +386,9 @@ func (r *AITenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.Recorder = mgr.GetEventRecorder("maas-aitenant-controller")
 	}
 	return ctrl.NewControllerManagedBy(mgr).
+		// canCleanUpGateway relies on no other tenant claiming the Gateway
+		// between its check and the write that follows.
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		For(&maasv1alpha1.AITenant{}, builder.WithPredicates(
 			predicate.Or(
 				predicate.GenerationChangedPredicate{},
@@ -763,9 +768,6 @@ func (r *AITenantReconciler) releaseClaimedGatewayLabels(ctx context.Context, ai
 		}
 		return fmt.Errorf("read infra namespace %s: %w", r.AppNamespace, err)
 	}
-	if owned, err := r.ownsGatewayClaim(ctx, aitenant, gatewayRef); err != nil || !owned {
-		return err
-	}
 
 	log := oteljson.FromContext(ctx)
 
@@ -778,6 +780,9 @@ func (r *AITenantReconciler) releaseClaimedGatewayLabels(ctx context.Context, ai
 	}
 	if len(keysToRemove) == 0 && len(keysToUnown) == 0 {
 		return nil
+	}
+	if ok, err := r.canCleanUpGateway(ctx, aitenant, gatewayRef, "labels of namespace "+infraNs.Name); err != nil || !ok {
+		return err
 	}
 
 	if err := r.Patch(ctx, &infraNs, patch); err != nil {
@@ -1328,16 +1333,21 @@ func (r *AITenantReconciler) forceRemoveAITenantFinalizer(ctx context.Context, a
 	if err := r.deleteAITenantScopedChildren(ctx, aitenant); err != nil {
 		log.Error(err, "best-effort deleteAITenantScopedChildren failed during forced finalizer removal")
 	}
-	if err := r.releaseTenantNamespace(ctx, aitenant); err != nil {
+	// There is no later pass, so a concurrent write must not end the cleanup.
+	// Every step reads its target and the claim again.
+	retryOnConflict := func(cleanup func(context.Context, *maasv1alpha1.AITenant) error) error {
+		return retry.RetryOnConflict(retry.DefaultBackoff, func() error { return cleanup(ctx, aitenant) })
+	}
+	if err := retryOnConflict(r.releaseTenantNamespace); err != nil {
 		log.Error(err, "best-effort releaseTenantNamespace failed during forced finalizer removal")
 	}
-	if err := r.deleteTenantGatewayAuthPolicy(ctx, aitenant); err != nil {
+	if err := retryOnConflict(r.deleteTenantGatewayAuthPolicy); err != nil {
 		log.Error(err, "best-effort deleteTenantGatewayAuthPolicy failed during forced finalizer removal")
 	}
-	if err := r.cleanupGatewayLabelsOnDelete(ctx, aitenant); err != nil {
+	if err := retryOnConflict(r.cleanupGatewayLabelsOnDelete); err != nil {
 		log.Error(err, "best-effort cleanupGatewayLabelsOnDelete failed during forced finalizer removal")
 	}
-	if err := r.deleteGatewayClaim(ctx, aitenant); err != nil {
+	if err := retryOnConflict(r.deleteGatewayClaim); err != nil {
 		log.Error(err, "best-effort deleteGatewayClaim failed during forced finalizer removal")
 	}
 
@@ -1454,20 +1464,26 @@ func (r *AITenantReconciler) releaseTenantNamespace(ctx context.Context, aitenan
 	return nil
 }
 
+// deleteTenantGatewayAuthPolicy covers the Gateways in spec and status. They
+// differ when the spec changed shortly before the deletion, and other deleted
+// tenants leave both to this one.
 func (r *AITenantReconciler) deleteTenantGatewayAuthPolicy(ctx context.Context, aitenant *maasv1alpha1.AITenant) error {
-	gatewayRef := aitenant.Status.GatewayRef
-	if gatewayRef.Name == "" || gatewayRef.Namespace == "" {
-		gatewayRef = r.gatewayRefFor(aitenant)
+	current, previous := r.gatewayRefFor(aitenant), aitenant.Status.GatewayRef
+	err := r.deleteGatewayAuthPolicy(ctx, aitenant, current)
+	if previous != current {
+		err = errors.Join(err, r.deleteGatewayAuthPolicy(ctx, aitenant, previous))
 	}
+	return err
+}
+
+func (r *AITenantReconciler) deleteGatewayAuthPolicy(ctx context.Context, aitenant *maasv1alpha1.AITenant, gatewayRef maasv1alpha1.TenantGatewayRef) error {
 	if gatewayRef.Name == "" || gatewayRef.Namespace == "" {
 		return nil
 	}
 
 	authPolicyName := fmt.Sprintf("%s-maas-auth", gatewayRef.Name)
-	if gatewayRef.Namespace == r.GatewayNamespace && r.isDefaultGateway(gatewayRef.Name) {
-		if aitenant.Name != tenantreconcile.DefaultAITenantName {
-			return nil
-		}
+	defaultGateway := gatewayRef.Namespace == r.GatewayNamespace && r.isDefaultGateway(gatewayRef.Name)
+	if defaultGateway {
 		authPolicyName = maasGatewayAuthPolicyName
 	}
 
@@ -1489,13 +1505,24 @@ func (r *AITenantReconciler) deleteTenantGatewayAuthPolicy(ctx context.Context, 
 	if target["group"] != gatewayapiv1.GroupVersion.Group || target["kind"] != "Gateway" || target["name"] != gatewayRef.Name {
 		return nil
 	}
-	if owned, err := r.ownsGatewayClaim(ctx, aitenant, gatewayRef); err != nil || !owned {
+	resource := "AuthPolicy " + authPolicyName
+	ok, err := r.canCleanUpGateway(ctx, aitenant, gatewayRef, resource)
+	if ok && defaultGateway && aitenant.Name != tenantreconcile.DefaultAITenantName {
+		// The default tenant uses this policy even while another tenant holds the claim.
+		ok, err = r.isLastTenantOnGateway(ctx, aitenant, gatewayRef, resource)
+	}
+	if err != nil || !ok {
 		return err
 	}
 	version := authPolicy.GetResourceVersion()
-	if err := r.Delete(ctx, authPolicy, client.Preconditions{ResourceVersion: &version}); client.IgnoreNotFound(err) != nil {
+	if err := r.Delete(ctx, authPolicy, client.Preconditions{ResourceVersion: &version}); err != nil {
+		if isNotFoundError(err) {
+			return nil
+		}
 		return fmt.Errorf("delete tenant gateway AuthPolicy %s/%s: %w", authPolicy.GetNamespace(), authPolicy.GetName(), err)
 	}
+	oteljson.FromContext(ctx).Info("deleted the AuthPolicy of the gateway",
+		"authPolicy", authPolicyName, "gateway", gatewayRef.Name, "gatewayNamespace", gatewayRef.Namespace)
 	return nil
 }
 
@@ -1884,27 +1911,71 @@ func isClaimOwnedByAITenant(claim *corev1.ConfigMap, tenant *maasv1alpha1.AITena
 	return tenantreconcile.GatewayClaimOwnedBy(claim, tenant)
 }
 
-// Status records the requested Gateway even when the claim failed. Check the
-// live claim after reading the target so a handoff cannot authorize a write
-// against a newer owner's version of the target.
-func (r *AITenantReconciler) ownsGatewayClaim(ctx context.Context, aitenant *maasv1alpha1.AITenant, ref maasv1alpha1.TenantGatewayRef) (bool, error) {
+// canCleanUpGateway reports whether the deleted tenant may remove a resource that
+// belongs to the holder of the Gateway, and logs what it keeps. Status records the
+// requested Gateway even when the claim failed. Check the live claim after reading
+// the target so a handoff cannot authorize a write against a newer owner's version
+// of the target.
+//
+// The claim is already gone when the AITenant is deleted in the foreground or
+// together with its namespace: the garbage collector does not wait for the
+// AITenant finalizer. Then the last tenant that names the Gateway cleans up.
+// Until then the resource stays for the tenant that takes over the Gateway.
+func (r *AITenantReconciler) canCleanUpGateway(ctx context.Context, aitenant *maasv1alpha1.AITenant, ref maasv1alpha1.TenantGatewayRef, resource string) (bool, error) {
 	key := client.ObjectKey{Namespace: r.aitenantNamespace(), Name: gatewayClaimName(ref)}
 	var claim corev1.ConfigMap
-	if err := r.get(ctx, key, &claim); err != nil {
-		if isNotFoundError(err) {
-			return false, nil
+	err := r.get(ctx, key, &claim)
+	if err == nil {
+		owned := claimsGateway(&claim, aitenant, ref)
+		if !owned {
+			oteljson.FromContext(ctx).Info("keeping a resource of a gateway that this AITenant does not hold",
+				"resource", resource, "gateway", ref.Name, "gatewayNamespace", ref.Namespace,
+				"claim", key.Name, "claimedBy", claim.Annotations[aitenantNameAnnotation])
 		}
+		return owned, nil
+	}
+	if !isNotFoundError(err) {
 		return false, fmt.Errorf("get gateway claim %s during AITenant deletion: %w", key, err)
 	}
-	if !isClaimOwnedByAITenant(&claim, aitenant) {
-		return false, nil
+	return r.isLastTenantOnGateway(ctx, aitenant, ref, resource)
+}
+
+func claimsGateway(claim *corev1.ConfigMap, aitenant *maasv1alpha1.AITenant, ref maasv1alpha1.TenantGatewayRef) bool {
+	if !isClaimOwnedByAITenant(claim, aitenant) {
+		return false
 	}
 	// Keep the annotation-only fallback for legacy claims, never for a
 	// controller-owned claim with missing Gateway data.
 	if len(claim.Data) == 0 {
-		return metav1.GetControllerOf(&claim) == nil && claim.Labels["maas.opendatahub.io/gateway-claim"] == "true", nil
+		return metav1.GetControllerOf(claim) == nil && claim.Labels["maas.opendatahub.io/gateway-claim"] == "true"
 	}
-	return claim.Data["gatewayName"] == ref.Name && claim.Data["gatewayNamespace"] == ref.Namespace, nil
+	return claim.Data["gatewayName"] == ref.Name && claim.Data["gatewayNamespace"] == ref.Namespace
+}
+
+// isLastTenantOnGateway reports whether no other AITenant names the Gateway in its
+// spec or status, and logs what it keeps for one that does. A cached list could
+// miss one. Deleted tenants count until their own cleanup is done, so the last of
+// them finds no other.
+func (r *AITenantReconciler) isLastTenantOnGateway(ctx context.Context, aitenant *maasv1alpha1.AITenant, ref maasv1alpha1.TenantGatewayRef, resource string) (bool, error) {
+	var tenants maasv1alpha1.AITenantList
+	if err := cmp.Or[client.Reader](r.APIReader, r.Client).List(ctx, &tenants, client.InNamespace(r.aitenantNamespace())); err != nil {
+		return false, fmt.Errorf("list AITenants on gateway %s/%s during AITenant deletion: %w", ref.Namespace, ref.Name, err)
+	}
+	for i := range tenants.Items {
+		other := &tenants.Items[i]
+		if other.Name == aitenant.Name && other.UID == aitenant.UID {
+			continue
+		}
+		if !other.DeletionTimestamp.IsZero() && !controllerutil.ContainsFinalizer(other, aitenantFinalizer) {
+			continue
+		}
+		if r.gatewayRefFor(other) == ref || other.Status.GatewayRef == ref {
+			oteljson.FromContext(ctx).Info("keeping a resource of a gateway that another AITenant names",
+				"resource", resource, "gateway", ref.Name, "gatewayNamespace", ref.Namespace, "otherTenant", other.Name)
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // ensureGatewayClaim reports ownership separately from the outcome of cleanup.
