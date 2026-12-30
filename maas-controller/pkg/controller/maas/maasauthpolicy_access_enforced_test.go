@@ -145,7 +145,7 @@ func getGatewayPolicy(ctx context.Context, c client.Client, key client.ObjectKey
 // TestMaaSAuthPolicyReconciler_GatewayPolicyEvents changes the gateway AuthPolicies of two
 // tenants and expects the watches SetupWithManager registers to bring each change to every
 // MaaSAuthPolicy of the tenant, whether the AuthPolicy CRD is there at start or appears later.
-func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
+func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) { //nolint:tparallel // The idle check needs the other test tables to stay paused.
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS is not set; run through make test")
 	}
@@ -205,6 +205,7 @@ func TestMaaSAuthPolicyReconciler_GatewayPolicyEvents(t *testing.T) {
 			name = "AuthPolicy CRD at start"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			g := NewWithT(t)
 			ctx := t.Context()
 
@@ -502,7 +503,9 @@ func startAccessManager(t *testing.T, authPolicyCRDAtStart bool, clock *clocktes
 	utilruntime.Must(maasv1alpha1.AddToScheme(testScheme))
 
 	env := &envtest.Environment{
-		Scheme: testScheme,
+		// The parallel scenarios install different CRDs and use the same object names.
+		UseExistingCluster: new(false),
+		Scheme:             testScheme,
 		CRDInstallOptions: envtest.CRDInstallOptions{
 			Scheme: testScheme,
 			Paths:  []string{filepath.Join("..", "..", "..", "..", "deployment", "base", "maas-controller", "crd", "bases")},
