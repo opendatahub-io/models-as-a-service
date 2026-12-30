@@ -51,6 +51,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -143,6 +144,7 @@ type AITenantReconciler struct {
 // +kubebuilder:rbac:groups=maas.opendatahub.io,resources=maastenantconfigs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=maas.opendatahub.io,resources=tenants,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles,verbs=get;list;watch;create;update;patch;delete
@@ -404,7 +406,25 @@ func (r *AITenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.enqueueAITenantForGateway),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
+		Watches(
+			&gatewayapiv1.HTTPRoute{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueAITenantForMaaSAPIRoute),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
+		).
+		Watches(
+			&corev1.ConfigMap{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueAITenantsForReleasedClaim),
+			builder.WithPredicates(deletedOnly()),
+		).
 		Complete(r)
+}
+
+func deletedOnly() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
 
 // enqueueAITenantForTenantConfig maps MaasTenantConfig events back to the
@@ -873,6 +893,38 @@ func releaseGatewayLabelsExcept(ns *corev1.Namespace, keep string) ([]string, er
 // reference them. This ensures that changes to a Gateway's allowedRoutes
 // selector are reflected on the infrastructure and tenant namespace labels.
 func (r *AITenantReconciler) enqueueAITenantForGateway(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.requestsForGateway(ctx, maasv1alpha1.TenantGatewayRef{Namespace: obj.GetNamespace(), Name: obj.GetName()})
+}
+
+// enqueueAITenantsForReleasedClaim maps a deleted Gateway claim to the AITenants that
+// wait for the Gateway.
+func (r *AITenantReconciler) enqueueAITenantsForReleasedClaim(ctx context.Context, obj client.Object) []reconcile.Request {
+	claim, ok := obj.(*corev1.ConfigMap)
+	if !ok || claim.Namespace != r.aitenantNamespace() {
+		return nil
+	}
+	gatewayRef, ok := claimedGateway(claim)
+	if !ok {
+		return nil
+	}
+	return r.requestsForGateway(ctx, gatewayRef)
+}
+
+// enqueueAITenantForMaaSAPIRoute maps the maas-api HTTPRoute of a tenant to its AITenant,
+// which may still hold a claim on the Gateway that the route has left. It goes by the name,
+// because nothing restores the labels of a route that opted out of reconciliation.
+func (r *AITenantReconciler) enqueueAITenantForMaaSAPIRoute(_ context.Context, obj client.Object) []reconcile.Request {
+	name, ok := strings.CutPrefix(obj.GetName(), tenantreconcile.MaaSAPIRouteName("")+"-")
+	if !ok {
+		name = tenantreconcile.DefaultAITenantName
+	}
+	if client.ObjectKeyFromObject(obj) != r.maasAPIRouteKey(name) {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: r.aitenantNamespace(), Name: name}}}
+}
+
+func (r *AITenantReconciler) requestsForGateway(ctx context.Context, gatewayRef maasv1alpha1.TenantGatewayRef) []reconcile.Request {
 	var list maasv1alpha1.AITenantList
 	if err := r.APIReader.List(ctx, &list, client.InNamespace(r.aitenantNamespace())); err != nil {
 		oteljson.FromContext(ctx).Error(err, "failed to list AITenants for gateway mapper")
@@ -881,8 +933,7 @@ func (r *AITenantReconciler) enqueueAITenantForGateway(ctx context.Context, obj 
 
 	var requests []reconcile.Request
 	for i := range list.Items {
-		ref := r.gatewayRefFor(&list.Items[i])
-		if ref.Name == obj.GetName() && ref.Namespace == obj.GetNamespace() {
+		if r.gatewayRefFor(&list.Items[i]) == gatewayRef {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: types.NamespacedName{
 					Name:      list.Items[i].Name,
@@ -1259,6 +1310,10 @@ func (r *AITenantReconciler) reconcileAITenantDelete(ctx context.Context, aitena
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
+	if err := r.deleteMaaSAPIRoute(ctx, aitenant); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if err := r.deleteAITenantScopedChildren(ctx, aitenant); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1330,6 +1385,9 @@ func (r *AITenantReconciler) forceRemoveAITenantFinalizer(ctx context.Context, a
 	if _, err := r.deleteTenantConfig(ctx, aitenant); err != nil {
 		log.Error(err, "best-effort deleteTenantConfig failed during forced finalizer removal")
 	}
+	if err := r.deleteMaaSAPIRoute(ctx, aitenant); err != nil {
+		log.Error(err, "best-effort deleteMaaSAPIRoute failed during forced finalizer removal")
+	}
 	if err := r.deleteAITenantScopedChildren(ctx, aitenant); err != nil {
 		log.Error(err, "best-effort deleteAITenantScopedChildren failed during forced finalizer removal")
 	}
@@ -1360,6 +1418,34 @@ func (r *AITenantReconciler) forceRemoveAITenantFinalizer(ctx context.Context, a
 		log.Error(err, "best-effort deleteTenantAPIKeyRevocationJob failed during forced finalizer removal")
 	}
 	return ctrl.Result{}, nil
+}
+
+// deleteMaaSAPIRoute deletes the route before the claims are released. TenantReconciler does it
+// at the end of its own cleanup, which can be stuck, or skipped when MaasTenantConfig is gone
+// without it. A finalizer can keep the route on the Gateway after that. The deletion of the
+// tenant doesn't wait for it.
+func (r *AITenantReconciler) deleteMaaSAPIRoute(ctx context.Context, aitenant *maasv1alpha1.AITenant) error {
+	if aitenant.Namespace != r.aitenantNamespace() {
+		// The name of the route doesn't tell a misplaced AITenant from the tenant that owns it.
+		return nil
+	}
+	key := r.maasAPIRouteKey(aitenant.Name)
+	route := &gatewayapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+	if err := r.Delete(ctx, route); err != nil {
+		if isNotFoundError(err) {
+			return nil
+		}
+		return fmt.Errorf("delete HTTPRoute %s: %w", key, err)
+	}
+	if err := r.get(ctx, key, route); err != nil {
+		if isNotFoundError(err) {
+			return nil
+		}
+		return fmt.Errorf("get HTTPRoute %s after its deletion: %w", key, err)
+	}
+	oteljson.FromContext(ctx).Info("the maas-api HTTPRoute is still on its gateway while the claims of the AITenant are released",
+		"httpRoute", key, "finalizers", route.Finalizers)
+	return nil
 }
 
 func (r *AITenantReconciler) deleteTenantConfig(ctx context.Context, aitenant *maasv1alpha1.AITenant) (bool, error) {
@@ -1987,8 +2073,12 @@ func (r *AITenantReconciler) ensureGatewayClaim(ctx context.Context, tenant *maa
 		setGatewayClaimed(tenant, metav1.ConditionUnknown, string(maasv1alpha1.ReasonGetFailed),
 			fmt.Sprintf("cannot verify the holder of the claim on gateway %s/%s", ref.Namespace, ref.Name))
 	case holder != tenant.Name:
-		setGatewayClaimed(tenant, metav1.ConditionFalse, reasonClaimedByAnotherTenant,
-			fmt.Sprintf("gateway %s/%s is already claimed by AITenant %s/%s", ref.Namespace, ref.Name, tenant.Namespace, holder))
+		message := fmt.Sprintf("gateway %s/%s is already claimed by AITenant %s/%s", ref.Namespace, ref.Name, tenant.Namespace, holder)
+		if r.waitsForRouteOf(ctx, client.ObjectKey{Namespace: tenant.Namespace, Name: holder}, ref) {
+			message += fmt.Sprintf(" and becomes free once HTTPRoute %s has left it", r.maasAPIRouteKey(holder))
+			err = errors.New(message)
+		}
+		setGatewayClaimed(tenant, metav1.ConditionFalse, reasonClaimedByAnotherTenant, message)
 	default:
 		setGatewayClaimed(tenant, metav1.ConditionTrue, "Claimed", "this AITenant holds the claim on the gateway in status.gatewayRef")
 	}
@@ -2148,9 +2238,50 @@ func (r *AITenantReconciler) deleteGatewayClaim(ctx context.Context, aitenant *m
 	return nil
 }
 
+// waitsForRouteOf reports whether the holder of the claim has asked for another Gateway while
+// its maas-api route is still on this one. It only explains why the claim is still there, so
+// a failed read is logged.
+func (r *AITenantReconciler) waitsForRouteOf(ctx context.Context, holder client.ObjectKey, ref maasv1alpha1.TenantGatewayRef) bool {
+	var aitenant maasv1alpha1.AITenant
+	if err := r.get(ctx, holder, &aitenant); err != nil {
+		oteljson.FromContext(ctx).Error(err, "failed to read the holder of a gateway claim", "holder", holder, "gateway", ref.Name)
+		return false
+	}
+	if r.gatewayRefFor(&aitenant) == ref {
+		return false
+	}
+	attached, err := r.maasAPIRouteOn(ctx, holder.Name, ref)
+	if err != nil {
+		oteljson.FromContext(ctx).Error(err, "failed to read the maas-api route of the holder of a gateway claim", "holder", holder, "gateway", ref.Name)
+	}
+	return attached
+}
+
+func (r *AITenantReconciler) maasAPIRouteKey(aitenantName string) client.ObjectKey {
+	return client.ObjectKey{Namespace: r.AppNamespace, Name: tenantreconcile.MaaSAPIRouteName(maasAPITenantID(aitenantName))}
+}
+
+// maasAPIRouteOn reads the live route, because a claim released too early can't be taken back.
+func (r *AITenantReconciler) maasAPIRouteOn(ctx context.Context, aitenantName string, ref maasv1alpha1.TenantGatewayRef) (bool, error) {
+	route := r.maasAPIRouteKey(aitenantName)
+	err := validateHTTPRouteReferencesGateway(ctx, cmp.Or[client.Reader](r.APIReader, r.Client), route.Name, route.Namespace, ref)
+	if errors.Is(err, ErrHTTPRouteNotOnTenantGateway) || apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// claimedGateway returns false for a record that does not name the Gateway it is about.
+func claimedGateway(claim *corev1.ConfigMap) (maasv1alpha1.TenantGatewayRef, bool) {
+	ref := maasv1alpha1.TenantGatewayRef{Namespace: claim.Data["gatewayNamespace"], Name: claim.Data["gatewayName"]}
+	return ref, ref.Namespace != "" && ref.Name != "" && claim.Name == gatewayClaimName(ref)
+}
+
 // cleanupStaleClaims removes gateway claim ConfigMaps left over from a previous
 // gateway reference. When an AITenant retargets to a different gateway, the old
 // claim must be removed so the gateway becomes available for other tenants.
+// It stays while the tenant's maas-api route is attached there: TenantReconciler
+// moves the route later, or not at all while the tenant is blocked or Unmanaged.
 func (r *AITenantReconciler) cleanupStaleClaims(ctx context.Context, aitenant *maasv1alpha1.AITenant, currentRef maasv1alpha1.TenantGatewayRef) error {
 	claimNamespace := r.aitenantNamespace()
 	var claimList corev1.ConfigMapList
@@ -2161,6 +2292,7 @@ func (r *AITenantReconciler) cleanupStaleClaims(ctx context.Context, aitenant *m
 		return fmt.Errorf("list gateway claims in %s: %w", claimNamespace, err)
 	}
 	currentClaimName := gatewayClaimName(currentRef)
+	var kept []string
 	for i := range claimList.Items {
 		cm := &claimList.Items[i]
 		if cm.Name == currentClaimName {
@@ -2169,9 +2301,25 @@ func (r *AITenantReconciler) cleanupStaleClaims(ctx context.Context, aitenant *m
 		if !isClaimOwnedByAITenant(cm, aitenant) {
 			continue // Belongs to a different AITenant.
 		}
+		if ref, ok := claimedGateway(cm); ok {
+			attached, err := r.maasAPIRouteOn(ctx, aitenant.Name, ref)
+			if err != nil {
+				return fmt.Errorf("check whether gateway claim %s/%s can be released: %w", claimNamespace, cm.Name, err)
+			}
+			if attached {
+				kept = append(kept, ref.Namespace+"/"+ref.Name)
+				continue
+			}
+		}
 		if err := r.Delete(ctx, cm, client.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 			return fmt.Errorf("delete stale gateway claim %s/%s: %w", claimNamespace, cm.Name, err)
 		}
+	}
+	if len(kept) > 0 {
+		slices.Sort(kept) // The cache lists claims in no fixed order.
+		setGatewayClaimed(aitenant, metav1.ConditionTrue, "Claimed", fmt.Sprintf(
+			"this AITenant holds the claim on the gateway in status.gatewayRef, and keeps gateway %s until HTTPRoute %s has left it",
+			strings.Join(kept, " and "), r.maasAPIRouteKey(aitenant.Name)))
 	}
 	return nil
 }

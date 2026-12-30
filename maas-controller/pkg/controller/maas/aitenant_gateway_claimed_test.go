@@ -1,6 +1,7 @@
 package maas
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -102,6 +104,199 @@ func TestAITenantReconcile_StaleClaimChanged(t *testing.T) {
 	_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(apierrors.IsNotFound(base.Get(t.Context(), staleKey, stale))).To(BeTrue())
+}
+
+func TestEnsureGatewayClaim_PreviousGateway(t *testing.T) {
+	const previous, next = "old-gw", "team-gw"
+	routeOn := func(name string, gateways ...string) *gatewayapiv1.HTTPRoute {
+		route := newHTTPRouteWithGateway(name, "opendatahub", gateways[0], claimTestGatewayNamespace)
+		for _, gateway := range gateways[1:] {
+			route.Spec.ParentRefs = append(route.Spec.ParentRefs, newHTTPRouteWithGateway(name, "opendatahub", gateway, claimTestGatewayNamespace).Spec.ParentRefs...)
+		}
+		return route
+	}
+	inOwnNamespace := routeOn("maas-api-route-team-a", previous)
+	inOwnNamespace.Spec.ParentRefs[0].Namespace = nil
+	incomplete := claimRecord("team-a", previous)
+	incomplete.Data = nil
+
+	for _, tt := range []struct {
+		name   string
+		tenant string
+		claim  *corev1.ConfigMap
+		route  *gatewayapiv1.HTTPRoute
+		kept   bool
+	}{
+		{name: "route on the previous Gateway", route: routeOn("maas-api-route-team-a", previous), kept: true},
+		{name: "route on both Gateways", route: routeOn("maas-api-route-team-a", next, previous), kept: true},
+		{name: "route of the default tenant", tenant: tenantreconcile.DefaultAITenantName, route: routeOn("maas-api-route", previous), kept: true},
+		{name: "route on the new Gateway", route: routeOn("maas-api-route-team-a", next)},
+		{name: "route of another tenant", route: routeOn("maas-api-route-team-b", previous)},
+		{name: "route on a Gateway of the same name in another namespace", route: inOwnNamespace},
+		{name: "claim that doesn't name its Gateway", claim: incomplete, route: routeOn("maas-api-route-team-a", previous)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			tenant := claimTestTenant(cmp.Or(tt.tenant, "team-a"), next)
+			claim := cmp.Or(tt.claim, claimRecord(tenant.Name, previous))
+			r := claimTestReconciler(t, tenant, claim, tt.route)
+
+			g.Expect(r.ensureGatewayClaim(t.Context(), tenant, r.gatewayRefFor(tenant))).To(Succeed())
+
+			condition := apimeta.FindStatusCondition(tenant.Status.Conditions, maasv1alpha1.AITenantConditionGatewayClaimed)
+			g.Expect(condition).To(And(HaveField("Status", metav1.ConditionTrue), HaveField("Reason", "Claimed")))
+			err := r.Get(t.Context(), client.ObjectKeyFromObject(claim), &corev1.ConfigMap{})
+			if tt.kept {
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(condition.Message).To(HaveSuffix("keeps gateway openshift-ingress/old-gw until HTTPRoute opendatahub/" + tt.route.Name + " has left it"))
+			} else {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "got %v", err)
+				g.Expect(condition.Message).NotTo(ContainSubstring("keeps gateway"))
+			}
+		})
+	}
+}
+
+func TestEnsureGatewayClaim_SeveralPreviousGateways(t *testing.T) {
+	g := NewWithT(t)
+	tenant := claimTestTenant("team-a", "team-gw")
+	route := newHTTPRouteWithGateway("maas-api-route-team-a", "opendatahub", "gw-b", claimTestGatewayNamespace)
+	route.Spec.ParentRefs = append(route.Spec.ParentRefs, newHTTPRouteWithGateway("", "", "gw-a", claimTestGatewayNamespace).Spec.ParentRefs...)
+	r := claimTestReconciler(t, tenant, claimRecord("team-a", "gw-a"), claimRecord("team-a", "gw-b"), claimRecord("team-a", "gw-c"), route)
+
+	g.Expect(r.ensureGatewayClaim(t.Context(), tenant, r.gatewayRefFor(tenant))).To(Succeed())
+
+	g.Expect(apimeta.FindStatusCondition(tenant.Status.Conditions, maasv1alpha1.AITenantConditionGatewayClaimed)).To(
+		HaveField("Message", ContainSubstring("keeps gateway openshift-ingress/gw-a and openshift-ingress/gw-b until")))
+}
+
+func TestEnsureGatewayClaim_PreviousGatewayRouteUnreadable(t *testing.T) {
+	g := NewWithT(t)
+	tenant, claim := claimTestTenant("team-a", "team-gw"), claimRecord("team-a", "old-gw")
+	r := claimTestReconciler(t, tenant, claim)
+	stored, ok := r.Client.(client.WithWatch)
+	g.Expect(ok).To(BeTrue())
+	errRead := errors.New("api server unavailable")
+	r.APIReader = interceptor.NewClient(stored, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*gatewayapiv1.HTTPRoute); ok {
+			return errRead
+		}
+		return cl.Get(ctx, key, obj, opts...)
+	}})
+
+	g.Expect(r.ensureGatewayClaim(t.Context(), tenant, r.gatewayRefFor(tenant))).To(MatchError(errRead))
+
+	g.Expect(stored.Get(t.Context(), client.ObjectKeyFromObject(claim), claim)).To(Succeed())
+}
+
+func TestEnsureGatewayClaim_WaitsForHolder(t *testing.T) {
+	const gateway = "team-gw"
+	const claimed = "gateway openshift-ingress/team-gw is already claimed by AITenant ai-tenants/team-b"
+	errRead := errors.New("api server unavailable")
+	for _, tt := range []struct {
+		name      string
+		holder    string
+		route     *gatewayapiv1.HTTPRoute
+		routeErr  error
+		wantRoute bool
+	}{
+		{name: "holder moves, its route is still here", holder: "other-gw", route: newHTTPRouteWithGateway("maas-api-route-team-b", "opendatahub", gateway, claimTestGatewayNamespace), wantRoute: true},
+		{name: "holder moves, its route is on another Gateway", holder: "other-gw", route: newHTTPRouteWithGateway("maas-api-route-team-b", "opendatahub", "other-gw", claimTestGatewayNamespace)},
+		{name: "holder moves without a route", holder: "missing-gw"},
+		{name: "holder moves, its route can't be read", holder: "other-gw", routeErr: errRead},
+		{name: "holder stays", holder: gateway, route: newHTTPRouteWithGateway("maas-api-route-team-b", "opendatahub", gateway, claimTestGatewayNamespace)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			tenant := claimTestTenant("team-a", gateway)
+			objects := []client.Object{tenant, claimTestTenant("team-b", tt.holder), claimRecord("team-b", gateway)}
+			if tt.route != nil {
+				objects = append(objects, tt.route)
+			}
+			r := claimTestReconciler(t, objects...)
+			stored, ok := r.Client.(client.WithWatch)
+			g.Expect(ok).To(BeTrue())
+			r.APIReader = interceptor.NewClient(stored, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*gatewayapiv1.HTTPRoute); ok && tt.routeErr != nil {
+					return tt.routeErr
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			}})
+
+			err := r.ensureGatewayClaim(t.Context(), tenant, r.gatewayRefFor(tenant))
+
+			condition := apimeta.FindStatusCondition(tenant.Status.Conditions, maasv1alpha1.AITenantConditionGatewayClaimed)
+			g.Expect(condition).To(And(HaveField("Status", metav1.ConditionFalse), HaveField("Reason", reasonClaimedByAnotherTenant)))
+			if tt.wantRoute {
+				g.Expect(condition.Message).To(Equal(claimed + " and becomes free once HTTPRoute opendatahub/maas-api-route-team-b has left it"))
+				g.Expect(err).To(MatchError(condition.Message))
+			} else {
+				g.Expect(condition.Message).To(Equal(claimed))
+				g.Expect(err).To(MatchError(claimed + "; each AITenant requires a dedicated Gateway for isolation"))
+			}
+		})
+	}
+}
+
+func TestAITenantForMaaSAPIRoute(t *testing.T) {
+	r := claimTestReconciler(t)
+	for _, tt := range []struct {
+		name, namespace, route string
+		labels                 map[string]string
+		want                   string
+	}{
+		{name: "route of a tenant", namespace: "opendatahub", route: "maas-api-route-team-a", want: "team-a"},
+		{name: "route of the default tenant", namespace: "opendatahub", route: "maas-api-route", want: tenantreconcile.DefaultAITenantName},
+		{name: "wrong label", namespace: "opendatahub", route: "maas-api-route-team-a", labels: map[string]string{tenantreconcile.LabelTenantName: "team-b"}, want: "team-a"},
+		{name: "name that no tenant uses", namespace: "opendatahub", route: "maas-api-route-" + tenantreconcile.DefaultAITenantName},
+		{name: "same name in another namespace", namespace: "llm", route: "maas-api-route-team-a"},
+		{name: "model route of a tenant", namespace: "opendatahub", route: "model", labels: map[string]string{tenantreconcile.LabelTenantName: "team-a"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			route := newHTTPRouteWithGateway(tt.route, tt.namespace, "team-gw", claimTestGatewayNamespace)
+			route.Labels = tt.labels
+			var want []reconcile.Request
+			if tt.want != "" {
+				want = []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: tenantreconcile.DefaultAITenantNamespace, Name: tt.want}}}
+			}
+			NewWithT(t).Expect(r.enqueueAITenantForMaaSAPIRoute(t.Context(), route)).To(Equal(want))
+		})
+	}
+}
+
+func TestAITenantsForReleasedClaim(t *testing.T) {
+	r := claimTestReconciler(t, claimTestTenant("team-a", "team-gw"), claimTestTenant("team-b", "team-gw"), claimTestTenant("team-c", "other-gw"))
+	elsewhere, incomplete, foreign := claimRecord("team-a", "team-gw"), claimRecord("team-a", "team-gw"), claimRecord("team-a", "team-gw")
+	elsewhere.Namespace = "opendatahub"
+	incomplete.Data = nil
+	foreign.Name = "settings"
+	request := func(name string) reconcile.Request {
+		return reconcile.Request{NamespacedName: types.NamespacedName{Namespace: tenantreconcile.DefaultAITenantNamespace, Name: name}}
+	}
+	for _, tt := range []struct {
+		name  string
+		claim *corev1.ConfigMap
+		want  []reconcile.Request
+	}{
+		{name: "claim on a Gateway that two tenants ask for", claim: claimRecord("team-c", "team-gw"), want: []reconcile.Request{request("team-a"), request("team-b")}},
+		{name: "claim on a Gateway that nobody asks for", claim: claimRecord("team-a", "free-gw")},
+		{name: "claim in another namespace", claim: elsewhere},
+		{name: "claim that doesn't name its Gateway", claim: incomplete},
+		{name: "ConfigMap that isn't a claim", claim: foreign},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			NewWithT(t).Expect(r.enqueueAITenantsForReleasedClaim(t.Context(), tt.claim)).To(ConsistOf(tt.want))
+		})
+	}
+}
+
+func TestDeletedOnly(t *testing.T) {
+	g := NewWithT(t)
+	claim := claimRecord("team-a", "team-gw")
+	g.Expect(deletedOnly().Delete(event.DeleteEvent{Object: claim})).To(BeTrue())
+	g.Expect(deletedOnly().Create(event.CreateEvent{Object: claim})).To(BeFalse())
+	g.Expect(deletedOnly().Update(event.UpdateEvent{ObjectOld: claim, ObjectNew: claim})).To(BeFalse())
+	g.Expect(deletedOnly().Generic(event.GenericEvent{Object: claim})).To(BeFalse())
 }
 
 func TestDeleteGatewayClaim_Changed(t *testing.T) {
@@ -565,6 +760,7 @@ func TestAITenantReconcile_GatewayClaimedAfterMoveEnvtest(t *testing.T) {
 		CRDDirectoryPaths: []string{
 			filepath.Join(pkgtest.ProjectRoot(), "deployment", "base", "maas-controller", "crd", "bases"),
 			filepath.Join(pkgtest.ModuleDir(ctx, "sigs.k8s.io/gateway-api"), "config", "crd", "standard", "gateway.networking.k8s.io_gateways.yaml"),
+			filepath.Join(pkgtest.ModuleDir(ctx, "sigs.k8s.io/gateway-api"), "config", "crd", "standard", "gateway.networking.k8s.io_httproutes.yaml"),
 		},
 	}
 	t.Cleanup(func() { g.Expect(env.Stop()).To(Succeed()) })
