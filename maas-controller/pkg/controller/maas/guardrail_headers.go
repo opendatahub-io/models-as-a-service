@@ -18,14 +18,17 @@ package maas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/aigateway/v1alpha1"
 	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/pkg/guardrail"
 	maasguardrail "github.com/opendatahub-io/models-as-a-service/maas-common/pkg/guardrail"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -82,7 +85,9 @@ func guardrailResolutionStateFor(policy *aigatewayv1alpha1.AIGuardrail) guardrai
 
 // guardrailHeaders returns every check that may be selected for a tenant.
 // It uses the same composition path as subscription selection so a rendered
-// AuthPolicy cannot advertise checks that maas-api would reject.
+// AuthPolicy cannot advertise checks that maas-api would reject. The checks
+// that resolve are returned together with the error for those that don't. The
+// result is nil on an error when the tenant itself can't be read.
 func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantNamespace string) ([]guardrailHeader, error) {
 	tenantConfig := &maasv1alpha1.MaasTenantConfig{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: tenantNamespace, Name: maasv1alpha1.MaasTenantConfigInstanceName}, tenantConfig); err != nil {
@@ -115,6 +120,7 @@ func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantN
 
 	resolver := aiguardrail.NewAttachmentResolver(&clientPolicyReader{client: r.Client})
 	headers := map[string]guardrailHeader{}
+	var unresolved []error
 	for i := range subscriptions.Items {
 		subscription := &subscriptions.Items[i]
 		for _, entry := range subscription.Spec.ModelRefs {
@@ -145,7 +151,8 @@ func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantN
 				model.Name,
 			)
 			if err != nil {
-				return nil, fmt.Errorf("compose guardrails for subscription %s/%s and model %s/%s: %w", subscription.Namespace, subscription.Name, model.Namespace, model.Name, err)
+				unresolved = append(unresolved, fmt.Errorf("compose guardrails for subscription %s/%s and model %s/%s: %w", subscription.Namespace, subscription.Name, model.Namespace, model.Name, err))
+				continue
 			}
 
 			for _, selected := range plan.Checks {
@@ -163,7 +170,36 @@ func (r *MaaSAuthPolicyReconciler) guardrailHeaders(ctx context.Context, tenantN
 		result = append(result, header)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
-	return result, nil
+	if len(unresolved) == 0 {
+		return result, nil
+	}
+	return result, unresolvedGuardrailsError(unresolved)
+}
+
+// unresolvedGuardrailsError prints only a few of its errors, because the text ends up in a status
+// condition of limited size. All of them can be matched.
+type unresolvedGuardrailsError []error
+
+func (u unresolvedGuardrailsError) Error() string {
+	const shown = 5
+	messages := make([]string, 0, len(u))
+	for _, err := range u {
+		messages = append(messages, err.Error())
+	}
+	sort.Strings(messages)
+	if len(messages) > shown {
+		messages = append(messages[:shown], fmt.Sprintf("and %d more", len(u)-shown))
+	}
+	return strings.Join(messages, "\n")
+}
+
+func (u unresolvedGuardrailsError) Unwrap() []error { return u }
+
+// guardrailStateUnknown reports whether err says nothing about the guardrail itself: a failed
+// read, or an edit that ai-gateway-controller has not checked yet.
+func guardrailStateUnknown(err error) bool {
+	return errors.Is(err, aiguardrail.ErrReadFailure) || errors.Is(err, aiguardrail.ErrStaleGeneration) ||
+		errors.Is(err, maasguardrail.ErrPolicySnapshotConflict)
 }
 
 func (r *MaaSAuthPolicyReconciler) isDefaultTenantNamespace(namespace string) bool {
@@ -238,7 +274,8 @@ type clientPolicyReader struct {
 func (r *clientPolicyReader) GetPolicy(ctx context.Context, namespace, name string) (*aiguardrail.Policy, error) {
 	policy := &aigatewayv1alpha1.AIGuardrail{}
 	if err := r.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, policy); err != nil {
-		if apierrors.IsNotFound(err) {
+		// Without the CRD there is no guardrail either, and that doesn't change on a retry.
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
 			return nil, fmt.Errorf("policy %s/%s: %w", namespace, name, aiguardrail.ErrPolicyNotFound)
 		}
 		return nil, fmt.Errorf("policy %s/%s: %w: %w", namespace, name, aiguardrail.ErrReadFailure, err)

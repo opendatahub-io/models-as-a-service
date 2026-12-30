@@ -18,6 +18,9 @@ package maas
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -157,7 +160,7 @@ func TestGuardrailHeaders_DeduplicatesChecksAcrossSelectionScopes(t *testing.T) 
 	}
 }
 
-func TestGuardrailHeaders_ReturnsNoPartialResultOnResolutionFailure(t *testing.T) {
+func TestGuardrailHeaders_ReturnsResolvedChecksWithResolutionFailure(t *testing.T) {
 	const tenantNamespace = "tenant-a"
 	const modelNamespace = "models"
 	objects := []runtime.Object{
@@ -195,11 +198,37 @@ func TestGuardrailHeaders_ReturnsNoPartialResultOnResolutionFailure(t *testing.T
 	}
 
 	headers, err := newGuardrailHeaderTestReconciler(t, objects...).guardrailHeaders(context.Background(), tenantNamespace)
-	if err == nil {
-		t.Fatal("guardrailHeaders() error = nil, want resolution failure")
+	if !errors.Is(err, aiguardrail.ErrPolicyNotFound) {
+		t.Fatalf("guardrailHeaders() error = %v, want %v", err, aiguardrail.ErrPolicyNotFound)
 	}
-	if headers != nil {
-		t.Fatalf("guardrailHeaders() returned partial headers %#v", headers)
+	if want := aiguardrail.CheckID(modelNamespace, "valid-policy", "pii"); len(headers) != 1 || headers[0].ID != want {
+		t.Fatalf("guardrailHeaders() = %#v, want only the check of valid-policy", headers)
+	}
+}
+
+// The text ends up in a status condition, and subscriptions are listed in no particular order.
+func TestUnresolvedGuardrailsErrorIsShortAndStable(t *testing.T) {
+	// given 200 failures, one of which says nothing about its guardrail
+	failures := make([]error, 0, 200)
+	for i := range 199 {
+		failures = append(failures, fmt.Errorf("subscription %03d: %w", i, aiguardrail.ErrPolicyNotFound))
+	}
+	failures = append(failures, fmt.Errorf("subscription 199: %w", aiguardrail.ErrReadFailure))
+	reversed := slices.Clone(failures)
+	slices.Reverse(reversed)
+
+	// when
+	err, other := unresolvedGuardrailsError(failures), unresolvedGuardrailsError(reversed)
+
+	// then
+	if err.Error() != other.Error() {
+		t.Errorf("the text depends on the order:\n%s\n%s", err, other)
+	}
+	if !strings.HasPrefix(err.Error(), "subscription 000") || !strings.HasSuffix(err.Error(), "and 195 more") {
+		t.Errorf("Error() = %q, want the first 5 failures and the number of the others", err)
+	}
+	if !guardrailStateUnknown(err) {
+		t.Error("guardrailStateUnknown() = false for a failure that isn't printed")
 	}
 }
 
@@ -524,6 +553,11 @@ func TestMapObjectNamespaceToMaaSAuthPolicies_UsesObjectNamespace(t *testing.T) 
 
 func testGuardrailAttachments(policy string) []maasv1alpha1.GuardrailAttachment {
 	return []maasv1alpha1.GuardrailAttachment{{Ref: maasv1alpha1.GuardrailRef{Name: policy}}}
+}
+
+// knownGuardrails is a catalog of fixed checks. Without any it is empty, not missing.
+func knownGuardrails(headers ...guardrailHeader) func(map[string]any) ([]guardrailHeader, error) {
+	return func(map[string]any) ([]guardrailHeader, error) { return append([]guardrailHeader{}, headers...), nil }
 }
 
 func newGuardrailHeaderTestReconciler(t *testing.T, objects ...runtime.Object) *MaaSAuthPolicyReconciler {

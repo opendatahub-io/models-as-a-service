@@ -947,7 +947,7 @@ func TestMaaSAuthPolicyReconciler_MultiplePoliciesDeletion(t *testing.T) {
 	}
 }
 
-func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrails(t *testing.T) {
+func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyWithUnresolvedGuardrails(t *testing.T) {
 	const (
 		gatewayNamespace = "openshift-ingress"
 		gatewayName      = "maas-default-gateway"
@@ -955,7 +955,8 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrail
 	)
 
 	// A tenant config without its owning AITenant makes guardrail resolution fail closed.
-	// The empty default-deny policy must still be bootstrappable in this state.
+	// The default-deny policy must still be bootstrappable in this state, and deny requests that
+	// need a guardrail check.
 	tenantConfig := &maasv1alpha1.MaasTenantConfig{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      maasv1alpha1.MaasTenantConfigInstanceName,
@@ -977,8 +978,8 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrail
 		GatewayName:      gatewayName,
 	}
 
-	if _, err := r.reconcileGatewayAuthPolicy(context.Background(), logr.Discard(), nil, false, tenantNamespace, "", gatewayNamespace, gatewayName); err == nil {
-		t.Fatal("reconcileGatewayAuthPolicy() error = nil, want guardrail resolution failure")
+	if _, err := r.guardrailHeaders(context.Background(), tenantNamespace); err == nil {
+		t.Fatal("guardrailHeaders() error = nil, want guardrail resolution failure")
 	}
 	if err := r.ensureGatewayAuthPolicy(
 		context.Background(), logr.Discard(), nil, false, tenantNamespace, "", gatewayNamespace, gatewayName,
@@ -993,8 +994,8 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrail
 	}
 
 	authorizationRules := nestedMapRequired(t, policy, "spec", "defaults", "rules", "authorization")
-	if _, exists := authorizationRules["guardrail-checks-known"]; exists {
-		t.Fatal("base gateway AuthPolicy must not include the guardrail catalog validation rule")
+	if _, exists := authorizationRules["guardrail-checks-known"]; !exists {
+		t.Fatal("base gateway AuthPolicy must deny requests that select an unknown guardrail check")
 	}
 	successHeaders := nestedMapRequired(t, policy, "spec", "defaults", "rules", "response", "success", "headers")
 	for name := range successHeaders {
@@ -1092,7 +1093,7 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyUpdatesExistingPolicy(t
 // guardrail catalog but guardrail resolution fails closed, the ensure must return an
 // error (so the caller requeues) instead of updating with partial inputs and stripping
 // the catalog. Bootstrap without an existing policy is covered by
-// TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyDoesNotResolveGuardrails.
+// TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyWithUnresolvedGuardrails.
 func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyFailsClosedOnUnresolvableGuardrails(t *testing.T) {
 	const (
 		gatewayNamespace = "openshift-ingress"
@@ -1126,7 +1127,7 @@ func TestMaaSAuthPolicyReconciler_EnsureGatewayAuthPolicyFailsClosedOnUnresolvab
 	// Seed an existing managed policy that carries a guardrail catalog.
 	if _, err := r.reconcileGatewayAuthPolicyWithHeaders(
 		context.Background(), logr.Discard(), nil, false, tenantNamespace, "", gatewayNamespace, gatewayName,
-		[]guardrailHeader{{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}},
+		knownGuardrails(guardrailHeader{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}),
 	); err != nil {
 		t.Fatalf("seed gateway AuthPolicy with guardrail catalog: %v", err)
 	}
@@ -1303,11 +1304,8 @@ func TestMaaSAuthPolicyReconciler_LastPolicyDeletionDoesNotResolveGuardrails(t *
 	// Simulate the guardrail catalog created before this was the last policy.
 	if _, err := r.reconcileGatewayAuthPolicyWithHeaders(
 		context.Background(), logr.Discard(), nil, false, tenantNamespace, "", gatewayNamespace, gatewayName,
-		[]guardrailHeader{{
-			ID:   "check-a",
-			Name: "x-aigateway-guardrail-check-a",
-		},
-		}); err != nil {
+		knownGuardrails(guardrailHeader{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}),
+	); err != nil {
 		t.Fatalf("create gateway AuthPolicy with guardrail catalog: %v", err)
 	}
 
@@ -1474,6 +1472,346 @@ func TestMaaSAuthPolicyReconciler_MisidentifiedTenantDoesNotPoisonDefaultGateway
 	rego, _, _ := unstructured.NestedString(result.Object, "spec", "defaults", "rules", "authorization", "require-group-membership", "opa", "rego")
 	if rego != "sentinel-model-access" {
 		t.Errorf("maas-gateway-auth rego was modified (default gateway poisoned): got %q, want %q", rego, "sentinel-model-access")
+	}
+}
+
+// An unmanaged MaasTenantConfig in a discovered namespace resolves to the default tenant
+// identity and falls back to the default gateway, which the default tenant namespace owns.
+func newDefaultGatewayFallbackFixture(t *testing.T) (client.Client, *MaaSAuthPolicyReconciler, ctrl.Request) {
+	t.Helper()
+	const (
+		defaultNamespace  = "models-as-a-service"
+		fallbackNamespace = "unmanaged-tenant"
+		modelName         = "llm"
+		policyName        = "fallback-policy"
+	)
+	objects := []client.Object{
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: defaultNamespace}},
+		&maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+			Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: defaultNamespace,
+			Labels: map[string]string{tenantreconcile.LabelManagedByAITenant: "true"},
+		}},
+		&maasv1alpha1.AITenant{
+			ObjectMeta: metav1.ObjectMeta{Name: tenantreconcile.DefaultAITenantName, Namespace: tenantreconcile.DefaultAITenantNamespace},
+			Status:     maasv1alpha1.AITenantStatus{TenantNamespace: defaultNamespace},
+		},
+		newDiscoveredTenantNamespace(fallbackNamespace, "unmanaged"),
+		&maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+			Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: fallbackNamespace,
+		}},
+		newMaaSModelRef(modelName, fallbackNamespace, "ExternalModel", modelName),
+		newHTTPRoute("maas-"+modelName, fallbackNamespace),
+		newMaaSAuthPolicy(policyName, fallbackNamespace, "team-a", maasv1alpha1.ModelRef{Name: modelName, Namespace: fallbackNamespace}),
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithRESTMapper(testRESTMapper()).
+		WithObjects(objects...).
+		WithStatusSubresource(&maasv1alpha1.MaaSAuthPolicy{}).
+		Build()
+	r := &MaaSAuthPolicyReconciler{
+		Client:                          c,
+		Scheme:                          scheme,
+		GatewayNamespace:                "openshift-ingress",
+		GatewayName:                     "maas-default-gateway",
+		TenantNamespace:                 defaultNamespace,
+		TenantNamespaceDiscoveryEnabled: true,
+	}
+	return c, r, ctrl.Request{NamespacedName: types.NamespacedName{Name: policyName, Namespace: fallbackNamespace}}
+}
+
+func getGatewayAuthPolicy(t *testing.T, c client.Client, r *MaaSAuthPolicyReconciler) (*unstructured.Unstructured, error) {
+	t.Helper()
+	policy := &unstructured.Unstructured{}
+	policy.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicy"})
+	err := c.Get(t.Context(), types.NamespacedName{Name: maasGatewayAuthPolicyName, Namespace: r.GatewayNamespace}, policy)
+	return policy, err
+}
+
+func TestMaaSAuthPolicyReconciler_FallbackNamespaceLeavesDefaultGatewayPolicyToOwner(t *testing.T) {
+	// given: the default tenant namespace wrote the default gateway's policy with its
+	// guardrail catalog, and Kuadrant enforces it
+	c, r, req := newDefaultGatewayFallbackFixture(t)
+	if _, err := r.reconcileGatewayAuthPolicy(t.Context(), logr.Discard(), nil, false, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName); err != nil {
+		t.Fatalf("seed gateway AuthPolicy from %s: %v", r.TenantNamespace, err)
+	}
+	seeded, err := getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get seeded gateway AuthPolicy: %v", err)
+	}
+	_ = unstructured.SetNestedSlice(seeded.Object, []any{
+		map[string]any{"type": "Accepted", "status": "True"},
+		map[string]any{"type": "Enforced", "status": "True"},
+	}, "status", "conditions")
+	_ = unstructured.SetNestedField(seeded.Object, seeded.GetGeneration(), "status", "observedGeneration")
+	if err := c.Update(t.Context(), seeded); err != nil {
+		t.Fatalf("mark gateway AuthPolicy enforced: %v", err)
+	}
+	seeded, err = getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get enforced gateway AuthPolicy: %v", err)
+	}
+
+	// when: a MaaSAuthPolicy in the fallback namespace reconciles
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile fallback policy: %v", err)
+	}
+
+	// then: the gateway policy is untouched and the fallback policy is Active
+	got, err := getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get gateway AuthPolicy: %v", err)
+	}
+	if got.GetResourceVersion() != seeded.GetResourceVersion() {
+		t.Errorf("gateway AuthPolicy rewritten from %s: resourceVersion %s, want %s",
+			req.Namespace, got.GetResourceVersion(), seeded.GetResourceVersion())
+	}
+	authorizationRules := nestedMapRequired(t, got, "spec", "defaults", "rules", "authorization")
+	if _, exists := authorizationRules["guardrail-checks-known"]; !exists {
+		t.Error("gateway AuthPolicy lost the default tenant's guardrail catalog rule")
+	}
+	policy := &maasv1alpha1.MaaSAuthPolicy{}
+	if err := c.Get(t.Context(), req.NamespacedName, policy); err != nil {
+		t.Fatalf("Get MaaSAuthPolicy: %v", err)
+	}
+	if policy.Status.Phase != maasv1alpha1.PhaseActive {
+		t.Errorf("fallback MaaSAuthPolicy phase = %q, want %q", policy.Status.Phase, maasv1alpha1.PhaseActive)
+	}
+	if len(policy.Status.AuthPolicies) != 0 {
+		t.Errorf("fallback MaaSAuthPolicy status.authPolicies = %v, want none", policy.Status.AuthPolicies)
+	}
+}
+
+func TestMaaSAuthPolicyReconciler_FallbackNamespaceWaitsForDefaultGatewayPolicy(t *testing.T) {
+	// given: the default gateway has no AuthPolicy yet
+	c, r, req := newDefaultGatewayFallbackFixture(t)
+
+	// when: a MaaSAuthPolicy in the fallback namespace reconciles
+	result, err := r.Reconcile(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Reconcile fallback policy: %v", err)
+	}
+
+	// then: it waits for the owner instead of creating the policy
+	if _, err := getGatewayAuthPolicy(t, c, r); !apierrors.IsNotFound(err) {
+		t.Errorf("Get gateway AuthPolicy error = %v, want NotFound: the fallback namespace created it", err)
+	}
+	policy := &maasv1alpha1.MaaSAuthPolicy{}
+	if err := c.Get(t.Context(), req.NamespacedName, policy); err != nil {
+		t.Fatalf("Get MaaSAuthPolicy: %v", err)
+	}
+	if policy.Status.Phase != maasv1alpha1.PhasePending {
+		t.Errorf("fallback MaaSAuthPolicy phase = %q, want %q", policy.Status.Phase, maasv1alpha1.PhasePending)
+	}
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("RequeueAfter = %v, want 10s", result.RequeueAfter)
+	}
+}
+
+func TestMaaSAuthPolicyReconciler_FallbackNamespaceKeepsLegacyPolicyUntilGatewayPolicyIsCurrent(t *testing.T) {
+	const outdatedURL = "https://old-maas-api.example/validate"
+	validationURL := []string{"spec", "defaults", "rules", "metadata", "apiKeyValidation", "http", "url"}
+
+	markEnforced := func(t *testing.T, c client.Client, gatewayPolicy *unstructured.Unstructured) {
+		t.Helper()
+		if err := unstructured.SetNestedSlice(gatewayPolicy.Object, []any{
+			map[string]any{"type": "Accepted", "status": "True"},
+			map[string]any{"type": "Enforced", "status": "True"},
+		}, "status", "conditions"); err != nil {
+			t.Fatalf("set gateway AuthPolicy conditions: %v", err)
+		}
+		if err := unstructured.SetNestedField(gatewayPolicy.Object, gatewayPolicy.GetGeneration(), "status", "observedGeneration"); err != nil {
+			t.Fatalf("set gateway AuthPolicy observed generation: %v", err)
+		}
+		if err := c.Update(t.Context(), gatewayPolicy); err != nil {
+			t.Fatalf("mark gateway AuthPolicy enforced: %v", err)
+		}
+	}
+	// Kuadrant enforces a gateway policy that still calls the previous maas-api, and the
+	// fallback namespace has a route-level policy from before the upgrade.
+	setup := func(t *testing.T) (client.WithWatch, *MaaSAuthPolicyReconciler, ctrl.Request, *unstructured.Unstructured) {
+		t.Helper()
+		fixtureClient, r, req := newDefaultGatewayFallbackFixture(t)
+		c, ok := fixtureClient.(client.WithWatch)
+		if !ok {
+			t.Fatalf("fixture client %T can't be intercepted", fixtureClient)
+		}
+		r.InfraNamespace = "maas-system"
+		legacy := newPreexistingAuthPolicy("maas-auth-llm", req.Namespace, "llm", nil)
+		for _, obj := range []client.Object{newMaaSAPIEndpointSlice(r.InfraNamespace, "maas-api", true), legacy} {
+			if err := c.Create(t.Context(), obj); err != nil {
+				t.Fatalf("Create %T: %v", obj, err)
+			}
+		}
+		seedDefaultGatewayPolicyFromDefaultTenant(t, r)
+		gatewayPolicy, err := getGatewayAuthPolicy(t, c, r)
+		if err != nil {
+			t.Fatalf("Get seeded gateway AuthPolicy: %v", err)
+		}
+		if err := unstructured.SetNestedField(gatewayPolicy.Object, outdatedURL, validationURL...); err != nil {
+			t.Fatalf("set outdated callback: %v", err)
+		}
+		markEnforced(t, c, gatewayPolicy)
+		return c, r, req, legacy
+	}
+	phase := func(t *testing.T, c client.Client, req ctrl.Request) maasv1alpha1.Phase {
+		t.Helper()
+		policy := &maasv1alpha1.MaaSAuthPolicy{}
+		if err := c.Get(t.Context(), req.NamespacedName, policy); err != nil {
+			t.Fatalf("Get MaaSAuthPolicy: %v", err)
+		}
+		return policy.Status.Phase
+	}
+
+	t.Run("outdated policy is replaced first", func(t *testing.T) {
+		// given
+		c, r, req, legacy := setup(t)
+		// The fake client keeps the generation of a custom resource, the API server raises it.
+		r.Client = interceptor.NewClient(c, interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if obj.GetName() == maasGatewayAuthPolicyName {
+				obj.SetGeneration(obj.GetGeneration() + 1)
+			}
+			return c.Update(ctx, obj, opts...)
+		}})
+
+		// when
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile with an outdated gateway AuthPolicy: %v", err)
+		}
+
+		// then: the new callbacks are written, and the legacy policy waits for their enforcement
+		gatewayPolicy, err := getGatewayAuthPolicy(t, c, r)
+		if err != nil {
+			t.Fatalf("Get gateway AuthPolicy: %v", err)
+		}
+		if url, found, err := unstructured.NestedString(gatewayPolicy.Object, validationURL...); err != nil || !found || url == outdatedURL {
+			t.Errorf("key validation URL = %q (found %v, err %v), want the current maas-api", url, found, err)
+		}
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(legacy), legacy); err != nil {
+			t.Errorf("Get legacy AuthPolicy before the new callbacks are enforced: %v", err)
+		}
+		if got := phase(t, c, req); got != maasv1alpha1.PhasePending {
+			t.Errorf("phase before the new callbacks are enforced = %q, want %q", got, maasv1alpha1.PhasePending)
+		}
+
+		// when
+		markEnforced(t, c, gatewayPolicy)
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile with the current gateway AuthPolicy enforced: %v", err)
+		}
+
+		// then
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(legacy), legacy); !apierrors.IsNotFound(err) {
+			t.Errorf("Get legacy AuthPolicy after the cutover error = %v, want NotFound", err)
+		}
+		if got := phase(t, c, req); got != maasv1alpha1.PhaseActive {
+			t.Errorf("phase after the cutover = %q, want %q", got, maasv1alpha1.PhaseActive)
+		}
+	})
+
+	t.Run("outdated policy can't be replaced", func(t *testing.T) {
+		// given
+		c, r, req, legacy := setup(t)
+		errWrite := errors.New("gateway AuthPolicy write failed")
+		r.Client = interceptor.NewClient(c, interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if obj.GetName() == maasGatewayAuthPolicyName {
+				return errWrite
+			}
+			return c.Update(ctx, obj, opts...)
+		}})
+
+		// when
+		_, err := r.Reconcile(t.Context(), req)
+
+		// then
+		if !errors.Is(err, errWrite) {
+			t.Errorf("Reconcile error = %v, want %v", err, errWrite)
+		}
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(legacy), legacy); err != nil {
+			t.Errorf("Get legacy AuthPolicy after the failed write: %v", err)
+		}
+		if got := phase(t, c, req); got != maasv1alpha1.PhaseFailed {
+			t.Errorf("phase after the failed write = %q, want %q", got, maasv1alpha1.PhaseFailed)
+		}
+	})
+}
+
+func seedDefaultGatewayPolicyFromDefaultTenant(t *testing.T, r *MaaSAuthPolicyReconciler) {
+	t.Helper()
+	if _, err := r.reconcileGatewayAuthPolicy(t.Context(), logr.Discard(), nil, false, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName); err != nil {
+		t.Fatalf("seed gateway AuthPolicy from %s: %v", r.TenantNamespace, err)
+	}
+}
+
+func newMessagesFormatExternalModel() *unstructured.Unstructured {
+	extModel := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{"name": "claude-model", "namespace": "llm"},
+		"spec": map[string]any{
+			"externalProviderRefs": []any{
+				map[string]any{
+					"ref":         map[string]any{"name": "anthropic-provider"},
+					"targetModel": "claude-sonnet-4-5-20241022",
+					"apiFormat":   "messages",
+					"path":        "/v1/messages",
+				},
+			},
+		},
+	}}
+	extModel.SetGroupVersionKind(schema.GroupVersionKind{Group: "inference.opendatahub.io", Version: "v1alpha1", Kind: "ExternalModel"})
+	return extModel
+}
+
+func TestMapIPPExternalModelToMaaSAuthPolicies_FallbackOnlyRefreshesDefaultGatewayPolicy(t *testing.T) {
+	// given: only a fallback namespace has a MaaSAuthPolicy, and the default tenant wrote
+	// the default gateway's policy before any messages-format ExternalModel existed
+	c, r, req := newDefaultGatewayFallbackFixture(t)
+	r.ippGatewaySyncQueue = newIPPGatewaySyncTestQueue(t)
+	seedDefaultGatewayPolicyFromDefaultTenant(t, r)
+	if err := c.Create(t.Context(), newMessagesFormatExternalModel()); err != nil {
+		t.Fatalf("Create ExternalModel: %v", err)
+	}
+
+	// when: the ExternalModel event is mapped and the queued sync runs
+	reqs := r.mapIPPExternalModelToMaaSAuthPolicies(t.Context(), nil)
+	r.processNextIPPGatewaySync(t.Context(), logr.Discard())
+
+	// then: the default gateway's policy gains x-api-key and keeps the default tenant's
+	// guardrail catalog, and the fallback policy is still enqueued
+	if len(reqs) != 1 || reqs[0] != req {
+		t.Errorf("reconcile requests = %v, want [%v]", reqs, req)
+	}
+	got, err := getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get gateway AuthPolicy: %v", err)
+	}
+	authenticationRules := nestedMapRequired(t, got, "spec", "defaults", "rules", "authentication")
+	if _, exists := authenticationRules["api-keys-x-api-key"]; !exists {
+		t.Error("gateway AuthPolicy has no api-keys-x-api-key identity after the ExternalModel event")
+	}
+	authorizationRules := nestedMapRequired(t, got, "spec", "defaults", "rules", "authorization")
+	if _, exists := authorizationRules["guardrail-checks-known"]; !exists {
+		t.Error("gateway AuthPolicy lost the default tenant's guardrail catalog rule")
+	}
+}
+
+func TestSyncDefaultGatewayAuthPolicyForXAPIKeyDiscovery_KeepsDefaultTenantGuardrailCatalog(t *testing.T) {
+	// given: the default tenant wrote the default gateway's policy with its guardrail catalog
+	c, r, _ := newDefaultGatewayFallbackFixture(t)
+	seedDefaultGatewayPolicyFromDefaultTenant(t, r)
+
+	// when: the startup or IPP x-api-key sync runs
+	if err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(t.Context(), logr.Discard()); err != nil {
+		t.Fatalf("sync default gateway AuthPolicy: %v", err)
+	}
+
+	// then: the policy still carries the default tenant's guardrail catalog rule
+	got, err := getGatewayAuthPolicy(t, c, r)
+	if err != nil {
+		t.Fatalf("Get gateway AuthPolicy: %v", err)
+	}
+	authorizationRules := nestedMapRequired(t, got, "spec", "defaults", "rules", "authorization")
+	if _, exists := authorizationRules["guardrail-checks-known"]; !exists {
+		t.Error("x-api-key sync dropped the default tenant's guardrail catalog rule")
 	}
 }
 
@@ -3350,6 +3688,10 @@ func TestMapIPPExternalModelToMaaSAuthPolicies(t *testing.T) {
 		if len(reqs) != 0 {
 			t.Fatalf("expected no MaaSAuthPolicy reconcile requests, got %d", len(reqs))
 		}
+		if got := r.ippGatewaySyncQueue.Len(); got != 1 {
+			t.Fatalf("queued default gateway syncs = %d, want 1", got)
+		}
+		r.processNextIPPGatewaySync(t.Context(), logr.Discard())
 
 		updated := &unstructured.Unstructured{}
 		updated.SetGroupVersionKind(gwPolicy.GroupVersionKind())
@@ -3364,6 +3706,40 @@ func TestMapIPPExternalModelToMaaSAuthPolicies(t *testing.T) {
 			t.Fatal("expected api-keys-x-api-key identity after IPP ExternalModel sync")
 		}
 	})
+
+	t.Run("queues the default gateway sync when default tenant policies are listed", func(t *testing.T) {
+		// given: a policy in the default tenant namespace, which may write another Gateway
+		policy := newMaaSAuthPolicy("policy-a", "models-as-a-service", "team-a",
+			maasv1alpha1.ModelRef{Name: "llm", Namespace: "llm"})
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithRESTMapper(testRESTMapper()).
+			WithObjects(policy).
+			Build()
+		r := &MaaSAuthPolicyReconciler{Client: c, Scheme: scheme, TenantNamespace: "models-as-a-service"}
+		r.ippGatewaySyncQueue = newIPPGatewaySyncTestQueue(t)
+
+		// when: an ExternalModel event is mapped
+		reqs := r.mapIPPExternalModelToMaaSAuthPolicies(t.Context(), nil)
+
+		// then: the policy is enqueued and the default gateway sync is queued as well
+		if len(reqs) != 1 {
+			t.Errorf("reconcile requests = %d, want 1", len(reqs))
+		}
+		if got := r.ippGatewaySyncQueue.Len(); got != 1 {
+			t.Errorf("queued default gateway syncs = %d, want 1", got)
+		}
+	})
+}
+
+func newIPPGatewaySyncTestQueue(t *testing.T) workqueue.TypedRateLimitingInterface[struct{}] {
+	t.Helper()
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+		workqueue.DefaultTypedControllerRateLimiter[struct{}](),
+		workqueue.TypedRateLimitingQueueConfig[struct{}]{Name: "ipp-gateway-x-api-key-sync-test"},
+	)
+	t.Cleanup(queue.ShutDown)
+	return queue
 }
 
 func TestMapMaaSModelRefToMaaSAuthPolicies(t *testing.T) {
@@ -3517,7 +3893,7 @@ func TestMaaSAuthPolicyReconciler_TenantGateway_RemovesBatchIdentity(t *testing.
 	reconcile := func() {
 		t.Helper()
 		if _, err := r.reconcileGatewayAuthPolicyWithHeaders(ctx, logr.Discard(), nil, false,
-			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, []guardrailHeader{}); err != nil {
+			"tenant-ns", "redteam", gateway.Namespace, gateway.Name, knownGuardrails()); err != nil {
 			t.Fatal(err)
 		}
 	}

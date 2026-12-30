@@ -108,8 +108,9 @@ type MaaSAuthPolicyReconciler struct {
 	// Defaults to 1 if not set.
 	MaxConcurrentReconciles int
 
-	// ippGatewaySyncQueue retries default-gateway x-api-key sync when an IPP ExternalModel
-	// event cannot be applied inline (transient API errors or empty MaaSAuthPolicy list).
+	// ippGatewaySyncQueue runs the default-gateway sync queued by IPP ExternalModel events, by a
+	// failed startup sync and by namespaces that use the default gateway but don't write its policy.
+	// It retries with backoff on failure.
 	ippGatewaySyncQueue workqueue.TypedRateLimitingInterface[struct{}]
 
 	// enqueueGuardrailPolicy is connected before controller workers start.
@@ -870,7 +871,25 @@ func (r *MaaSAuthPolicyReconciler) reconcileAccess(ctx context.Context, log logr
 		}
 	}
 
-	writeRefused, reconcileErr := r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName)
+	var writeRefused bool
+	var reconcileErr error
+	if r.defaultGatewayPolicyOwnedElsewhere(policy.Namespace, gatewayNs, gatewayName) {
+		log.Info("skipping gateway AuthPolicy write: the default gateway's policy is written from the default tenant namespace",
+			"tenantNamespace", policy.Namespace,
+			"defaultTenantNamespace", r.TenantNamespace,
+			"gatewayNamespace", gatewayNs,
+			"gatewayName", gatewayName)
+		if legacyPolicyExists {
+			// The readiness check below doesn't compare the spec. An enforced policy with outdated
+			// callbacks would pass it, and this pass would then remove the working legacy policies.
+			reconcileErr = r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log)
+		} else {
+			// The default tenant's own reconciles don't write this policy when it has its own Gateway.
+			r.queueDefaultGatewayXAPIKeySync()
+		}
+	} else {
+		writeRefused, reconcileErr = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName)
+	}
 	if apierrors.IsAlreadyExists(reconcileErr) || apierrors.IsConflict(reconcileErr) {
 		// An event of the gateway policy starts a pass for every policy of the tenant, and only
 		// one of them can write it.
@@ -2174,29 +2193,63 @@ var errGatewayClaimedByOther = errors.New("another tenant has claimed the Gatewa
 
 var errGatewayContested = errors.New("another tenant requests it too")
 
+// defaultGatewayPolicyOwnedElsewhere reports whether a MaaSAuthPolicy in namespace leaves the
+// default gateway's AuthPolicy to the default tenant namespace. A namespace whose
+// MaasTenantConfig is not managed by an AITenant resolves to the default tenant identity and
+// falls back to the default gateway. The policy holds one tenant's OIDC, guardrail catalog and
+// subscription headers, so a second writer rewrites it in turn. An empty TenantNamespace (unit
+// tests only) keeps every namespace a writer, as in the deletion path.
+func (r *MaaSAuthPolicyReconciler) defaultGatewayPolicyOwnedElsewhere(namespace, gatewayNamespace, gatewayName string) bool {
+	return r.TenantNamespace != "" && namespace != r.TenantNamespace &&
+		gatewayNamespace == r.GatewayNamespace && gatewayName == r.GatewayName
+}
+
+// errGuardrailsUnresolved marks guardrails that couldn't be resolved. maas-api refuses requests that
+// need them, and the gateway AuthPolicy denies a selected check that it doesn't know.
+var errGuardrailsUnresolved = errors.New("guardrails can't be resolved")
+
 // reconcileGatewayAuthPolicy creates or updates the singleton Gateway-level AuthPolicy in
 // the gateway namespace. All MaaSAuthPolicy reconciliations converge on this one resource.
 // It writes nothing and returns true when another tenant has claimed the Gateway.
+//
+// A guardrail that is missing or refused costs only the subscriptions that select it: the others
+// keep their checks, and errGuardrailsUnresolved is returned after the write.
 func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicy(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool, tenantNamespace, tenantID, gatewayNamespace, gatewayName string,
 ) (claimedByOther bool, err error) {
-	headers, err := r.guardrailHeaders(ctx, tenantNamespace)
-	if err != nil {
-		return false, err
-	}
-	return r.reconcileGatewayAuthPolicyWithHeaders(
-		ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName, headers,
+	var unresolved error
+	claimedByOther, err = r.reconcileGatewayAuthPolicyWithHeaders(
+		ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName,
+		func(current map[string]any) ([]guardrailHeader, error) {
+			headers, err := r.guardrailHeaders(ctx, tenantNamespace)
+			if err == nil {
+				return headers, nil
+			}
+			unresolved = fmt.Errorf("%w: %w", errGuardrailsUnresolved, err)
+			// Not being able to read them must not remove checks. Without the tenant the rest of the
+			// policy can't be rendered either.
+			if current != nil && (headers == nil || guardrailStateUnknown(err) && basePolicyHasStaleGuardrailFields(current)) {
+				return nil, unresolved
+			}
+			// Not nil, so that the policy denies a request that selects a check it doesn't know.
+			return append([]guardrailHeader{}, headers...), nil
+		},
 	)
+	if err == nil {
+		err = unresolved
+	}
+	return claimedByOther, err
 }
 
 // reconcileGatewayAuthPolicyWithHeaders creates or updates the singleton Gateway-level
-// AuthPolicy using an already resolved guardrail catalog. Callers that establish the base
-// default-deny policy pass no headers and do not depend on guardrail resolution.
+// AuthPolicy with the guardrails that catalog returns. A nil catalog renders none. catalog gets
+// the current spec, nil without a policy, and runs after that was read: a write in between then
+// ends in a conflict instead of being replaced with older guardrails.
 func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool,
-	tenantNamespace, tenantID, gatewayNamespace, gatewayName string, guardrailHeaders []guardrailHeader,
+	tenantNamespace, tenantID, gatewayNamespace, gatewayName string, catalog func(current map[string]any) ([]guardrailHeader, error),
 ) (claimedByOther bool, err error) {
 	log.Info("reconcileGatewayAuthPolicy entered", "gatewayNamespace", gatewayNamespace, "gatewayName", gatewayName, "tenantID", tenantID, "xAPIKeyEnabled", xAPIKeyEnabled)
 
@@ -2213,14 +2266,6 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 		subscriptionNamespace = "models-as-a-service"
 	}
 
-	spec := r.buildGatewayAuthPolicySpec(oidc, xAPIKeyEnabled, tenantID, tenantName, gatewayNamespace, gatewayName, guardrailHeaders)
-	subscriptionHeaders, headerErr := r.subscriptionHeaderNames(ctx, subscriptionNamespace)
-	if headerErr != nil {
-		return false, headerErr
-	}
-	if applyErr := applySubscriptionHeaders(spec, subscriptionHeaders); applyErr != nil {
-		return false, applyErr
-	}
 	authPolicyName := r.gatewayAuthPolicyName(gatewayNamespace, gatewayName)
 	isTenantGateway := gatewayNamespace != r.GatewayNamespace || gatewayName != r.GatewayName
 
@@ -2290,6 +2335,25 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 		}
 	}
 
+	var currentSpec map[string]any
+	if existingFound {
+		currentSpec, _, _ = unstructured.NestedMap(existing.Object, "spec")
+	}
+	var guardrailHeaders []guardrailHeader
+	if catalog != nil {
+		if guardrailHeaders, err = catalog(currentSpec); err != nil {
+			return false, err
+		}
+	}
+	spec := r.buildGatewayAuthPolicySpec(oidc, xAPIKeyEnabled, tenantID, tenantName, gatewayNamespace, gatewayName, guardrailHeaders)
+	subscriptionHeaders, headerErr := r.subscriptionHeaderNames(ctx, subscriptionNamespace)
+	if headerErr != nil {
+		return false, headerErr
+	}
+	if applyErr := applySubscriptionHeaders(spec, subscriptionHeaders); applyErr != nil {
+		return false, applyErr
+	}
+
 	if !existingFound {
 		if gateway != nil {
 			setGatewayOwnerReference(gateway, gwPolicy)
@@ -2312,7 +2376,6 @@ func (r *MaaSAuthPolicyReconciler) reconcileGatewayAuthPolicyWithHeaders(
 		return false, nil
 	}
 
-	currentSpec, _, _ := unstructured.NestedMap(existing.Object, "spec")
 	if specMatchesDesired(spec, currentSpec) && !cachesRulesNotDesired(spec, currentSpec) &&
 		(guardrailHeaders != nil || !basePolicyHasStaleGuardrailFields(currentSpec)) &&
 		!basePolicyHasStaleSubscriptionHeaderFields(currentSpec, subscriptionHeaders) {
@@ -2600,8 +2663,18 @@ func (r *MaaSAuthPolicyReconciler) handleDeletion(ctx context.Context, log logr.
 		} else {
 			oidc := r.fetchOIDCConfig(ctx, log, policy.Namespace)
 			xAPIKeyEnabled := r.discoverXAPIKeyNeeded(ctx, log)
+			// The next MaaSAuthPolicy needs the guardrail rules at once. A guardrail that can't be resolved
+			// must not block the deletion, requests that need it are denied.
+			catalog := func(map[string]any) ([]guardrailHeader, error) {
+				headers, err := r.guardrailHeaders(ctx, policy.Namespace)
+				if err != nil {
+					log.Error(err, "failed to resolve all guardrails")
+					headers = append([]guardrailHeader{}, headers...)
+				}
+				return headers, nil
+			}
 			if _, err := r.reconcileGatewayAuthPolicyWithHeaders(
-				ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName, nil,
+				ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName, catalog,
 			); err != nil && !nothingToReset(err) {
 				log.Error(err, "failed to reset gateway auth to base version")
 				return ctrl.Result{}, err
@@ -2654,12 +2727,12 @@ func (r *MaaSAuthPolicyReconciler) finishPolicyDeletion(ctx context.Context, pol
 // also removes legacy gateway-default-auth left over from pre-#912 clusters.
 //
 // Bootstrap does not depend on guardrail resolution: a cluster whose guardrail
-// catalog cannot be resolved yet must still receive the empty default-deny
-// policy. Updates go through the full reconcile path (guardrail and
-// subscription headers included) so this ensure computes the same desired state
-// as MaaSAuthPolicy-driven reconciliations and cannot strip fields they wrote.
-// When the policy exists and guardrail resolution fails closed, the error is
-// returned so the caller requeues instead of updating with partial inputs.
+// catalog cannot be resolved yet must still receive the default-deny policy,
+// which then denies requests that need an unresolved guardrail. Updates go
+// through the full reconcile path (guardrail and subscription headers included)
+// so this ensure computes the same desired state as MaaSAuthPolicy-driven
+// reconciliations and cannot strip fields they wrote. When the policy exists,
+// an unresolved guardrail is returned as an error so the caller requeues.
 func (r *MaaSAuthPolicyReconciler) ensureGatewayAuthPolicy(
 	ctx context.Context, log logr.Logger,
 	oidc *oidcConfig, xAPIKeyEnabled bool, tenantNamespace, tenantID, gatewayNamespace, gatewayName string,
@@ -2712,9 +2785,11 @@ func (r *MaaSAuthPolicyReconciler) ensureGatewayAuthPolicy(
 		}
 		claimedByOther, err = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName)
 	} else {
-		claimedByOther, err = r.reconcileGatewayAuthPolicyWithHeaders(
-			ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName, nil,
-		)
+		claimedByOther, err = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, tenantNamespace, tenantID, gatewayNamespace, gatewayName)
+		if errors.Is(err, errGuardrailsUnresolved) {
+			log.Error(err, "created the gateway AuthPolicy, requests that need an unresolved guardrail are denied")
+			err = nil
+		}
 	}
 	if claimedByOther {
 		return errGatewayClaimedByOther
@@ -3244,7 +3319,8 @@ func (r *MaaSAuthPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		startLog := ctrl.Log.WithName("maas-authpolicy-controller").WithValues("phase", "startup")
 		if err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, startLog); err != nil {
-			startLog.Error(err, "failed to sync default gateway AuthPolicy on startup (non-fatal)")
+			startLog.Error(err, "failed to sync default gateway AuthPolicy on startup, will retry")
+			r.queueDefaultGatewayXAPIKeySync()
 		}
 		return nil
 	})); err != nil {
@@ -3346,9 +3422,12 @@ func isRetryableAPIError(err error) bool {
 		apierrors.IsConflict(err)
 }
 
-func (r *MaaSAuthPolicyReconciler) scheduleDefaultGatewayXAPIKeySync() {
+// queueDefaultGatewayXAPIKeySync asks the IPP gateway sync worker to resync the
+// default gateway's AuthPolicy. Requests made before the worker picks one up
+// collapse into one sync.
+func (r *MaaSAuthPolicyReconciler) queueDefaultGatewayXAPIKeySync() {
 	if r.ippGatewaySyncQueue != nil {
-		r.ippGatewaySyncQueue.AddRateLimited(struct{}{})
+		r.ippGatewaySyncQueue.Add(struct{}{})
 	}
 }
 
@@ -3358,21 +3437,26 @@ func (r *MaaSAuthPolicyReconciler) runIPPGatewaySyncWorker(ctx context.Context) 
 		<-ctx.Done()
 		r.ippGatewaySyncQueue.ShutDown()
 	}()
-	for {
-		item, shutdown := r.ippGatewaySyncQueue.Get()
-		if shutdown {
-			return nil
-		}
-		func() {
-			defer r.ippGatewaySyncQueue.Done(item)
-			if err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log); err != nil {
-				log.Error(err, "failed to sync default gateway AuthPolicy for IPP ExternalModel change")
-				r.ippGatewaySyncQueue.AddRateLimited(item)
-				return
-			}
-			r.ippGatewaySyncQueue.Forget(item)
-		}()
+	for r.processNextIPPGatewaySync(ctx, log) {
 	}
+	return nil
+}
+
+// processNextIPPGatewaySync runs one queued default gateway sync, retrying it with
+// backoff on failure. It returns false once the queue is shut down.
+func (r *MaaSAuthPolicyReconciler) processNextIPPGatewaySync(ctx context.Context, log logr.Logger) bool {
+	item, shutdown := r.ippGatewaySyncQueue.Get()
+	if shutdown {
+		return false
+	}
+	defer r.ippGatewaySyncQueue.Done(item)
+	if err := r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log); err != nil {
+		log.Error(err, "failed to sync default gateway AuthPolicy for IPP ExternalModel change")
+		r.ippGatewaySyncQueue.AddRateLimited(item)
+		return true
+	}
+	r.ippGatewaySyncQueue.Forget(item)
+	return true
 }
 
 func (r *MaaSAuthPolicyReconciler) enqueueMaaSAuthPoliciesInNamespace(ctx context.Context, namespace string) []reconcile.Request {
@@ -3393,28 +3477,33 @@ func (r *MaaSAuthPolicyReconciler) enqueueMaaSAuthPoliciesInNamespace(ctx contex
 
 // syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery updates the default gateway AuthPolicy
 // so authentication rules reflect current IPP ExternalModel-driven x-api-key discovery.
+// It renders the default tenant's policy, guardrail catalog included, like the default
+// tenant namespace's own writes; a base-only write would drop guardrail-checks-known
+// until that namespace reconciles again.
 func (r *MaaSAuthPolicyReconciler) syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx context.Context, log logr.Logger) error {
-	oidcNS := r.TenantNamespace
-	if oidcNS == "" {
-		oidcNS = "opendatahub"
-	}
-	oidc := r.fetchOIDCConfig(ctx, log, oidcNS)
 	xAPIKeyEnabled := r.discoverXAPIKeyNeeded(ctx, log)
-	// This fallback runs when no MaaSAuthPolicy exists, so there is no tenant
-	// catalog to resolve. Update only the base Gateway AuthPolicy.
-	_, err := r.reconcileGatewayAuthPolicyWithHeaders(
-		ctx, log, oidc, xAPIKeyEnabled, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName, nil,
-	)
-	return err
+	if r.TenantNamespace == "" {
+		// Only unit tests leave TenantNamespace empty; there is no tenant catalog to resolve.
+		oidc := r.fetchOIDCConfig(ctx, log, "opendatahub")
+		_, err := r.reconcileGatewayAuthPolicyWithHeaders(
+			ctx, log, oidc, xAPIKeyEnabled, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName, nil,
+		)
+		return err
+	}
+	oidc := r.fetchOIDCConfig(ctx, log, r.TenantNamespace)
+	return r.ensureGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName)
 }
 
 // mapIPPExternalModelToMaaSAuthPolicies enqueues all MaaSAuthPolicies when an
 // IPP ExternalModel (inference.opendatahub.io) is created, updated, or deleted.
 // discoverXAPIKeyNeeded scans cluster-wide, so any ExternalModel change may
 // affect whether the x-api-key identity source should be present.
-// When no MaaSAuthPolicies exist yet, enqueuing would be a no-op; sync the default
-// gateway AuthPolicy directly instead.
+// It also queues a sync of the default gateway's AuthPolicy, because none of the
+// listed policies may write it: fallback namespaces skip it, and a default tenant
+// on a custom Gateway writes that Gateway's policy instead. The sync renders what
+// the default tenant namespace renders, so a second write is a no-op.
 func (r *MaaSAuthPolicyReconciler) mapIPPExternalModelToMaaSAuthPolicies(ctx context.Context, _ client.Object) []reconcile.Request {
+	r.queueDefaultGatewayXAPIKeySync()
 	log := ctrl.LoggerFrom(ctx)
 	policyList := &maasv1alpha1.MaaSAuthPolicyList{}
 	listErr := retry.OnError(retry.DefaultBackoff, isRetryableAPIError, func() error {
@@ -3423,18 +3512,7 @@ func (r *MaaSAuthPolicyReconciler) mapIPPExternalModelToMaaSAuthPolicies(ctx con
 	})
 	if listErr != nil {
 		log.Error(listErr, "failed to list MaaSAuthPolicy resources for IPP ExternalModel change")
-		r.scheduleDefaultGatewayXAPIKeySync()
 		return r.enqueueMaaSAuthPoliciesInNamespace(ctx, r.TenantNamespace)
-	}
-	if len(policyList.Items) == 0 {
-		syncErr := retry.OnError(retry.DefaultBackoff, func(err error) bool { return err != nil }, func() error {
-			return r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log)
-		})
-		if syncErr != nil {
-			log.Error(syncErr, "failed to sync default gateway AuthPolicy for IPP ExternalModel change")
-			r.scheduleDefaultGatewayXAPIKeySync()
-		}
-		return nil
 	}
 	requests := make([]reconcile.Request, len(policyList.Items))
 	for i, p := range policyList.Items {

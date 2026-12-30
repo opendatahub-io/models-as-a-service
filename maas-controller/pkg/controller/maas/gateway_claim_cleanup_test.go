@@ -436,28 +436,29 @@ func TestLegacyPolicyKeptWhenCachedListMissesNewModel(t *testing.T) {
 
 // Both ways to skip the reset leave the guardrail rules of deleted policies on the Gateway.
 func TestLastPolicyDeletionResetsGatewayPolicy(t *testing.T) {
+	const staleCheck = "x-aigateway-guardrail-check-a"
 	setup := func(t *testing.T) (*accessPolicy, func() map[string]any) {
 		t.Helper()
 		g := NewWithT(t)
 		policy := newActiveAccessPolicy(t, ownTenantNS)
 		g.Expect(policy.Create(t.Context(), gatewayClaim(tenantreconcile.DefaultAITenantNamespace, ownGateway, "own"))).To(Succeed())
 		_, err := policy.reconcileGatewayAuthPolicyWithHeaders(t.Context(), ctrl.Log, nil, false, ownTenantNS, "own",
-			ownGateway.Namespace, ownGateway.Name, []guardrailHeader{{ID: "check-a", Name: "x-aigateway-guardrail-check-a"}})
+			ownGateway.Namespace, ownGateway.Name, knownGuardrails(guardrailHeader{ID: "check-a", Name: staleCheck}))
 		g.Expect(err).NotTo(HaveOccurred())
-		rules := func() map[string]any {
+		checks := func() map[string]any {
 			current, err := getGatewayPolicy(t.Context(), policy.Client, ownGatewayPolicy)
 			g.Expect(err).NotTo(HaveOccurred())
-			return nestedMapRequired(t, current, "spec", "defaults", "rules", "authorization")
+			return nestedMapRequired(t, current, "spec", "defaults", "rules", "response", "success", "headers")
 		}
-		g.Expect(rules()).To(HaveKey("guardrail-checks-known"))
-		return policy, rules
+		g.Expect(checks()).To(HaveKey(staleCheck))
+		return policy, checks
 	}
 	sibling := client.ObjectKey{Namespace: ownTenantNS, Name: "two"}
 
 	t.Run("cached list still has both policies", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		policy, rules := setup(t)
+		policy, checks := setup(t)
 		_, err := policy.Reconcile(ctx, ctrl.Request{NamespacedName: sibling})
 		g.Expect(err).NotTo(HaveOccurred())
 		holdPolicyList(t, policy)
@@ -475,13 +476,13 @@ func TestLastPolicyDeletionResetsGatewayPolicy(t *testing.T) {
 			g.Expect(apierrors.IsNotFound(policy.Get(ctx, key, &maasv1alpha1.MaaSAuthPolicy{}))).To(BeTrue())
 		}
 
-		g.Expect(rules()).NotTo(HaveKey("guardrail-checks-known"))
+		g.Expect(checks()).NotTo(HaveKey(staleCheck))
 	})
 
 	t.Run("another kind is missing", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
-		policy, rules := setup(t)
+		policy, checks := setup(t)
 		for _, key := range []client.ObjectKey{sibling, policy.req.NamespacedName} {
 			g.Expect(policy.Delete(ctx, &maasv1alpha1.MaaSAuthPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}})).To(Succeed())
 		}
@@ -497,12 +498,12 @@ func TestLastPolicyDeletionResetsGatewayPolicy(t *testing.T) {
 
 		_, err := policy.Reconcile(ctx, policy.req)
 		g.Expect(apimeta.IsNoMatchError(err)).To(BeTrue(), "got %v", err)
-		g.Expect(rules()).To(HaveKey("guardrail-checks-known"))
+		g.Expect(checks()).To(HaveKey(staleCheck))
 
 		policy.Client = live
 		_, err = policy.Reconcile(ctx, policy.req)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(rules()).NotTo(HaveKey("guardrail-checks-known"))
+		g.Expect(checks()).NotTo(HaveKey(staleCheck))
 		g.Expect(apierrors.IsNotFound(policy.Get(ctx, policy.req.NamespacedName, &maasv1alpha1.MaaSAuthPolicy{}))).To(BeTrue())
 	})
 }
