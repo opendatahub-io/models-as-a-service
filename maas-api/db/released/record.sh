@@ -18,14 +18,16 @@ fail() {
   exit 1
 }
 
-# list_migrations prints the migrations in a directory in the format of db/schema/migrations.sum.
+# list_migrations prints the migrations in a directory in the format of db/schema/migrations.sum, lowest
+# number first. set -e is off inside an if, so it returns its errors itself.
 list_migrations() {
   local file name checksum
   for file in "$1"/*.up.sql; do
-    checksum=$(sha256sum <"$file")
+    checksum=$(sha256sum <"$file") || return 1
     name=$(basename "$file" .up.sql)
-    echo "${name%%_*} ${name#*_} ${checksum%% *}"
-  done
+    [[ $name =~ ^[0-9]+_ ]] || return 1
+    printf '%04d %s %s\n' "$((10#${name%%_*}))" "${name#*_}" "${checksum%% *}"
+  done | sort -n
 }
 
 curl -fsSL --retry 3 --max-time 60 "$catalog/$image/images?page_size=100&filter=architecture%3D%3Damd64" >"$work/images.json"
@@ -67,7 +69,10 @@ while read -r version commit; do
     problem "$version" "its source has no migrations"
     continue
   fi
-  list_migrations "$work/$version/maas-api/db/schema" >"$work/$version.txt"
+  if ! list_migrations "$work/$version/maas-api/db/schema" >"$work/$version.txt"; then
+    problem "$version" "its migrations can't be read"
+    continue
+  fi
 
   if [[ ! -f $version.txt ]]; then
     cp "$work/$version.txt" "$version.txt"
