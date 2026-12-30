@@ -91,7 +91,10 @@ const (
 
 var errTenantAPIKeyRevocationJobFailed = errors.New("API key revocation Job failed")
 
-const gatewayClaimPendingReason = "ClaimPending"
+const (
+	gatewayClaimPendingReason = "ClaimPending"
+	deploymentsNotReadyReason = "DeploymentsNotReady"
+)
 
 // AITenantReconciler reconciles AITenant tenant bootstrap resources.
 type AITenantReconciler struct {
@@ -227,7 +230,8 @@ func (r *AITenantReconciler) reconcileTenant(ctx context.Context, req ctrl.Reque
 	}
 	statusSnapshot = aitenant.Status.DeepCopy()
 
-	var tenantConfigReady bool
+	// Why the MaasTenantConfig isn't Ready, empty when it is.
+	var tenantConfigPending string
 	ensureTenantResources := func() (ctrl.Result, bool, error) {
 		retryAfter := func(after time.Duration, phase, reason, message string) (ctrl.Result, bool, error) {
 			setPhase(phase, reason, message)
@@ -245,14 +249,14 @@ func (r *AITenantReconciler) reconcileTenant(ctx context.Context, req ctrl.Reque
 			return retryAfter(time.Second, "Pending", "TenantNamespacePending", "waiting for tenant namespace to become available")
 		}
 
-		var namespacePending bool
-		tenantConfigReady, namespacePending, err = r.ensureTenantConfig(ctx, &aitenant)
+		config, namespacePending, err := r.ensureTenantConfig(ctx, &aitenant)
 		if err != nil {
 			return retryAfter(30*time.Second, "Failed", "TenantConfigReconcileFailed", err.Error())
 		}
 		if namespacePending {
 			return retryAfter(time.Second, "Pending", "TenantNamespacePending", "waiting for tenant namespace to accept tenant resources")
 		}
+		tenantConfigPending = tenantConfigPendingMessage(config)
 
 		return ctrl.Result{}, false, nil
 	}
@@ -343,11 +347,11 @@ func (r *AITenantReconciler) reconcileTenant(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	if !tenantConfigReady {
+	if tenantConfigPending != "" {
 		// The infra namespace is known here, so the OIDC condition can be
 		// reported even while the tenant config is still coming up.
 		r.reconcileOIDCReady(ctx, &aitenant)
-		setAITenantPhase(&aitenant, "Pending", "TenantConfigNotReady", "waiting for MaasTenantConfig to report Ready")
+		setAITenantPhase(&aitenant, "Pending", "TenantConfigNotReady", tenantConfigPending)
 		if err := r.updateAITenantStatus(ctx, &aitenant, statusSnapshot); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -951,10 +955,12 @@ func (r *AITenantReconciler) isDefaultGateway(gatewayName string) bool {
 	return gatewayName == defaultGatewayName
 }
 
-func (r *AITenantReconciler) ensureTenantConfig(ctx context.Context, aitenant *maasv1alpha1.AITenant) (bool, bool, error) {
+// ensureTenantConfig returns the MaasTenantConfig of aitenant with its current status, or
+// namespacePending while the tenant namespace can't hold it yet.
+func (r *AITenantReconciler) ensureTenantConfig(ctx context.Context, aitenant *maasv1alpha1.AITenant) (config *maasv1alpha1.MaasTenantConfig, namespacePending bool, err error) {
 	tenantNamespace := r.tenantNamespaceName(aitenant)
 
-	config := &maasv1alpha1.MaasTenantConfig{
+	config = &maasv1alpha1.MaasTenantConfig{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: maasv1alpha1.GroupVersion.String(),
 			Kind:       maasv1alpha1.MaasTenantConfigKind,
@@ -979,26 +985,44 @@ func (r *AITenantReconciler) ensureTenantConfig(ctx context.Context, aitenant *m
 		return nil
 	}, seedPayloadProcessingStatusOnCreate); err != nil {
 		if isNamespaceMissingError(err) {
-			return false, true, nil
+			return nil, true, nil
 		}
-		return false, false, err
+		return nil, false, err
 	}
 	if err := r.clearTenantConfigAPIKeysRetained(ctx, aitenant); err != nil {
-		return false, false, err
+		return nil, false, err
 	}
 	if err := r.markLegacyTenantDeprecated(ctx, aitenant, tenantNamespace); err != nil {
-		return false, false, err
+		return nil, false, err
 	}
 	if err := r.cleanupMigratedLegacyTenant(ctx, aitenant, tenantNamespace); err != nil {
-		return false, false, err
+		return nil, false, err
 	}
 	if err := r.get(ctx, client.ObjectKeyFromObject(config), config); err != nil {
-		return false, false, fmt.Errorf("get MaasTenantConfig %s/%s readiness: %w", config.Namespace, config.Name, err)
+		return nil, false, fmt.Errorf("get MaasTenantConfig %s/%s readiness: %w", config.Namespace, config.Name, err)
 	}
+	return config, false, nil
+}
+
+// tenantConfigPendingMessage returns why config isn't Ready for its current generation, or an
+// empty string when it is.
+func tenantConfigPendingMessage(config *maasv1alpha1.MaasTenantConfig) string {
 	ready := apimeta.FindStatusCondition(config.Status.Conditions, tenantreconcile.ReadyConditionType)
-	return ready != nil &&
-		ready.Status == metav1.ConditionTrue &&
-		ready.ObservedGeneration == config.Generation, false, nil
+	if ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == config.Generation {
+		return ""
+	}
+	message := "waiting for MaasTenantConfig to report Ready"
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != deploymentsNotReadyReason {
+		return message
+	}
+	// Messages of the other reasons, and the part about a blocked payload-processing migration, can be
+	// raw API errors, which differ on every attempt. AITenant and MaasTenantConfig reconcile each other
+	// on a status change, so these would never settle.
+	detail, _, _ := strings.Cut(ready.Message, tenantreconcile.MigrationBlockedPrefix)
+	if detail = strings.TrimSuffix(detail, "; "); detail != "" {
+		message += ": " + detail
+	}
+	return message
 }
 
 // seedPayloadProcessingStatusOnCreate is the mutateCreate hook for

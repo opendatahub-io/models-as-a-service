@@ -20,7 +20,7 @@ Cross-namespace and cluster-scoped platform pieces (gateway AuthPolicy, telemetr
 `MaasTenantConfig.status` exposes a high-level **`phase`**: **`Pending`**, **`Active`**, **`Degraded`**, or **`Failed`**, plus **conditions** aligned with platform aggregation (for example **`Ready`**, **`DependenciesAvailable`**, **`MaaSPrerequisitesAvailable`**, **`DeploymentsAvailable`**, **`Degraded`**). Typical outcomes:
 
 - **`Failed`** — blocking prerequisites missing, gateway invalid, or platform apply failed.
-- **`Pending`** — manifests applied but **maas-api** not ready yet.
+- **`Pending`** — manifests applied but **maas-api** not ready yet, or its new pods don't start while the previous ones still serve.
 - **`Active`** — platform applied and **maas-api** deployment available; may still be **`Degraded`** if non-blocking warnings exist.
 
 For `spec` fields (API keys and telemetry), see [MaasTenantConfig CR](../install/maas-setup.md#maastenantconfig-cr). Gateway and OIDC platform context belongs to [AITenant](../reference/crds/ai-tenant.md).

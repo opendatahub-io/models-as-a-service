@@ -905,7 +905,7 @@ func TestReconcilePlatformGatewayAuthClaimTransfer(t *testing.T) {
 	g.Expect(result).To(BeNil(), "%v", tenant.Status.Conditions)
 	_, err = getGatewayPolicy(ctx, r.Client, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name + "-maas-auth"})
 	g.Expect(err).NotTo(HaveOccurred())
-	_, err = r.setFinalStatus(ctx, tenant, nil)
+	_, err = r.setFinalStatus(ctx, tenant, nil, "")
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(r.Get(ctx, client.ObjectKeyFromObject(tenant), tenant)).To(Succeed())
 	assertCondition(t, tenant.Status.Conditions, "Ready", metav1.ConditionTrue, "Reconciled")

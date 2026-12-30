@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/api_keys"
@@ -38,10 +39,7 @@ import (
 )
 
 func main() {
-	if err := serve(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
+	os.Exit(exitCode(serve(), os.Stderr, terminationLogPath))
 }
 
 const (
@@ -90,12 +88,8 @@ func serve() error {
 
 	// Load database connection URLs from Kubernetes secret
 	log.Info("Loading database connection URLs from secret...")
-	if err := cfg.LoadDatabaseURLs(ctx, cluster.ClientSet); err != nil {
-		return fmt.Errorf("failed to load database URLs: %w", err)
-	}
-
-	if err := cfg.Validate(); err != nil {
-		return fmt.Errorf("configuration validation failed: %w", err)
+	if err := completeConfig(ctx, cfg, cluster.ClientSet); err != nil {
+		return err
 	}
 
 	gin.SetMode(gin.ReleaseMode)
@@ -172,7 +166,7 @@ func serve() error {
 
 	store, err := initStore(ctx, log, cfg)
 	if err != nil {
-		return fmt.Errorf("failed to initialize token store: %w", err)
+		return err
 	}
 	defer func() {
 		if err := store.Close(); err != nil {
@@ -237,15 +231,29 @@ func serve() error {
 	return nil
 }
 
+// completeConfig adds the database URLs of the Kubernetes Secret to cfg and validates it.
+func completeConfig(ctx context.Context, cfg *config.Config, clientset kubernetes.Interface) error {
+	if err := cfg.LoadDatabaseURLs(ctx, clientset); err != nil {
+		return fmt.Errorf("%w: %w", errDatabaseConfig, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", errInvalidConfig, err)
+	}
+	return nil
+}
+
 // initStore creates the PostgreSQL store for API key management.
 // DBConnectionURL is validated in cfg.Validate() before this is called.
 func initStore(ctx context.Context, log *logger.Logger, cfg *config.Config) (api_keys.MetadataStore, error) { //nolint:ireturn // Returns MetadataStore interface by design.
 	log.Info("Connecting to PostgreSQL database...", "tenant", cfg.TenantName)
-	if cfg.DBReadConnectionURL == "" {
-		return api_keys.NewPostgresStoreFromURL(ctx, log, cfg.DBConnectionURL, cfg.TenantName)
+	if cfg.DBReadConnectionURL != "" {
+		log.Info("Using PostgreSQL read replica for local read-only queries")
 	}
-	log.Info("Using PostgreSQL read replica for local read-only queries")
-	return api_keys.NewPostgresStoreFromURLs(ctx, log, cfg.DBConnectionURL, cfg.DBReadConnectionURL, cfg.TenantName)
+	store, err := api_keys.NewPostgresStoreFromURLs(ctx, log, cfg.DBConnectionURL, cfg.DBReadConnectionURL, cfg.TenantName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errStore, err)
+	}
+	return store, nil
 }
 
 func registerHandlers(
@@ -302,7 +310,7 @@ func registerHandlers(
 
 	modelManager, err := models.NewManager(log, cfg.AccessCheckTimeoutSeconds, gatewayInternalHost, cfg.DiscoveryEnableHTTP2, profileMinVersion, profileCipherSuites)
 	if err != nil {
-		log.Fatal("Failed to create model manager", "error", err)
+		return fmt.Errorf("failed to create model manager: %w", err)
 	}
 
 	tokenHandler := token.NewHandler(log, cfg.TenantName).WithIdentityMode(func() (bool, error) {

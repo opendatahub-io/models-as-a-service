@@ -1603,6 +1603,53 @@ func TestAITenantReconcile_DefaultAITenantUsesConfiguredTenantNamespace(t *testi
 	g.Expect(apierrors.IsNotFound(cl.Get(context.Background(), client.ObjectKey{Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: "models-as-a-service"}, &maasv1alpha1.MaasTenantConfig{}))).To(BeTrue())
 }
 
+func TestTenantConfigPendingMessage(t *testing.T) {
+	const waiting = "waiting for MaasTenantConfig to report Ready"
+	ready := func(status metav1.ConditionStatus, reason, message string, generation int64) []metav1.Condition {
+		return []metav1.Condition{{
+			Type: tenantreconcile.ReadyConditionType, Status: status, Reason: reason, Message: message, ObservedGeneration: generation,
+		}}
+	}
+	tests := []struct {
+		name       string
+		conditions []metav1.Condition
+		want       string
+	}{
+		{name: "ready", conditions: ready(metav1.ConditionTrue, "Reconciled", "applied", 2)},
+		{name: "ready for an older generation", conditions: ready(metav1.ConditionTrue, "Reconciled", "applied", 1), want: waiting},
+		{name: "not reconciled yet", want: waiting},
+		{
+			name:       "Deployment isn't ready",
+			conditions: ready(metav1.ConditionFalse, deploymentsNotReadyReason, "available replicas 0/1", 2),
+			want:       waiting + ": available replicas 0/1",
+		},
+		{
+			name:       "raw error stays on the MaasTenantConfig",
+			conditions: ready(metav1.ConditionFalse, "PlatformReconcileFailed", "apply: read tcp 10.0.0.1:40312: connection reset", 2),
+			want:       waiting,
+		},
+		{
+			name:       "raw error of a blocked migration stays on the MaasTenantConfig",
+			conditions: ready(metav1.ConditionFalse, deploymentsNotReadyReason, tenantreconcile.MigrationBlockedPrefix+"cannot assess (read tcp 10.0.0.1:40312: connection reset)", 2),
+			want:       waiting,
+		},
+		{
+			name:       "Deployment isn't ready while a migration is blocked",
+			conditions: ready(metav1.ConditionFalse, deploymentsNotReadyReason, "available replicas 0/1; "+tenantreconcile.MigrationBlockedPrefix+"cannot assess (read tcp 10.0.0.1:40312: connection reset)", 2),
+			want:       waiting + ": available replicas 0/1",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &maasv1alpha1.MaasTenantConfig{
+				ObjectMeta: metav1.ObjectMeta{Generation: 2},
+				Status:     maasv1alpha1.MaasTenantConfigStatus{Conditions: tt.conditions},
+			}
+			NewWithT(t).Expect(tenantConfigPendingMessage(config)).To(Equal(tt.want))
+		})
+	}
+}
+
 func TestAITenantReconcile_IdempotentWhenActive(t *testing.T) {
 	g := NewWithT(t)
 	s := aitenantTestScheme(t)
