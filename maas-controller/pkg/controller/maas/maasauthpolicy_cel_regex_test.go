@@ -393,6 +393,7 @@ func TestGatewayAuthPolicyTellsAPIKeysFromJWTs(t *testing.T) {
 	}
 	spec := r.buildGatewayAuthPolicySpec(oidc, true, "", "models-as-a-service", "gateway-ns", "maas-default-gateway", []guardrailHeader{})
 
+	makeGateway := compileGateway(t, spec)
 	const jwt = "Bearer aaa.bbb.ccc"
 	request := func(path string, headers map[string]string) gatewayRequest {
 		if path == "" {
@@ -534,7 +535,7 @@ func TestGatewayAuthPolicyTellsAPIKeysFromJWTs(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			// given
-			gateway := newAuthorinoGateway(t, spec, test.maasAPI)
+			gateway := makeGateway(t, test.maasAPI)
 
 			// when
 			outcome := gateway.evaluate(t, request(test.path, test.headers))
