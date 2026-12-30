@@ -108,7 +108,7 @@ linters:
     rules:
       - linters:
           - modernize
-        text: "(omitzero|mapsloop|rangeint|newexpr|slicesbackward):"
+        text: "(omitzero|mapsloop|rangeint|newexpr|slicesbackward|errorsastype):"
       - linters:
           - gosec
         text: "G118:"

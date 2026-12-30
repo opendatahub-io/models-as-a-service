@@ -139,7 +139,7 @@ linters:
         path: pkg/reconciler/externalmodel/reconciler\.go
       - linters:
           - modernize
-        text: "(omitzero|mapsloop|rangeint):"
+        text: "(omitzero|mapsloop|rangeint|errorsastype):"
       - linters:
           - lll
         source: "^// \\+kubebuilder:"
