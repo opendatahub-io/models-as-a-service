@@ -253,9 +253,7 @@ func TestPostgresMigrationRecovery_FilesApplyTwice(t *testing.T) {
 		files[name] = &fstest.MapFile{Data: content}
 
 		// An interrupted file has to leave nothing behind, so it must not contain a COMMIT.
-		if schemaBefore := schemaOf(t, db); assert.NoError(t, applyAndRollBack(t, db, string(content)), name) {
-			assert.Equal(t, schemaBefore, schemaOf(t, db), "%s ends its transaction", name)
-		}
+		assert.False(t, endsTransaction(t, db, string(content)), "%s ends its transaction", name)
 
 		require.NoError(t, <-startMigrations(t, databaseURL, files), name)
 		schemaOnce, rowsOnce := schemaOf(t, db), rowsOf(t, db)
@@ -378,14 +376,20 @@ func closeGate(t *testing.T, db *sql.DB) func() {
 	return func() { require.NoError(t, gate.Commit()) }
 }
 
-func applyAndRollBack(t *testing.T, db *sql.DB, file string) error {
+// endsTransaction applies the file in a transaction, compares the transaction ID and rolls back.
+func endsTransaction(t *testing.T, db *sql.DB, file string) bool {
 	t.Helper()
 
 	tx, err := db.BeginTx(t.Context(), nil)
 	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }() // Fails when the file has ended the transaction.
+
+	var before, after int64
+	require.NoError(t, tx.QueryRowContext(t.Context(), "SELECT txid_current()").Scan(&before))
 	_, err = tx.ExecContext(t.Context(), file)
-	_ = tx.Rollback() // Fails when the file has ended the transaction, the caller compares the schema.
-	return err
+	require.NoError(t, err)
+	require.NoError(t, tx.QueryRowContext(t.Context(), "SELECT txid_current()").Scan(&after))
+	return before != after
 }
 
 func markDirty(t *testing.T, db *sql.DB) {
