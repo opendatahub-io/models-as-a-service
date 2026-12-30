@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -155,7 +156,7 @@ type maasAPICall struct {
 }
 
 // fakeMaaSAPI answers the gateway's maas-api calls with a case's replies and records
-// them. newAuthorinoGateway prefixes each metadata path with the URL's scheme and host,
+// them. The gateway prefixes each metadata path with the URL's scheme and host,
 // so the first two path segments are what the policy called. Its failures go to the
 // gateway's log, so they reach gatewayOutcome.failures like Authorino's.
 type fakeMaaSAPI struct {
@@ -208,7 +209,7 @@ func (f *fakeMaaSAPI) recordedCalls() []maasAPICall {
 type pipelineLog struct {
 	// failingMetadata names the metadata evaluators whose maas-api is unreachable on
 	// purpose, and names holds every evaluator's name. Both are read-only once
-	// newAuthorinoGateway returns.
+	// instrument returns.
 	failingMetadata map[string]bool
 	names           map[auth.AuthConfigEvaluator]string
 
@@ -330,45 +331,75 @@ func (c recordingCache) ResolveKeyFor(authJSON string) (any, error) {
 	return key, err
 }
 
-// instrument wraps the `when` and cache of every evaluator, and returns the evaluators
-// grouped by phase and priority, as Authorino runs them.
-func (l *pipelineLog) instrument(t *testing.T, config *evaluators.AuthConfig) [][]auth.AuthConfigEvaluator {
+// instrument copies the evaluators before wrapping their conditions and caches.
+// Only the translated rules can outlive a request. A wrapper refers to the request log.
+func (g *authorinoGateway) instrument(t *testing.T, serverURL string) [][]auth.AuthConfigEvaluator {
 	t.Helper()
+	l, config := g.log, &g.config
 	phases := []struct {
 		name       string
-		evaluators []auth.AuthConfigEvaluator
+		evaluators *[]auth.AuthConfigEvaluator
 	}{
-		{"authentication", config.IdentityConfigs},
-		{"metadata", config.MetadataConfigs},
-		{"authorization", config.AuthorizationConfigs},
-		{"response", config.ResponseConfigs},
+		{"authentication", &config.IdentityConfigs},
+		{"metadata", &config.MetadataConfigs},
+		{"authorization", &config.AuthorizationConfigs},
+		{"response", &config.ResponseConfigs},
 	}
 	config.Conditions = recordingConditions{conditions: config.Conditions, name: "auth config", log: l}
 	var groups [][]auth.AuthConfigEvaluator
 	for _, phase := range phases {
 		byPriority := map[int][]auth.AuthConfigEvaluator{}
-		for _, evaluator := range phase.evaluators {
+		// Authorino ranges over maps at translation. Preserve the variation in
+		// launch order since one evaluator can cancel its priority peers.
+		configs := slices.Clone(*phase.evaluators)
+		rand.Shuffle(len(configs), func(i, j int) { configs[i], configs[j] = configs[j], configs[i] }) //nolint:gosec // Only varies test execution order.
+		*phase.evaluators = configs
+		for i, evaluator := range configs {
 			var name string
 			var priority int
 			var conditions *jsonexp.Expression
 			var cache *evaluators.EvaluatorCache
 			switch e := evaluator.(type) {
 			case *evaluators.IdentityConfig:
+				e = new(*e)
+				evaluator = e
 				name, priority, conditions, cache = e.Name, e.Priority, &e.Conditions, &e.Cache
 			case *evaluators.MetadataConfig:
+				e = new(*e)
+				evaluator = e
+				// A dynamic URL would bypass the fake.
+				if e.GenericHTTP == nil || e.GenericHTTP.Endpoint == "" || e.GenericHTTP.DynamicEndpoint != nil {
+					t.Fatalf("metadata %s: the harness supports http metadata with a static url only", e.Name)
+				}
+				target, err := url.Parse(e.GenericHTTP.Endpoint)
+				if err != nil {
+					t.Fatalf("metadata %s URL: %v", e.Name, err)
+				}
+				e.GenericHTTP = new(*e.GenericHTTP)
+				e.GenericHTTP.Endpoint = serverURL + "/" + target.Scheme + "/" + target.Host + target.RequestURI()
+				if _, unreachable := g.replies[target.Path].(unreachableReply); unreachable {
+					l.failingMetadata[e.Name] = true
+				}
 				name, priority, conditions, cache = e.Name, e.Priority, &e.Conditions, &e.Cache
 			case *evaluators.AuthorizationConfig:
+				e = new(*e)
+				evaluator = e
 				name, priority, conditions, cache = e.Name, e.Priority, &e.Conditions, &e.Cache
 			case *evaluators.ResponseConfig:
+				e = new(*e)
+				evaluator = e
 				name, priority, conditions, cache = e.Name, e.Priority, &e.Conditions, &e.Cache
 			default:
 				t.Fatalf("%s evaluator %T is unknown, so its `when` can't be checked", phase.name, evaluator)
 			}
+			configs[i] = evaluator
 			name = phase.name + "/" + name
 			l.names[evaluator] = name
 			*conditions = recordingConditions{conditions: *conditions, evaluator: evaluator, name: name, log: l, cached: *cache != nil}
 			if *cache != nil {
-				*cache = recordingCache{EvaluatorCache: *cache, evaluator: evaluator, name: name, log: l}
+				// Only one request reaches this cache. Expiration cannot affect a cold lookup.
+				fresh := evaluators.NewEvaluatorCache(compiledCacheKey{*cache}, authorinoapi.EvaluatorDefaultCacheTTL)
+				*cache = recordingCache{EvaluatorCache: fresh, evaluator: evaluator, name: name, log: l}
 			}
 			byPriority[priority] = append(byPriority[priority], evaluator)
 		}
@@ -492,48 +523,29 @@ type authorinoGateway struct {
 // newAuthorinoGateway loads the rules of a generated gateway AuthPolicy into Authorino,
 // with maas-api answering from replies. Every CEL expression and predicate in the policy
 // must also compile on RHCL's Authorino. spec is left unchanged.
-func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIReplies, authConfigNames ...string) *authorinoGateway {
+func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIReplies) *authorinoGateway {
+	t.Helper()
+	return compileGateway(t, spec)(t, replies)
+}
+
+// A gatewayFactory shares the translated policy. Each request gets its own
+// fake maas-api, evaluator caches, conditions wrappers and pipeline log.
+type gatewayFactory func(*testing.T, maasAPIReplies) *authorinoGateway
+
+// compiledCacheKey adapts Authorino's key resolver to expressions.Value
+// so a fresh cache can use the original compiled expression.
+type compiledCacheKey struct{ evaluators.EvaluatorCache }
+
+func (k compiledCacheKey) ResolveFor(document string) (any, error) {
+	return k.ResolveKeyFor(document)
+}
+
+func compileGateway(t *testing.T, spec map[string]any) gatewayFactory {
 	t.Helper()
 	assertAllAuthPolicyCEL_RHCLCompatible(t, spec)
-	authConfigName := "gateway"
-	if len(authConfigNames) > 0 {
-		authConfigName = authConfigNames[0]
-	}
-	log := &pipelineLog{
-		failingMetadata: map[string]bool{},
-		names:           map[auth.AuthConfigEvaluator]string{},
-		decided:         map[auth.AuthConfigEvaluator]bool{},
-	}
-	maasAPI := &fakeMaaSAPI{log: log, replies: replies}
-	server := httptest.NewServer(maasAPI)
-	// The testing package keeps a finished parallel subtest, and the cleanups it ran, until
-	// the parent ends. Dropping the handler lets the gateway, and its compiled AuthConfig,
-	// be collected before then.
-	t.Cleanup(func() {
-		server.Close()
-		server.Config.Handler = nil
-	})
-
 	authConfigSpec := decodeAuthConfigSpec(t, requiredMap(spec, "defaults", "rules"))
 	if len(authConfigSpec.Callbacks) > 0 {
 		t.Fatalf("the harness doesn't check callbacks")
-	}
-	for name, metadata := range authConfigSpec.Metadata {
-		// Authorino prefers urlExpression over url, which would bypass the fake.
-		if metadata.Http == nil || metadata.Http.Url == "" || metadata.Http.UrlExpression != "" {
-			t.Fatalf("metadata %s: the harness supports http metadata with a static url only", name)
-		}
-		target, err := url.Parse(metadata.Http.Url)
-		if err != nil {
-			t.Fatalf("metadata %s URL: %v", name, err)
-		}
-		metadata.Http.Url = server.URL + "/" + target.Scheme + "/" + target.Host + target.EscapedPath()
-		if target.RawQuery != "" {
-			metadata.Http.Url += "?" + target.RawQuery
-		}
-		if _, unreachable := replies[target.Path].(unreachableReply); unreachable {
-			log.failingMetadata[name] = true
-		}
 	}
 	for name, method := range authConfigSpec.Authentication {
 		if method.Plain != nil {
@@ -547,7 +559,7 @@ func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIRepli
 	}
 	authConfigSpec.Hosts = []string{gatewayTestHost}
 	authConfig := &authorinoapi.AuthConfig{
-		ObjectMeta: metav1.ObjectMeta{Name: authConfigName, Namespace: "gateway-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "gateway-ns"},
 		Spec:       authConfigSpec,
 	}
 
@@ -570,8 +582,26 @@ func newAuthorinoGateway(t *testing.T, spec map[string]any, replies maasAPIRepli
 	if translated == nil {
 		t.Fatalf("Authorino did not index the AuthConfig: %v", reconciler.StatusReport)
 	}
-	groups := log.instrument(t, translated)
-	return &authorinoGateway{config: *translated, groups: groups, maasAPI: maasAPI, log: log, replies: replies}
+	return func(t *testing.T, replies maasAPIReplies) *authorinoGateway {
+		t.Helper()
+		log := &pipelineLog{
+			failingMetadata: map[string]bool{},
+			names:           map[auth.AuthConfigEvaluator]string{},
+			decided:         map[auth.AuthConfigEvaluator]bool{},
+		}
+		maasAPI := &fakeMaaSAPI{log: log, replies: replies}
+		server := httptest.NewServer(maasAPI)
+		// The testing package keeps a finished parallel subtest, and the cleanups it ran, until
+		// the parent ends. Dropping the handler lets the request log be collected before then.
+		t.Cleanup(func() {
+			server.Close()
+			server.Config.Handler = nil
+		})
+
+		gateway := &authorinoGateway{config: *translated, maasAPI: maasAPI, log: log, replies: replies}
+		gateway.groups = gateway.instrument(t, server.URL)
+		return gateway
+	}
 }
 
 // decodeAuthConfigSpec decodes a copy of the AuthPolicy rules as an Authorino
@@ -753,9 +783,11 @@ func TestCompileForGatewayRejectsNewerCELFunctions(t *testing.T) {
 }
 
 // The conditions tests run about a thousand gateways as parallel subtests, and the testing
-// package keeps each finished one until its parent ends. If those gateways stay reachable,
-// the package needs more than the 16 GB of a CI runner under -race.
+// package keeps each finished one until its parent ends. The policy may outlive
+// a subtest, but the per-request state should be collectible as soon as the subtest ends.
 func TestAuthorinoGatewayCollectedAfterParallelSubtest(t *testing.T) {
+	// given
+	factory := compileGateway(t, celPolicyVariants()["default"].spec(t))
 	var log weak.Pointer[pipelineLog]
 	t.Run("parent", func(t *testing.T) {
 		t.Cleanup(func() {
@@ -764,23 +796,41 @@ func TestAuthorinoGatewayCollectedAfterParallelSubtest(t *testing.T) {
 			if log.Value() != nil {
 				t.Error("the gateway of a finished parallel subtest is still reachable")
 			}
+			goruntime.KeepAlive(factory)
 		})
 		t.Run("gateway", func(t *testing.T) {
 			t.Parallel()
 
-			// given
-			spec := map[string]any{"defaults": map[string]any{"rules": map[string]any{
-				"authentication": map[string]any{"test-identity": map[string]any{"anonymous": map[string]any{}}},
-				"response": map[string]any{"success": map[string]any{"headers": map[string]any{
-					"x-sub": map[string]any{"plain": map[string]any{"expression": `auth.identity.sub`}},
-				}}},
-			}}}
-
 			// when
-			gateway := newAuthorinoGateway(t, spec, nil)
+			gateway := factory(t, nil)
 			log = weak.Make(gateway.log)
 		})
 	})
+}
+
+// Both requests use the same key. If their caches leak, the second one
+// gets the first one's allow without calling the validation endpoint.
+func TestAuthorinoGatewayIsolatesRequests(t *testing.T) {
+	// given
+	factory := compileGateway(t, celPolicyVariants()["default"].spec(t))
+	first := factory(t, maasAPIReplies{validateEndpoint: celTestAPIKeyValidation("users"), selectEndpoint: celTestSubscriptionInfo()})
+	second := factory(t, maasAPIReplies{validateEndpoint: celTestInvalidAPIKey})
+
+	// when
+	request := apiKeyRequest(celTestModelPath)
+	valid := first.evaluate(t, request)
+	invalid := second.evaluate(t, request)
+
+	// then
+	if first.log == second.log {
+		t.Error("requests share a pipeline log")
+	}
+	if !valid.allowed || !slices.Equal(valid.calledEndpoints(), []string{validateEndpoint, selectEndpoint}) {
+		t.Errorf("first request allowed = %v, calls = %v, want validation, selection and allow", valid.allowed, valid.calledEndpoints())
+	}
+	if invalid.allowed || !slices.Equal(invalid.calledEndpoints(), []string{validateEndpoint}) {
+		t.Errorf("second request allowed = %v, calls = %v, want validation and deny", invalid.allowed, invalid.calledEndpoints())
+	}
 }
 
 func TestAuthorinoGatewayReportsFailures(t *testing.T) {
