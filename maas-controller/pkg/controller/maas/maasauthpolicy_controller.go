@@ -831,30 +831,36 @@ func (r *MaaSAuthPolicyReconciler) reconcileAccess(ctx context.Context, log logr
 		}
 	}
 
-	writeRefused := false
+	var writeRefused bool
+	var reconcileErr error
 	if r.defaultGatewayPolicyOwnedElsewhere(policy.Namespace, gatewayNs, gatewayName) {
 		log.Info("skipping gateway AuthPolicy write: the default gateway's policy is written from the default tenant namespace",
 			"tenantNamespace", policy.Namespace,
 			"defaultTenantNamespace", r.TenantNamespace,
 			"gatewayNamespace", gatewayNs,
 			"gatewayName", gatewayName)
-		// The default tenant's own reconciles don't write this policy when it has its own Gateway.
-		r.queueDefaultGatewayXAPIKeySync()
+		if legacyPolicyExists {
+			// The readiness check below doesn't compare the spec. An enforced policy with outdated
+			// callbacks would pass it, and this pass would then remove the working legacy policies.
+			reconcileErr = r.syncDefaultGatewayAuthPolicyForXAPIKeyDiscovery(ctx, log)
+		} else {
+			// The default tenant's own reconciles don't write this policy when it has its own Gateway.
+			r.queueDefaultGatewayXAPIKeySync()
+		}
 	} else {
-		var reconcileErr error
 		writeRefused, reconcileErr = r.reconcileGatewayAuthPolicy(ctx, log, oidc, xAPIKeyEnabled, policy.Namespace, tenantID, gatewayNs, gatewayName)
-		if apierrors.IsAlreadyExists(reconcileErr) || apierrors.IsConflict(reconcileErr) {
-			// An event of the gateway policy starts a pass for every policy of the tenant, and only
-			// one of them can write it.
-			message := fmt.Sprintf("Waiting for gateway AuthPolicy %s/%s: it was changed in the meantime",
-				gatewayNs, r.gatewayAuthPolicyName(gatewayNs, gatewayName))
-			log.Info(message)
-			return r.reconcilePending(ctx, policy, message, statusSnapshot)
-		}
-		if reconcileErr != nil {
-			log.Error(reconcileErr, "failed to reconcile gateway AuthPolicy")
-			return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile gateway AuthPolicy: %v", reconcileErr), statusSnapshot, reconcileErr)
-		}
+	}
+	if apierrors.IsAlreadyExists(reconcileErr) || apierrors.IsConflict(reconcileErr) {
+		// An event of the gateway policy starts a pass for every policy of the tenant, and only
+		// one of them can write it.
+		message := fmt.Sprintf("Waiting for gateway AuthPolicy %s/%s: it was changed in the meantime",
+			gatewayNs, r.gatewayAuthPolicyName(gatewayNs, gatewayName))
+		log.Info(message)
+		return r.reconcilePending(ctx, policy, message, statusSnapshot)
+	}
+	if reconcileErr != nil {
+		log.Error(reconcileErr, "failed to reconcile gateway AuthPolicy")
+		return r.reconcileFailed(ctx, log, policy, fmt.Sprintf("Failed to reconcile gateway AuthPolicy: %v", reconcileErr), statusSnapshot, reconcileErr)
 	}
 
 	conflictsChecked := r.checkConflicts(ctx, log, policy)

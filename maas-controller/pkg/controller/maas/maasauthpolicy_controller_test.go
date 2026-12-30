@@ -1608,6 +1608,134 @@ func TestMaaSAuthPolicyReconciler_FallbackNamespaceWaitsForDefaultGatewayPolicy(
 	}
 }
 
+func TestMaaSAuthPolicyReconciler_FallbackNamespaceKeepsLegacyPolicyUntilGatewayPolicyIsCurrent(t *testing.T) {
+	const outdatedURL = "https://old-maas-api.example/validate"
+	validationURL := []string{"spec", "defaults", "rules", "metadata", "apiKeyValidation", "http", "url"}
+
+	markEnforced := func(t *testing.T, c client.Client, gatewayPolicy *unstructured.Unstructured) {
+		t.Helper()
+		if err := unstructured.SetNestedSlice(gatewayPolicy.Object, []any{
+			map[string]any{"type": "Accepted", "status": "True"},
+			map[string]any{"type": "Enforced", "status": "True"},
+		}, "status", "conditions"); err != nil {
+			t.Fatalf("set gateway AuthPolicy conditions: %v", err)
+		}
+		if err := unstructured.SetNestedField(gatewayPolicy.Object, gatewayPolicy.GetGeneration(), "status", "observedGeneration"); err != nil {
+			t.Fatalf("set gateway AuthPolicy observed generation: %v", err)
+		}
+		if err := c.Update(t.Context(), gatewayPolicy); err != nil {
+			t.Fatalf("mark gateway AuthPolicy enforced: %v", err)
+		}
+	}
+	// Kuadrant enforces a gateway policy that still calls the previous maas-api, and the
+	// fallback namespace has a route-level policy from before the upgrade.
+	setup := func(t *testing.T) (client.WithWatch, *MaaSAuthPolicyReconciler, ctrl.Request, *unstructured.Unstructured) {
+		t.Helper()
+		fixtureClient, r, req := newDefaultGatewayFallbackFixture(t)
+		c, ok := fixtureClient.(client.WithWatch)
+		if !ok {
+			t.Fatalf("fixture client %T can't be intercepted", fixtureClient)
+		}
+		r.InfraNamespace = "maas-system"
+		legacy := newPreexistingAuthPolicy("maas-auth-llm", req.Namespace, "llm", nil)
+		for _, obj := range []client.Object{newMaaSAPIEndpointSlice(r.InfraNamespace, "maas-api", true), legacy} {
+			if err := c.Create(t.Context(), obj); err != nil {
+				t.Fatalf("Create %T: %v", obj, err)
+			}
+		}
+		seedDefaultGatewayPolicyFromDefaultTenant(t, r)
+		gatewayPolicy, err := getGatewayAuthPolicy(t, c, r)
+		if err != nil {
+			t.Fatalf("Get seeded gateway AuthPolicy: %v", err)
+		}
+		if err := unstructured.SetNestedField(gatewayPolicy.Object, outdatedURL, validationURL...); err != nil {
+			t.Fatalf("set outdated callback: %v", err)
+		}
+		markEnforced(t, c, gatewayPolicy)
+		return c, r, req, legacy
+	}
+	phase := func(t *testing.T, c client.Client, req ctrl.Request) maasv1alpha1.Phase {
+		t.Helper()
+		policy := &maasv1alpha1.MaaSAuthPolicy{}
+		if err := c.Get(t.Context(), req.NamespacedName, policy); err != nil {
+			t.Fatalf("Get MaaSAuthPolicy: %v", err)
+		}
+		return policy.Status.Phase
+	}
+
+	t.Run("outdated policy is replaced first", func(t *testing.T) {
+		// given
+		c, r, req, legacy := setup(t)
+		// The fake client keeps the generation of a custom resource, the API server raises it.
+		r.Client = interceptor.NewClient(c, interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if obj.GetName() == maasGatewayAuthPolicyName {
+				obj.SetGeneration(obj.GetGeneration() + 1)
+			}
+			return c.Update(ctx, obj, opts...)
+		}})
+
+		// when
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile with an outdated gateway AuthPolicy: %v", err)
+		}
+
+		// then: the new callbacks are written, and the legacy policy waits for their enforcement
+		gatewayPolicy, err := getGatewayAuthPolicy(t, c, r)
+		if err != nil {
+			t.Fatalf("Get gateway AuthPolicy: %v", err)
+		}
+		if url, found, err := unstructured.NestedString(gatewayPolicy.Object, validationURL...); err != nil || !found || url == outdatedURL {
+			t.Errorf("key validation URL = %q (found %v, err %v), want the current maas-api", url, found, err)
+		}
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(legacy), legacy); err != nil {
+			t.Errorf("Get legacy AuthPolicy before the new callbacks are enforced: %v", err)
+		}
+		if got := phase(t, c, req); got != maasv1alpha1.PhasePending {
+			t.Errorf("phase before the new callbacks are enforced = %q, want %q", got, maasv1alpha1.PhasePending)
+		}
+
+		// when
+		markEnforced(t, c, gatewayPolicy)
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatalf("Reconcile with the current gateway AuthPolicy enforced: %v", err)
+		}
+
+		// then
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(legacy), legacy); !apierrors.IsNotFound(err) {
+			t.Errorf("Get legacy AuthPolicy after the cutover error = %v, want NotFound", err)
+		}
+		if got := phase(t, c, req); got != maasv1alpha1.PhaseActive {
+			t.Errorf("phase after the cutover = %q, want %q", got, maasv1alpha1.PhaseActive)
+		}
+	})
+
+	t.Run("outdated policy can't be replaced", func(t *testing.T) {
+		// given
+		c, r, req, legacy := setup(t)
+		errWrite := errors.New("gateway AuthPolicy write failed")
+		r.Client = interceptor.NewClient(c, interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if obj.GetName() == maasGatewayAuthPolicyName {
+				return errWrite
+			}
+			return c.Update(ctx, obj, opts...)
+		}})
+
+		// when
+		_, err := r.Reconcile(t.Context(), req)
+
+		// then
+		if !errors.Is(err, errWrite) {
+			t.Errorf("Reconcile error = %v, want %v", err, errWrite)
+		}
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(legacy), legacy); err != nil {
+			t.Errorf("Get legacy AuthPolicy after the failed write: %v", err)
+		}
+		if got := phase(t, c, req); got != maasv1alpha1.PhaseFailed {
+			t.Errorf("phase after the failed write = %q, want %q", got, maasv1alpha1.PhaseFailed)
+		}
+	})
+}
+
 func seedDefaultGatewayPolicyFromDefaultTenant(t *testing.T, r *MaaSAuthPolicyReconciler) {
 	t.Helper()
 	if _, err := r.reconcileGatewayAuthPolicy(t.Context(), logr.Discard(), nil, false, r.TenantNamespace, "", r.GatewayNamespace, r.GatewayName); err != nil {
