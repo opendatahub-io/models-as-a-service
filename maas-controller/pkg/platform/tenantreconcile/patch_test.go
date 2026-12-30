@@ -368,6 +368,8 @@ func TestPatchMaaSAPIDeploymentTENANT_NAME(t *testing.T) {
 			}
 
 			require.True(t, foundTenantName, "TENANT_NAME env var should be set")
+			// Without an owning AITenant, maas-api keeps its default namespace.
+			assert.NotContains(t, envVars, map[string]any{"name": "AITENANT_NAMESPACE", "value": ""})
 			assert.Equal(t, tt.expectedTenantName, tenantNameValue)
 		})
 	}

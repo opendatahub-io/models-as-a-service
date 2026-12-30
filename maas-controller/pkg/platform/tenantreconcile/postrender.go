@@ -13,6 +13,14 @@ import (
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 )
 
+const telemetryPriorityClassCEL = `(has(auth.identity.priority_class) && auth.identity.priority_class == "sheddable") ? "sheddable" : ` +
+	`((has(auth.identity.priority_class) && auth.identity.priority_class == "critical") ? "critical" : ` +
+	`((has(auth.identity.subscription_info.name) || auth.identity.selected_subscription != "") ? "unknown" : "critical"))`
+
+const telemetryIdentityResolutionCEL = `(has(auth.identity.identity_resolution_outcome) && auth.identity.identity_resolution_outcome == "unattributed") ? "unattributed" : ` +
+	`((has(auth.identity.identity_resolution_outcome) && auth.identity.identity_resolution_outcome == "subscription") ? "subscription" : ` +
+	`(auth.identity.selected_subscription != "" ? "subscription" : "unattributed"))`
+
 // PostRender mutates rendered resources after kustomize build. It patches all
 // dynamic values (images, gateway config, namespace, audience, env vars) and
 // applies OIDC, telemetry, and managed-annotation customizations.
@@ -502,10 +510,12 @@ func buildTelemetryLabels(
 		}
 	}
 	labels := map[string]any{
-		"tenant_name":      fmt.Sprintf("%q", tenantTrackingName(tenant)),
-		"tenant_namespace": fmt.Sprintf("%q", tenant.GetNamespace()),
-		"subscription":     "auth.identity.selected_subscription",
-		"cost_center":      `has(auth.identity.subscription_info.costCenter) ? auth.identity.subscription_info.costCenter : ""`,
+		"tenant_name":                 fmt.Sprintf("%q", tenantTrackingName(tenant)),
+		"tenant_namespace":            fmt.Sprintf("%q", tenant.GetNamespace()),
+		"subscription":                "auth.identity.selected_subscription",
+		"cost_center":                 `has(auth.identity.subscription_info.costCenter) ? auth.identity.subscription_info.costCenter : ""`,
+		"priority_class":              telemetryPriorityClassCEL,
+		"identity_resolution_outcome": telemetryIdentityResolutionCEL,
 	}
 	if captureOrganization {
 		labels["organization_id"] = `has(auth.identity.subscription_info.organizationId) ? auth.identity.subscription_info.organizationId : ""`

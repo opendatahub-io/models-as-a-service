@@ -171,12 +171,13 @@ func queryReadRowsWithFallback[T any](
 //
 // Note: keyPrefix is NOT stored (security - reduces brute-force attack surface).
 // labels are stored as JSONB (NULL if empty) for efficient lookups and filtering.
+// origin is the display name of the user and the issuer of the token (see Owner).
 // AddKey commits to the writable primary. When a read replica is configured, GetByHash
 // may not see the new key until replication catches up; that not-found result is not
 // retried on the primary because doing so would hide replica divergence.
 func (s *PostgresStore) AddKey(
 	ctx context.Context, username, keyID, keyHash, name, description string, userGroups []string, subscription string, tenant string, expiresAt *time.Time, ephemeral bool,
-	labels map[string]string,
+	labels map[string]string, origin KeyOrigin,
 ) error {
 	if keyID == "" {
 		return ErrEmptyJTI
@@ -201,7 +202,11 @@ func (s *PostgresStore) AddKey(
 		userGroups = []string{}
 	}
 
-	if err := s.insertAPIKey(ctx, s.writeDB, username, keyID, keyHash, name, description, userGroups, subscription, nil, "", tenant, expiresAt, ephemeral, labels); err != nil {
+	if err := s.insertAPIKey(
+		ctx, s.writeDB, username, keyID, keyHash, name, description, userGroups,
+		subscription, nil, "", tenant,
+		expiresAt, ephemeral, labels, origin,
+	); err != nil {
 		return err
 	}
 
@@ -218,6 +223,7 @@ func (s *PostgresStore) AddKeyWithSubscriptionIdentity(
 	expiresAt *time.Time,
 	ephemeral bool,
 	labels map[string]string,
+	origin KeyOrigin,
 	maxObservationAge time.Duration,
 ) error {
 	if keyID == "" {
@@ -299,7 +305,7 @@ func (s *PostgresStore) AddKeyWithSubscriptionIdentity(
 	if err := s.insertAPIKey(
 		ctx, tx, username, keyID, keyHash, name, description, userGroups,
 		subscription, &subscriptionIdentityID, subscriptionNamespace, tenant,
-		expiresAt, ephemeral, labels,
+		expiresAt, ephemeral, labels, origin,
 	); err != nil {
 		return err
 	}
@@ -326,6 +332,7 @@ func (s *PostgresStore) insertAPIKey(
 	expiresAt *time.Time,
 	ephemeral bool,
 	labels map[string]string,
+	origin KeyOrigin,
 ) error {
 	var labelsJSON []byte
 	var err error
@@ -343,9 +350,9 @@ func (s *PostgresStore) insertAPIKey(
 		INSERT INTO api_keys (
 			id, username, name, description, key_hash, user_groups, subscription,
 			subscription_id, subscription_namespace, tenant, status, created_at,
-			expires_at, ephemeral, labels
+			expires_at, ephemeral, labels, display_name, issuer
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11, $12, $13, $14)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11, $12, $13, $14, $15, $16)
 	`
 
 	var labelsParam any
@@ -360,7 +367,8 @@ func (s *PostgresStore) insertAPIKey(
 	_, err = db.ExecContext(ctx, query,
 		keyID, username, name, description, keyHash, pq.Array(userGroups),
 		subscription, subscriptionIdentityID, subscriptionNamespace, tenant,
-		time.Now().UTC(), expiresAt, ephemeral, labelsParam)
+		time.Now().UTC(), expiresAt, ephemeral, labelsParam,
+		origin.DisplayName, origin.Issuer)
 	if err != nil {
 		return fmt.Errorf("failed to insert API key: %w", err)
 	}
@@ -559,6 +567,11 @@ func (s *PostgresStore) Search(
 		argPos++
 	}
 
+	if filters.Owner != nil {
+		whereClauses, args, argPos = appendOwnerFilter(whereClauses, args, argPos, *filters.Owner)
+	}
+	whereClauses = appendIdentityFormatFilter(whereClauses, filters.IdentityFormat)
+
 	// Build final WHERE clause
 	whereClause := ""
 	if len(whereClauses) > 0 {
@@ -595,7 +608,7 @@ func (s *PostgresStore) Search(
 	effectiveStatusSelect := "CASE WHEN status = 'active' AND expires_at IS NOT NULL AND expires_at < NOW() THEN 'expired' ELSE status END"
 
 	query := fmt.Sprintf(`
-		SELECT id, name, description, subscription, tenant, username, created_at, expires_at, %s AS status, last_used_at, ephemeral, labels
+		SELECT id, name, description, subscription, tenant, username, created_at, expires_at, %s AS status, last_used_at, ephemeral, labels, display_name, issuer
 		FROM api_keys
 		%s
 		%s
@@ -625,6 +638,8 @@ func (s *PostgresStore) Search(
 				&lastUsedAt,
 				&key.Ephemeral,
 				&labelsJSON,
+				&key.DisplayName,
+				&key.Issuer,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("failed to scan API key: %w", err)
@@ -682,7 +697,7 @@ func (s *PostgresStore) Get(ctx context.Context, keyID string) (*ApiKey, error) 
 	query := `
 		SELECT id, name, description, username, subscription, subscription_id, subscription_namespace, tenant, created_at, expires_at,
 			CASE WHEN status = 'active' AND expires_at IS NOT NULL AND expires_at < NOW() THEN 'expired' ELSE status END AS status,
-			last_used_at, ephemeral, labels
+			last_used_at, ephemeral, labels, display_name, issuer
 		FROM api_keys
 		WHERE id = $1 AND tenant = $2
 	`
@@ -700,11 +715,14 @@ func (s *PostgresStore) Get(ctx context.Context, keyID string) (*ApiKey, error) 
 	var labelsJSON []byte
 	var subscriptionIdentityID, subscriptionNamespace sql.NullString
 
-	err := row.Scan(
+	columns := []any{
 		&k.ID, &k.Name, &description, &k.Username, &k.Subscription,
 		&subscriptionIdentityID, &subscriptionNamespace, &k.Tenant,
 		&createdAt, &expiresAt, &k.Status, &lastUsedAt, &k.Ephemeral, &labelsJSON,
-	)
+		&k.DisplayName, &k.Issuer,
+	}
+
+	err := row.Scan(columns...)
 	fallbackUsed := false
 	if err != nil && errors.Is(err, sql.ErrNoRows) {
 		// QueryRow surfaces a completed empty result as sql.ErrNoRows during Scan.
@@ -730,11 +748,7 @@ func (s *PostgresStore) Get(ctx context.Context, keyID string) (*ApiKey, error) 
 		s.logger.Warn("PostgreSQL read query failed; falling back to writable primary",
 			"operation", "get", "error", err)
 		row = s.writeDB.QueryRowContext(ctx, query, keyID, s.tenantName)
-		err = row.Scan(
-			&k.ID, &k.Name, &description, &k.Username, &k.Subscription,
-			&subscriptionIdentityID, &subscriptionNamespace, &k.Tenant,
-			&createdAt, &expiresAt, &k.Status, &lastUsedAt, &k.Ephemeral, &labelsJSON,
-		)
+		err = row.Scan(columns...)
 		fallbackUsed = true
 	}
 	if err != nil {
@@ -864,8 +878,9 @@ func (s *PostgresStore) GetByHash(ctx context.Context, keyHash string) (*ApiKey,
 
 // bulkRevokeWhereClause builds a parameterized WHERE clause for bulk revoke
 // operations. It dynamically adds username and/or subscription filters alongside
-// the mandatory tenant and status=active predicates.
-func (s *PostgresStore) bulkRevokeWhereClause(username, subscription string) (string, []any) {
+// the mandatory tenant and status=active predicates, and the owner when the keys
+// of one owner are revoked.
+func (s *PostgresStore) bulkRevokeWhereClause(username, subscription string, owner *Owner) (string, []any) {
 	conditions := []string{"tenant = $1", "status = 'active'", "deleted_at IS NULL", "(expires_at IS NULL OR expires_at > NOW())"}
 	args := []any{s.tenantName}
 	paramIdx := 2
@@ -878,6 +893,10 @@ func (s *PostgresStore) bulkRevokeWhereClause(username, subscription string) (st
 	if subscription != "" {
 		conditions = append(conditions, fmt.Sprintf("subscription = $%d", paramIdx))
 		args = append(args, subscription)
+		paramIdx++
+	}
+	if owner != nil {
+		conditions, args, _ = appendOwnerFilter(conditions, args, paramIdx, *owner)
 	}
 
 	return strings.Join(conditions, " AND "), args
@@ -895,11 +914,24 @@ func (s *PostgresStore) BulkRevoke(ctx context.Context, username, subscription, 
 	if username == "" && subscription == "" {
 		return 0, errors.New("at least one of username or subscription is required")
 	}
+	return s.bulkRevoke(ctx, username, subscription, nil, tenant, dryRun)
+}
+
+// BulkRevokeOwned is BulkRevoke for the keys of one owner.
+func (s *PostgresStore) BulkRevokeOwned(ctx context.Context, owner Owner, tenant string, dryRun bool) (int, error) {
+	if owner.Username == "" {
+		return 0, errors.New("the owner needs a user name")
+	}
+	return s.bulkRevoke(ctx, owner.Username, "", &owner, tenant, dryRun)
+}
+
+// bulkRevoke is BulkRevoke, narrowed to the keys of an owner when one is given.
+func (s *PostgresStore) bulkRevoke(ctx context.Context, username, subscription string, owner *Owner, tenant string, dryRun bool) (int, error) {
 	if tenant != s.tenantName {
 		return 0, fmt.Errorf("%w: attempted to revoke keys for tenant %q but store is scoped to %q", ErrTenantMismatch, tenant, s.tenantName)
 	}
 
-	where, args := s.bulkRevokeWhereClause(username, subscription)
+	where, args := s.bulkRevokeWhereClause(username, subscription, owner)
 	s.recordQuery("bulk_revoke", "write")
 
 	if dryRun {
@@ -1192,6 +1224,28 @@ func (s *PostgresStore) Close() error {
 		}
 	}
 	return writeErr
+}
+
+// appendOwnerFilter narrows a query to the keys of one owner. It is Owner.Owns
+// for a query.
+func appendOwnerFilter(whereClauses []string, args []any, argPos int, owner Owner) ([]string, []any, int) {
+	whereClauses = append(whereClauses, fmt.Sprintf("username = $%d AND issuer = $%d", argPos, argPos+1))
+	return whereClauses, append(args, owner.Username, owner.Issuer), argPos + 2
+}
+
+// appendIdentityFormatFilter goes by the issuer, which only keys owned by a subject have.
+func appendIdentityFormatFilter(whereClauses []string, format *string) []string {
+	if format == nil {
+		return whereClauses
+	}
+	switch *format {
+	case IdentityFormatSub:
+		return append(whereClauses, "issuer <> ''")
+	case IdentityFormatName:
+		return append(whereClauses, "issuer = ''")
+	default:
+		return whereClauses
+	}
 }
 
 func appendSubscriptionSearchFilters(

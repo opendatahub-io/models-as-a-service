@@ -21,17 +21,13 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
 )
 
 func TestAITenantValidator_ValidateCreate(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := maasv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add scheme: %v", err)
-	}
+	scheme := tenantWebhookScheme(t)
 
 	tests := []struct {
 		name        string
@@ -131,10 +127,7 @@ func TestAITenantValidator_ValidateCreate(t *testing.T) {
 }
 
 func TestAITenantValidator_ValidateUpdate(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := maasv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to add scheme: %v", err)
-	}
+	scheme := tenantWebhookScheme(t)
 
 	validator := &AITenantValidator{
 		Client:            fake.NewClientBuilder().WithScheme(scheme).Build(),

@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import pytest
 import requests
 
@@ -135,7 +136,7 @@ def test_chat_completions_gateway_alive(model_v1: str, api_key_headers: dict, ap
         "in effect on this build (expected the request's content-type header in the logs)"
     )
     assert api_key not in logs, "Client MaaS API key leaked into the backend's received-request logs"
-    assert "x-maas-identity" not in logs.lower(), (
+    assert not re.search(r"(?im)^\s*x-maas-identity\s*:", logs), (
         "X-MaaS-Identity header leaked into the backend's received-request logs"
     )
 

@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/middleware"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/token"
 )
 
@@ -61,6 +62,18 @@ func NewMiddleware(defaultTenant, tenantNamespace, gatewayName, gatewayNamespace
 			if organizationID := token.OrganizationIDFromContext(c); organizationID != "" {
 				attributes = append(attributes, attribute.String("organization.id", organizationID))
 			}
+			if identity, ok := token.InferenceIdentityFromContext(c); ok {
+				if identity.FairnessID != "" {
+					attributes = append(attributes, attribute.String("fairness_id", identity.FairnessID))
+				}
+				if identity.PriorityClass != "" {
+					attributes = append(attributes, attribute.String("priority_class", identity.PriorityClass))
+				}
+				if identity.IdentityResolutionOutcome != "" {
+					attributes = append(attributes, attribute.String("identity_resolution_outcome", identity.IdentityResolutionOutcome))
+				}
+			}
+			attributes = append(attributes, attribute.String("request_id", middleware.GetRequestID(c)))
 			span.SetAttributes(attributes...)
 
 			if status >= 500 {

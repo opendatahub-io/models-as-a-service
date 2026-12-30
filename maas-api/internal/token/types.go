@@ -31,9 +31,24 @@ type UserContext struct {
 	Groups         []string `json:"groups"`
 	Tenant         string   `json:"tenant"`
 	OrganizationID string   `json:"organizationId,omitempty"`
+	// DisplayName is stored with a new API key for display.
+	DisplayName string `json:"displayName,omitempty"`
+	// Issuer is set when the tenant identifies the user by the subject claim. Then
+	// Username and Issuer together are the owner of an API key. A login name and a
+	// Kubernetes user have no issuer.
+	Issuer string `json:"issuer,omitempty"`
 }
 
 const organizationIDContextKey = "organization_id"
+const inferenceIdentityContextKey = "inference_identity"
+
+// InferenceIdentity carries the authoritative identity fields resolved by
+// subscription selection. It is telemetry metadata, not an authorization input.
+type InferenceIdentity struct {
+	FairnessID                string
+	PriorityClass             string
+	IdentityResolutionOutcome string
+}
 
 // SetOrganizationID stores the resolved subscription organization ID on the
 // request context for access logs and tracing.
@@ -58,6 +73,26 @@ func OrganizationIDFromContext(c *gin.Context) string {
 		}
 	}
 	return ""
+}
+
+// SetInferenceIdentity stores the subscription-derived inference identity for
+// access logs and tracing after selection succeeds.
+func SetInferenceIdentity(c *gin.Context, identity InferenceIdentity) {
+	if identity.FairnessID == "" && identity.PriorityClass == "" && identity.IdentityResolutionOutcome == "" {
+		return
+	}
+	c.Set(inferenceIdentityContextKey, identity)
+}
+
+// InferenceIdentityFromContext returns identity fields resolved during this
+// request, or false when subscription selection did not succeed.
+func InferenceIdentityFromContext(c *gin.Context) (InferenceIdentity, bool) {
+	value, ok := c.Get(inferenceIdentityContextKey)
+	if !ok {
+		return InferenceIdentity{}, false
+	}
+	identity, ok := value.(InferenceIdentity)
+	return identity, ok
 }
 
 type Token struct {

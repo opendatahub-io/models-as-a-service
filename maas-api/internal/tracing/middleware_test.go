@@ -13,6 +13,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/middleware"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/token"
 	"github.com/opendatahub-io/models-as-a-service/maas-api/internal/tracing"
 )
@@ -96,6 +97,39 @@ func TestMiddleware_SpanWithResolvedOrganization(t *testing.T) {
 		}
 	}
 	t.Fatal("span is missing organization.id attribute")
+}
+
+// TestMiddleware_SpanWithInferenceIdentity verifies request IDs and the
+// subscription callback's inference identity share one stable attribute set.
+func TestMiddleware_SpanWithInferenceIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	exporter := setupTracingTest(t)
+
+	router := gin.New()
+	router.Use(middleware.RequestID(), tracing.NewMiddleware("default-tenant", "", "", ""))
+	router.POST("/internal/v1/subscriptions/select", func(c *gin.Context) {
+		token.SetInferenceIdentity(c, token.InferenceIdentity{
+			FairnessID:                "ai-tenant-redteam",
+			PriorityClass:             "critical",
+			IdentityResolutionOutcome: "subscription",
+		})
+		c.Status(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/internal/v1/subscriptions/select", nil)
+	req.Header.Set("X-Request-ID", "maas-request-123")
+	router.ServeHTTP(httptest.NewRecorder(), req)
+
+	spans := exporter.GetSpans()
+	require.Len(t, spans, 1)
+	attrs := make(map[string]string)
+	for _, attribute := range spans[0].Attributes {
+		attrs[string(attribute.Key)] = attribute.Value.AsString()
+	}
+	assert.Equal(t, "maas-request-123", attrs["request_id"])
+	assert.Equal(t, "ai-tenant-redteam", attrs["fairness_id"])
+	assert.Equal(t, "critical", attrs["priority_class"])
+	assert.Equal(t, "subscription", attrs["identity_resolution_outcome"])
 }
 
 // TestMiddleware_SpanDefaultTenantWithoutUserContext verifies that spans use

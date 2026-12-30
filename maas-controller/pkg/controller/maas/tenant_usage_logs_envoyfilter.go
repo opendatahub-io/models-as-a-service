@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer/yaml"
@@ -91,43 +92,92 @@ func (r *TenantReconciler) ensureUsageLogsEnvoyFilter(
 ) (string, error) {
 	tenantID, err := tenantreconcile.TenantIdentifierFor(tenant)
 	if err != nil {
+		setUsageLogsCondition(tenant, metav1.ConditionFalse, "UsageLogsReconcileFailed", err.Error())
 		return "", err
 	}
 	efName := tenantreconcile.UsageLogsEnvoyFilterName(tenantID)
 	gatewayName := platformContext.GatewayRef.Name
 
 	if !tenantreconcile.IsTelemetryEnabled(tenant.Spec.Telemetry) {
-		return "", r.deleteUsageLogsEnvoyFilterIfExists(ctx, log, efName)
+		if err := r.deleteUsageLogsEnvoyFilterIfExists(ctx, log, efName); err != nil {
+			setUsageLogsCondition(tenant, metav1.ConditionFalse, "UsageLogsCleanupFailed", err.Error())
+			return "", err
+		}
+		setUsageLogsCondition(tenant, metav1.ConditionFalse, "TelemetryDisabled",
+			"usage-logs EnvoyFilter is not deployed because tenant telemetry is disabled")
+		return "", nil
 	}
 
 	if r.MonitoringNamespace == "" {
 		log.V(1).Info("monitoring namespace not configured; skipping usage-logs EnvoyFilter")
+		setUsageLogsCondition(tenant, metav1.ConditionFalse, "MonitoringNamespaceNotConfigured",
+			"usage-logs EnvoyFilter is not deployed because the monitoring namespace is not configured")
 		return "", nil
 	}
 
-	applied, err := r.applyUsageLogsEnvoyFilter(ctx, log, tenant, mcfg, efName, gatewayName)
+	applied, err := r.applyUsageLogsEnvoyFilter(
+		ctx, log, tenant, mcfg, efName, platformContext.GatewayRef.Namespace, gatewayName)
 	if err != nil {
+		setUsageLogsCondition(tenant, metav1.ConditionFalse, "UsageLogsReconcileFailed", err.Error())
 		return "", err
 	}
 	if applied {
+		setUsageLogsCondition(tenant, metav1.ConditionTrue, "Applied",
+			"usage-logs EnvoyFilter is applied")
 		return "", nil
 	}
+	setUsageLogsCondition(tenant, metav1.ConditionFalse, "UsageLogsNotDeployed",
+		"Usage-logs EnvoyFilter not deployed: manifest or CRD not available")
 	return "Usage-logs EnvoyFilter not deployed: manifest or CRD not available", nil
 }
 
 func (r *TenantReconciler) deleteUsageLogsEnvoyFilterIfExists(ctx context.Context, log logr.Logger, efName string) error {
-	ef := &unstructured.Unstructured{}
-	ef.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
-	ef.SetName(efName)
-	ef.SetNamespace(r.GatewayNamespace)
-
-	if err := r.Delete(ctx, ef); err != nil {
-		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
+	filters := &unstructured.UnstructuredList{}
+	filters.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter.GroupVersion().WithKind("EnvoyFilterList"))
+	if err := r.List(ctx, filters); err != nil {
+		if apimeta.IsNoMatchError(err) {
 			return nil
 		}
-		return fmt.Errorf("failed to delete usage-logs EnvoyFilter %s: %w", efName, err)
+		return fmt.Errorf("failed to list usage-logs EnvoyFilters for %s: %w", efName, err)
 	}
-	log.Info("deleted usage-logs EnvoyFilter", "name", efName, "namespace", r.GatewayNamespace)
+
+	deleted := false
+	for i := range filters.Items {
+		ef := &filters.Items[i]
+		if ef.GetName() != efName {
+			continue
+		}
+		if err := r.Delete(ctx, ef); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("failed to delete usage-logs EnvoyFilter %s/%s: %w", ef.GetNamespace(), efName, err)
+		}
+		deleted = true
+		log.Info("deleted usage-logs EnvoyFilter", "name", efName, "namespace", ef.GetNamespace())
+	}
+	if !deleted {
+		log.V(1).Info("no usage-logs EnvoyFilter found", "name", efName)
+	}
+	return nil
+}
+
+func (r *TenantReconciler) deleteUsageLogsEnvoyFilterInNamespace(
+	ctx context.Context,
+	log logr.Logger,
+	efName, namespace string,
+) error {
+	stale := &unstructured.Unstructured{}
+	stale.SetGroupVersionKind(tenantreconcile.GVKEnvoyFilter)
+	stale.SetName(efName)
+	stale.SetNamespace(namespace)
+	if err := r.Delete(ctx, stale); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to delete usage-logs EnvoyFilter %s/%s: %w", namespace, efName, err)
+	}
+	log.Info("deleted stale usage-logs EnvoyFilter", "name", efName, "namespace", namespace)
 	return nil
 }
 
@@ -136,7 +186,7 @@ func (r *TenantReconciler) applyUsageLogsEnvoyFilter(
 	log logr.Logger,
 	tenant *maasv1alpha1.MaasTenantConfig,
 	mcfg *maasv1alpha1.Config,
-	efName, gatewayName string,
+	efName, gatewayNamespace, gatewayName string,
 ) (bool, error) {
 	manifestPath := usageLogsEnvoyFilterManifestPath
 	if r.UsageLogsManifestPath != "" {
@@ -196,6 +246,9 @@ func (r *TenantReconciler) applyUsageLogsEnvoyFilter(
 	if err := tenantreconcile.PatchUsageLogsEnvoyFilterWorkloadSelector(ef, gatewayName); err != nil {
 		return false, fmt.Errorf("patch workloadSelector gateway in EnvoyFilter: %w", err)
 	}
+	if err := tenantreconcile.PatchUsageLogsWasmPluginAnchor(ef, gatewayNamespace, gatewayName); err != nil {
+		return false, fmt.Errorf("patch WasmPlugin gateway anchor in EnvoyFilter: %w", err)
+	}
 
 	// Attribute usage records to the per-tenant workload namespace, not the gateway
 	// namespace the EnvoyFilter itself lives in.
@@ -211,17 +264,17 @@ func (r *TenantReconciler) applyUsageLogsEnvoyFilter(
 	}
 
 	ef.SetName(efName)
-	ef.SetNamespace(r.GatewayNamespace)
+	ef.SetNamespace(gatewayNamespace)
 	applyUsageLogsEnvoyFilterMetadata(ef, tenant)
 	// Config is the controller owner, same as gateway TelemetryPolicy via ApplyRendered,
 	// so deleting Config garbage-collects the per-tenant usage-logs filter.
 	if err := setUsageLogsEnvoyFilterConfigOwner(mcfg, ef, r.Scheme); err != nil {
 		var already *controllerutil.AlreadyOwnedError
 		if !errors.As(err, &already) {
-			return false, fmt.Errorf("set controller reference (Config) on EnvoyFilter %s/%s: %w", r.GatewayNamespace, efName, err)
+			return false, fmt.Errorf("set controller reference (Config) on EnvoyFilter %s/%s: %w", gatewayNamespace, efName, err)
 		}
 		log.Info("skipping Config controller reference: EnvoyFilter already owned by another controller",
-			"name", efName, "namespace", r.GatewayNamespace, "existingOwner", already)
+			"name", efName, "namespace", gatewayNamespace, "existingOwner", already)
 	}
 
 	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(ef), client.ForceOwnership, client.FieldOwner("maas-controller")); err != nil {
@@ -231,9 +284,14 @@ func (r *TenantReconciler) applyUsageLogsEnvoyFilter(
 		}
 		return false, fmt.Errorf("apply usage-logs EnvoyFilter %s: %w", efName, err)
 	}
+	if r.GatewayNamespace != "" && r.GatewayNamespace != gatewayNamespace {
+		if err := r.deleteUsageLogsEnvoyFilterInNamespace(ctx, log, efName, r.GatewayNamespace); err != nil {
+			return false, fmt.Errorf("remove stale usage-logs EnvoyFilter: %w", err)
+		}
+	}
 
 	log.V(1).Info("applied usage-logs EnvoyFilter",
-		"name", efName, "namespace", r.GatewayNamespace,
+		"name", efName, "namespace", gatewayNamespace,
 		"gateway", gatewayName, "collector", collectorAddress,
 		"serviceNamespace", tenant.GetNamespace())
 	return true, nil

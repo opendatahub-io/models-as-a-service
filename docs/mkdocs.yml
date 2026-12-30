@@ -59,7 +59,6 @@ nav:
       - Upgrade to 3.4: migration/upgrade-to-3.4.md
       - Upgrade to 3.5: migration/upgrade-to-3.5.md
       - Upgrade to 3.6: migration/upgrade-to-3.6.md
-      - Upgrade to 3.7: migration/upgrade-to-3.7.md
   - Concepts:
     - Architecture: concepts/architecture.md
     - Multi-Tenancy: concepts/multi-tenancy.md
@@ -124,7 +123,7 @@ nav:
     - MaaS API (Swagger): reference/api-reference.md
     - MaaS CRDs:
       - MaaSModelRef: reference/crds/maas-model-ref.md
-      - ExternalModel: reference/crds/external-model.md
+      - ExternalModel and ExternalProvider: reference/crds/external-model.md
       - MaaSAuthPolicy: reference/crds/maas-auth-policy.md
       - MaaSSubscription: reference/crds/maas-subscription.md
       - AITenant: reference/crds/ai-tenant.md

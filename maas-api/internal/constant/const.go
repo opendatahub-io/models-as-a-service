@@ -20,6 +20,8 @@ const (
 	HeaderGroup          = "X-MaaS-Group"
 	HeaderIdentity       = "X-MaaS-Identity"
 	HeaderOrganizationID = "X-MaaS-Organization-Id"
+	HeaderDisplayName    = "X-MaaS-Display-Name"
+	HeaderIssuer         = "X-MaaS-Issuer"
 
 	// API Key configuration defaults.
 	// APIKeyPrefix is the recognizable prefix for inference API keys.

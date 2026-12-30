@@ -306,7 +306,9 @@ func registerHandlers(
 		log.Fatal("Failed to create model manager", "error", err)
 	}
 
-	tokenHandler := token.NewHandler(log, cfg.TenantName)
+	tokenHandler := token.NewHandler(log, cfg.TenantName).WithIdentityMode(func() (bool, error) {
+		return tenant.UsesOIDCSubject(cluster.AITenantGetter, cfg.AITenantNamespace, cfg.AITenantName)
+	})
 	modelsHandler := handlers.NewModelsHandler(log, modelManager, subscriptionSelector, cluster.MaaSModelRefLister, metricsRecorder)
 	subscriptionHandler := subscription.NewHandler(log, subscriptionSelector, metricsRecorder)
 
@@ -395,7 +397,11 @@ func registerHandlers(
 	// Non-OIDC authentication methods reach maas-api through the gateway's
 	// trusted username/group headers. GetMe prefers the verified OIDC envelope
 	// when it is available.
-	v1Routes.GET("/me", append(optionalAuthMiddleware, tokenHandler.GetMe)...)
+	v1Routes.GET("/me",
+		tokenHandler.ExtractVerifiedIdentityOptional(),
+		tokenHandler.ExtractUserInfoForMe(),
+		middleware.TenantLogger(log, tenantLogCfg),
+		tokenHandler.GetMe)
 
 	// Subscription listing routes use optional auth so they can return an empty
 	// list when no LLMInferenceService is deployed (same rationale as /v1/models).

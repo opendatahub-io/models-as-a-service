@@ -21,12 +21,12 @@ When the [MaaS controller](https://github.com/opendatahub-io/models-as-a-service
 
 1. The MaaS API discovers **MaaSModelRef** custom resources **cluster-wide** (all namespaces) using a cached lister (informer-backed).
 
-2. For each MaaSModelRef, it reads **id** (`metadata.name`), **url** (`status.endpoint`), **ready** (`status.phase == "Ready"`), and **namespace** (`metadata.namespace`, returned as `ownedBy`). The controller populates `status.endpoint` and `status.phase` from the underlying backend.
+2. The API considers a MaaSModelRef ready for listing only when its `Ready` condition is `True`.
 
 3. **Access validation**: The API probes each model’s `/v1/models` endpoint with the client’s Authorization header. Models returning **2xx** or **405** are included; **401/403/404** are excluded. Each probe must respond within the access check timeout (default 15 seconds); models that do not respond in time are excluded (fail-closed). See [Access Check Timeout](#access-check-timeout) to tune this value.
 
     !!! note "ExternalModel bypass"
-        ExternalModel kinds are included if `status.phase == "Ready"` without probe validation.
+        ExternalModel kinds are included if the `Ready` condition is `True`, without probe validation.
 
 4. For each model, the API reads **annotations** from the MaaSModelRef to populate `modelDetails` in the response (display name, description, use case, context window, model capabilities). See [MaaSModelRef annotations](../reference/crds/maas-model-ref.md#annotations) for the full list.
 
@@ -176,13 +176,13 @@ To have models appear via the **MaaSModelRef** flow:
             kind: LLMInferenceService
             name: my-llm-isvc-name   # References resource in same namespace
 
-4. The controller reconciles the MaaSModelRef and sets `status.endpoint` and `status.phase`. The MaaS API will then include this model in GET /v1/models when it lists MaaSModelRef CRs.
+4. Include the MaaSModelRef in a MaaSSubscription and grant access through a MaaSAuthPolicy. Once the controller reports `Ready=True`, check `GET /v1/models` as a subscriber.
 
 You can use the [maas-system samples](https://github.com/opendatahub-io/models-as-a-service/tree/main/docs/samples/maas-system) as a template; the install script deploys LLMInferenceService + MaaSModelRef + MaaSAuthPolicy + MaaSSubscription together so dependencies resolve correctly.
 
 ## MaaSModelRef Status and Phases
 
-The controller populates `status.endpoint` and `status.phase` during reconciliation. The API uses these fields when listing models.
+The controller writes `status.phase` alongside the `Ready` condition. The API uses the condition even when its `observedGeneration` is older than `metadata.generation`. If the condition is missing, the API omits the model even if the phase says `Ready`.
 
 **Phase values:**
 

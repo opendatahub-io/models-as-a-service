@@ -155,10 +155,10 @@ func newFakeRows(query string) *fakeRows {
 	if strings.Contains(query, "WHERE id = $1") {
 		created := time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC)
 		return &fakeRows{
-			columns: make([]string, 14),
+			columns: make([]string, 16),
 			rows: [][]driver.Value{{
 				"key-id", "key-name", nil, "user", "subscription", nil, nil, "tenant",
-				created, nil, StatusActive, nil, false, nil,
+				created, nil, StatusActive, nil, false, nil, "", "",
 			}},
 		}
 	}
@@ -235,7 +235,7 @@ func TestPostgresStore_MutationsUseWritePool(t *testing.T) {
 			name: "add key",
 			call: func(store *PostgresStore) error {
 				return store.AddKey(ctx, "user", "key-id", "hash", "name", "", nil,
-					"subscription", "test-tenant", nil, false, nil)
+					"subscription", "test-tenant", nil, false, nil, KeyOrigin{})
 			},
 		},
 		{
@@ -489,7 +489,7 @@ func TestPostgresStore_APIKeyVerificationUsesReplicaSnapshot(t *testing.T) {
 
 	keyHash := "hash"
 	require.NoError(t, store.AddKey(ctx, "user", "key-id", keyHash, "name", "", nil,
-		"subscription", "test-tenant", nil, false, nil))
+		"subscription", "test-tenant", nil, false, nil, KeyOrigin{}))
 	require.NoError(t, store.Revoke(ctx, "key-id"))
 
 	// The fake read connector intentionally keeps returning the pre-revocation snapshot.

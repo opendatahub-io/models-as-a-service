@@ -22,6 +22,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -356,21 +357,121 @@ func TestFetchOIDCConfig_AccessTokenPurposePair(t *testing.T) {
 	assert.Nil(t, config, "purpose claim and value must be configured together")
 }
 
+// The claim follows the AITenant, and stays the login name until its controller has recorded a choice.
+func TestFetchOIDCConfig_UseOIDCSub(t *testing.T) {
+	const namespace = "ai-tenant-team-a"
+	recorded := []metav1.Condition{{Type: tenantreconcile.ConditionOIDCIdentityModeDefaulted, Status: metav1.ConditionTrue}}
+
+	for name, tc := range map[string]struct {
+		annotations map[string]string
+		conditions  []metav1.Condition
+		want        bool
+	}{
+		"not recorded yet":        {want: false},
+		"recorded":                {conditions: recorded, want: true},
+		"recorded, opted out":     {conditions: recorded, annotations: map[string]string{tenantreconcile.AnnotationUseOIDCSub: "false"}, want: false},
+		"recorded, explicit true": {conditions: recorded, annotations: map[string]string{tenantreconcile.AnnotationUseOIDCSub: "true"}, want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := maasAuthPolicyOIDCTestScheme(t)
+			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+				&maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+					Name:      maasv1alpha1.MaasTenantConfigInstanceName,
+					Namespace: namespace,
+					Labels: map[string]string{
+						tenantreconcile.LabelManagedByAITenant: "true",
+						tenantreconcile.LabelTenantName:        "team-a",
+						tenantreconcile.LabelTenantNamespace:   namespace,
+					},
+					Annotations: map[string]string{
+						tenantreconcile.AnnotationAITenantName:      "team-a",
+						tenantreconcile.AnnotationAITenantNamespace: tenantreconcile.DefaultAITenantNamespace,
+					},
+				}},
+				&maasv1alpha1.AITenant{
+					ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: tenantreconcile.DefaultAITenantNamespace, Annotations: tc.annotations},
+					Spec: maasv1alpha1.AITenantSpec{OIDC: &maasv1alpha1.TenantExternalOIDCConfig{
+						IssuerURL: "https://keycloak.example.com/realms/test", ClientID: "maas-client", TTL: 300,
+					}},
+					Status: maasv1alpha1.AITenantStatus{
+						GatewayRef: maasv1alpha1.TenantGatewayRef{Namespace: "test-gateway-ns", Name: "test-gateway"},
+						Conditions: tc.conditions,
+					},
+				},
+			).Build()
+			reconciler := &MaaSAuthPolicyReconciler{
+				Client: client, Scheme: scheme, TenantNamespace: "models-as-a-service", TenantNamespaceDiscoveryEnabled: true,
+			}
+
+			config := reconciler.fetchOIDCConfig(t.Context(), logr.Discard(), namespace)
+
+			require.NotNil(t, config)
+			assert.Equal(t, tc.want, config.UseOIDCSub)
+		})
+	}
+}
+
+// The user name of a JWT comes from its own claims, user.username is for TokenReview.
+func TestTokenUsernameFollowsIdentityType(t *testing.T) {
+	identity := map[string]any{
+		"iss":  "https://keycloak.example.com/realms/test",
+		"user": map[string]any{"username": "kubernetes-user"},
+	}
+	authorizationJSON := gatewayAuthorizationJSON(t, map[string]any{"auth": map[string]any{"identity": identity}})
+
+	for name, expression := range map[string]string{"login name": celTokenLoginName, "subject": celTokenSubject} {
+		t.Run(name, func(t *testing.T) {
+			value, err := compileAuthorinoCEL(t, expression).ResolveFor(authorizationJSON)
+
+			require.Error(t, err)
+			assert.Nil(t, value)
+		})
+	}
+}
+
+// Authorino cancels a priority group when one of its headers or filters fails, so the user name
+// shares its group only with the issuer: maas-api needs both for the owner of an API key, and
+// the issuer cannot fail.
+func TestBuildGatewayAuthPolicySpec_UsernameHasItsOwnPriority(t *testing.T) {
+	obj := gatewayAuthPolicySpecTestObject(t, &oidcConfig{IssuerURL: "https://issuer.example.com", ClientID: "maas-client", UseOIDCSub: true})
+	const username, issuer = "X-MaaS-Username-Token", "X-MaaS-Issuer"
+	owner := map[string]any{}
+	var others []any
+	for _, kind := range []string{"headers", "filters"} {
+		for name, config := range nestedMapRequired(t, obj, "spec", "defaults", "rules", "response", "success", kind) {
+			config, ok := config.(map[string]any)
+			require.True(t, ok)
+			if name == username || name == issuer {
+				owner[name] = config["priority"]
+				continue
+			}
+			others = append(others, config["priority"])
+		}
+	}
+
+	require.NotNil(t, owner[username])
+	assert.Equal(t, owner[username], owner[issuer])
+	assert.NotContains(t, others, owner[username])
+}
+
 func TestCELExpressions_SupportOIDC(t *testing.T) {
 	// Test that CEL expressions include OIDC identity fields
-	assert.Contains(t, celUserID, "auth.identity.preferred_username",
-		"celUserID should check for OIDC preferred_username")
-	assert.Contains(t, celUserID, "auth.identity.sub",
-		"celUserID should check for OIDC sub claim")
-	assert.Contains(t, celUserID, "auth.identity.user.username",
-		"celUserID should fall back to K8s user.username")
-
-	assert.Contains(t, celUsername, "auth.identity.preferred_username",
-		"celUsername should check for OIDC preferred_username")
-	assert.Contains(t, celUsername, "auth.identity.sub",
-		"celUsername should check for OIDC sub claim")
-	assert.Contains(t, celUsername, "auth.identity.user.username",
-		"celUsername should fall back to K8s user.username")
+	for name, expression := range map[string]string{
+		"celUserID":   celUserID(celTokenLoginName),
+		"celUsername": celUsername(celTokenLoginName),
+	} {
+		assert.Contains(t, expression, "auth.identity.preferred_username", "%s should check for OIDC preferred_username", name)
+		assert.Contains(t, expression, "auth.identity.sub", "%s should check for OIDC sub claim", name)
+		assert.Contains(t, expression, "auth.identity.user.username", "%s should fall back to K8s user.username", name)
+	}
+	for name, expression := range map[string]string{
+		"celUserID":   celUserID(celTokenSubject),
+		"celUsername": celUsername(celTokenSubject),
+	} {
+		assert.NotContains(t, expression, "preferred_username", "%s should ignore the login name", name)
+		assert.Contains(t, expression, "auth.identity.sub", "%s should use the OIDC sub claim", name)
+		assert.Contains(t, expression, "auth.identity.user.username", "%s should use K8s user.username", name)
+	}
 
 	assert.Contains(t, celGroups, "auth.identity.groups",
 		"celGroups should check for OIDC groups claim")
@@ -403,21 +504,23 @@ func TestCELExpressions_SupportOIDC(t *testing.T) {
 }
 
 func TestCELExpressions_UserIDVsUsername(t *testing.T) {
-	// Test that celUserID uses userId (UUID for cache keys)
-	assert.Contains(t, celUserID, "auth.metadata.apiKeyValidation.userId",
-		"celUserID should use userId for API key cache keys (UUID)")
+	for _, tokenUsername := range []string{celTokenLoginName, celTokenSubject} {
+		// Test that celUserID uses userId (UUID for cache keys)
+		assert.Contains(t, celUserID(tokenUsername), "auth.metadata.apiKeyValidation.userId",
+			"celUserID should use userId for API key cache keys (UUID)")
 
-	// Test that celUsername uses username (service account name for authz)
-	assert.Contains(t, celUsername, "auth.metadata.apiKeyValidation.username",
-		"celUsername should use username for API key authorization (service account name)")
+		// Test that celUsername uses username (service account name for authz)
+		assert.Contains(t, celUsername(tokenUsername), "auth.metadata.apiKeyValidation.username",
+			"celUsername should use username for API key authorization (service account name)")
 
-	// Verify celUserID does NOT use .username (it should use .userId)
-	assert.NotContains(t, celUserID, "apiKeyValidation.username",
-		"celUserID should NOT use username field")
+		// Verify celUserID does NOT use .username (it should use .userId)
+		assert.NotContains(t, celUserID(tokenUsername), "apiKeyValidation.username",
+			"celUserID should NOT use username field")
 
-	// Verify celUsername does NOT use .userId (it should use .username)
-	assert.NotContains(t, celUsername, "apiKeyValidation.userId",
-		"celUsername should NOT use userId field")
+		// Verify celUsername does NOT use .userId (it should use .username)
+		assert.NotContains(t, celUsername(tokenUsername), "apiKeyValidation.userId",
+			"celUsername should NOT use userId field")
+	}
 }
 
 func TestCELExpressions_OrderMatters(t *testing.T) {
@@ -425,8 +528,9 @@ func TestCELExpressions_OrderMatters(t *testing.T) {
 	// This is important because OIDC and K8s identity structures differ
 
 	// For username: should check preferred_username before user.username
-	preferredIdx := findSubstring(celUserID, "preferred_username")
-	userUsernameIdx := findSubstring(celUserID, "user.username")
+	userID := celUserID(celTokenLoginName)
+	preferredIdx := findSubstring(userID, "preferred_username")
+	userUsernameIdx := findSubstring(userID, "user.username")
 	assert.True(t, preferredIdx >= 0, "should check for preferred_username")
 	assert.True(t, userUsernameIdx >= 0, "should check for user.username")
 	assert.True(t, preferredIdx < userUsernameIdx,

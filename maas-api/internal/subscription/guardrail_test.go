@@ -355,7 +355,10 @@ func selectionSubscription() *unstructured.Unstructured {
 			"owner":     map[string]any{"groups": []any{map[string]any{"name": "users"}}},
 			"modelRefs": []any{map[string]any{"namespace": "models", "name": "qwen3"}},
 		},
-		"status": map[string]any{"phase": "Active"},
+		"status": map[string]any{
+			"phase":      PhaseActive,
+			"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+		},
 	})
 }
 

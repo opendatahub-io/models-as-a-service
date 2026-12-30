@@ -332,6 +332,8 @@ func TestGatewayAuthPolicyDeniesClientIdentityHeaders(t *testing.T) {
 		"x-maas-group",
 		"x-maas-exact-groups",
 		"x-maas-keyname",
+		"x-maas-display-name",
+		"x-maas-issuer",
 		"x-maas-subscription-rate-limit-id",
 		"x-maas-organization-id",
 		"x-maas-cost-center",

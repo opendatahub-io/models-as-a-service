@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	maasv1alpha1 "github.com/opendatahub-io/models-as-a-service/maas-controller/api/maas/v1alpha1"
@@ -17,6 +18,17 @@ const (
 
 	// AnnotationAITenantNamespace identifies the namespace of the owning AITenant.
 	AnnotationAITenantNamespace = "maas.opendatahub.io/aitenant-namespace"
+
+	// AnnotationUseOIDCSub on an AITenant selects the claim that identifies the
+	// tenant's external OIDC users. "false" keeps the login name
+	// (preferred_username); any other value, or no annotation, selects the
+	// subject (sub). It has no effect until OIDCIdentityModeRecorded.
+	AnnotationUseOIDCSub = "maas.opendatahub.io/use-oidc-sub"
+
+	// ConditionOIDCIdentityModeDefaulted on an AITenant records that the AITenant
+	// controller has chosen the default for AnnotationUseOIDCSub. It is written
+	// once and never changed, so that removing the annotation later sticks.
+	ConditionOIDCIdentityModeDefaulted = "OIDCIdentityModeDefaulted"
 
 	// AnnotationPayloadProcessingType selects the tenant payload-processing dataplane on
 	// MaasTenantConfig. Default (absent or "praxis") skips legacy IPP reconciliation so
@@ -40,9 +52,13 @@ const (
 type PlatformContext struct {
 	GatewayRef   maasv1alpha1.TenantGatewayRef
 	ExternalOIDC *maasv1alpha1.TenantExternalOIDCConfig
-	SkipIPP      bool
-	Source       string
-	ClusterID    string
+	// UseOIDCSub reports whether external OIDC users are identified by the
+	// subject claim rather than the login name. It is never set for a legacy
+	// Tenant.
+	UseOIDCSub bool
+	SkipIPP    bool
+	Source     string
+	ClusterID  string
 	// SubscriptionIdentityMode is the controller-wide subscription identity
 	// lifecycle phase.
 	SubscriptionIdentityMode string
@@ -123,9 +139,26 @@ func resolveAITenantPlatformContext(ctx context.Context, c client.Reader, tenant
 	return PlatformContext{
 		GatewayRef:   ref,
 		ExternalOIDC: aitenant.Spec.OIDC.DeepCopy(),
+		UseOIDCSub:   usesOIDCSub(&aitenant),
 		SkipIPP:      resolveSkipIPP(tenant),
 		Source:       "aitenant",
 	}, nil
+}
+
+// OIDCIdentityModeRecorded reports whether the AITenant controller has chosen
+// the default claim that identifies the tenant's external OIDC users.
+func OIDCIdentityModeRecorded(aitenant *maasv1alpha1.AITenant) bool {
+	return apimeta.FindStatusCondition(aitenant.Status.Conditions, ConditionOIDCIdentityModeDefaulted) != nil
+}
+
+// usesOIDCSub keeps the login name until the mode is recorded. After an upgrade
+// an existing tenant has neither the annotation nor the condition for a moment.
+// Its user would lose sight of an API key created under the subject then.
+//
+// maas-api has a copy of this rule in internal/tenant/identity_mode.go. Both are
+// tested with testdata/oidc_identity_mode.json.
+func usesOIDCSub(aitenant *maasv1alpha1.AITenant) bool {
+	return OIDCIdentityModeRecorded(aitenant) && annotationValue(aitenant, AnnotationUseOIDCSub) != "false"
 }
 
 func resolveSkipIPP(tenant client.Object) bool {

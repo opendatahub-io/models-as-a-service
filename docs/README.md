@@ -36,36 +36,24 @@ To build and preview the documentation website locally, follow these steps:
 
 ### Installation
 
-1. Install MkDocs and required plugins:
+From the repository root, create a virtual environment and install the same locked dependencies as CI.
 
 ```bash
-pip install -r requirements.txt
-```
-
-Or install individually:
-
-```bash
-pip install mkdocs
-pip install mkdocs-material
-pip install mkdocs-git-revision-date-localized-plugin
-pip install mike
+cd docs
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
 ### Building and Serving
 
-1. Navigate to the docs directory (where `mkdocs.yml` is located):
-
-```bash
-cd /path/to/models-as-a-service/docs
-```
-
-2. Start the development server:
+Start the development server from `docs/` with the virtual environment active.
 
 ```bash
 mkdocs serve
 ```
 
-3. Open your browser and navigate to `http://127.0.0.1:8000`
+Open `http://127.0.0.1:8000` in your browser.
 
 The documentation will automatically reload when you make changes to the source files.
 
@@ -78,6 +66,12 @@ mkdocs build
 ```
 
 This will create a `site/` directory with the generated HTML files.
+
+### Updating Dependencies
+
+Edit `requirements.in` and run the `uv pip compile` command at the top of `requirements.txt` from `docs/`.
+Add `--upgrade` to refresh all pinned versions. Install the updated lock in a fresh virtual environment
+and run `mkdocs build` before committing the changes.
 
 ### Configuration
 

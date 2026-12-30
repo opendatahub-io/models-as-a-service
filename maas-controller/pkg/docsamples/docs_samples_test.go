@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 
+	kservev1alpha2 "github.com/kserve/kserve/pkg/apis/serving/v1alpha2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,6 +43,12 @@ var _ = Describe("Documentation samples", func() {
 
 			obj := doc.obj.DeepCopy()
 			gvk := obj.GroupVersionKind()
+			// Both versions pass admission. The pinned KServe predates the fix for
+			// losing status.router on v1alpha1 writes (https://github.com/kserve/kserve/pull/6881).
+			if gvk.GroupKind() == kservev1alpha2.LLMInferenceServiceGVK.GroupKind() {
+				Expect(gvk).To(Equal(kservev1alpha2.LLMInferenceServiceGVK),
+					"LLMInferenceService samples must use the API version watched by maas-controller")
+			}
 
 			mapping, err := envTest.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
 			Expect(err).NotTo(HaveOccurred(), "no API available for %s - install its CRD in sampleCRDs", gvk)

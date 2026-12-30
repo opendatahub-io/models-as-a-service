@@ -51,8 +51,9 @@ func (c conflictingPolicyInfo) String() string {
 // the same HTTPRoutes used by MaaS-governed models. These "rogue" policies can
 // interfere with MaaS authentication/authorization enforcement.
 func (r *MaaSAuthPolicyReconciler) detectConflictingAuthPolicies(ctx context.Context, log logr.Logger, policy *maasv1alpha1.MaaSAuthPolicy) ([]conflictingPolicyInfo, error) {
-	var conflicts []conflictingPolicyInfo
-
+	// A pending policy polls regularly. List AuthPolicies once per route
+	// namespace even when several models resolve to the same route.
+	routes := make(map[string]map[string]maasv1alpha1.ModelRef)
 	for _, ref := range policy.Spec.ModelRefs {
 		httpRouteName, httpRouteNS, err := findHTTPRouteForModel(ctx, r.Client, ref.Namespace, ref.Name)
 		if err != nil {
@@ -62,22 +63,19 @@ func (r *MaaSAuthPolicyReconciler) detectConflictingAuthPolicies(ctx context.Con
 			return nil, fmt.Errorf("resolve HTTPRoute for model %s/%s: %w", ref.Namespace, ref.Name, err)
 		}
 
-		modelConflicts, err := r.findConflictsForHTTPRoute(ctx, log, httpRouteName, httpRouteNS, ref.Name, ref.Namespace)
+		if routes[httpRouteNS] == nil {
+			routes[httpRouteNS] = make(map[string]maasv1alpha1.ModelRef)
+		}
+		routes[httpRouteNS][httpRouteName] = ref
+	}
+
+	var conflicts []conflictingPolicyInfo
+	for ns, models := range routes {
+		found, err := r.findConflictsForHTTPRoutes(ctx, log, ns, models)
 		if err != nil {
 			return nil, err
 		}
-		conflicts = append(conflicts, modelConflicts...)
-	}
-
-	// Deduplicate: one rogue AuthPolicy can appear multiple times when
-	// multiple modelRefs resolve to the same HTTPRoute.
-	uniq := make(map[string]conflictingPolicyInfo, len(conflicts))
-	for _, c := range conflicts {
-		uniq[c.Namespace+"/"+c.Name] = c
-	}
-	conflicts = conflicts[:0]
-	for _, c := range uniq {
-		conflicts = append(conflicts, c)
+		conflicts = append(conflicts, found...)
 	}
 
 	sort.Slice(conflicts, func(i, j int) bool {
@@ -88,9 +86,8 @@ func (r *MaaSAuthPolicyReconciler) detectConflictingAuthPolicies(ctx context.Con
 	return conflicts, nil
 }
 
-// findConflictsForHTTPRoute lists all AuthPolicies in the given namespace and returns
-// any that target the specified HTTPRoute but are not managed by MaaS.
-func (r *MaaSAuthPolicyReconciler) findConflictsForHTTPRoute(ctx context.Context, log logr.Logger, httpRouteName, httpRouteNS, modelName, modelNS string) ([]conflictingPolicyInfo, error) {
+// findConflictsForHTTPRoutes returns unmanaged AuthPolicies targeting the given routes.
+func (r *MaaSAuthPolicyReconciler) findConflictsForHTTPRoutes(ctx context.Context, log logr.Logger, httpRouteNS string, models map[string]maasv1alpha1.ModelRef) ([]conflictingPolicyInfo, error) {
 	allAPs := &unstructured.UnstructuredList{}
 	allAPs.SetGroupVersionKind(schema.GroupVersionKind{Group: "kuadrant.io", Version: "v1", Kind: "AuthPolicyList"})
 	if err := r.List(ctx, allAPs, client.InNamespace(httpRouteNS)); err != nil {
@@ -112,20 +109,20 @@ func (r *MaaSAuthPolicyReconciler) findConflictsForHTTPRoute(ctx context.Context
 		targetRefKind, _, _ := unstructured.NestedString(ap.Object, "spec", "targetRef", "kind")
 		targetRefGroup, _, _ := unstructured.NestedString(ap.Object, "spec", "targetRef", "group")
 
-		if targetRefName == httpRouteName &&
+		if model, ok := models[targetRefName]; ok &&
 			targetRefKind == "HTTPRoute" &&
 			targetRefGroup == "gateway.networking.k8s.io" {
 			conflicts = append(conflicts, conflictingPolicyInfo{
 				Name:          ap.GetName(),
 				Namespace:     ap.GetNamespace(),
-				HTTPRouteName: httpRouteName,
-				Model:         modelName,
-				ModelNS:       modelNS,
+				HTTPRouteName: targetRefName,
+				Model:         model.Name,
+				ModelNS:       model.Namespace,
 			})
 			log.Info("detected conflicting AuthPolicy on MaaS auth surface",
 				"conflictingPolicy", ap.GetNamespace()+"/"+ap.GetName(),
-				"httpRoute", httpRouteNS+"/"+httpRouteName,
-				"model", modelNS+"/"+modelName)
+				"httpRoute", httpRouteNS+"/"+targetRefName,
+				"model", model.Namespace+"/"+model.Name)
 		}
 	}
 	return conflicts, nil

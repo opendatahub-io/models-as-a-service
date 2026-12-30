@@ -59,6 +59,7 @@ func (m *MockStore) AddKey(
 	expiresAt *time.Time,
 	ephemeral bool,
 	labels map[string]string,
+	origin KeyOrigin,
 ) error {
 	if keyID == "" {
 		return ErrEmptyJTI
@@ -88,6 +89,8 @@ func (m *MockStore) AddKey(
 			ID:           keyID,
 			Name:         name,
 			Description:  description,
+			DisplayName:  origin.DisplayName,
+			Issuer:       origin.Issuer,
 			Subscription: subscription,
 			Tenant:       tenant,
 			Groups:       userGroups,
@@ -121,6 +124,7 @@ func (m *MockStore) AddKeyWithSubscriptionIdentity(
 	expiresAt *time.Time,
 	ephemeral bool,
 	labels map[string]string,
+	origin KeyOrigin,
 	maxObservationAge time.Duration,
 ) error {
 	if subscriptionIdentityID == "" || subscriptionNamespace == "" {
@@ -139,7 +143,7 @@ func (m *MockStore) AddKeyWithSubscriptionIdentity(
 	}
 	m.mu.Unlock()
 
-	if err := m.AddKey(ctx, username, keyID, keyHash, name, description, userGroups, subscription, tenant, expiresAt, ephemeral, labels); err != nil {
+	if err := m.AddKey(ctx, username, keyID, keyHash, name, description, userGroups, subscription, tenant, expiresAt, ephemeral, labels, origin); err != nil {
 		return err
 	}
 
@@ -445,6 +449,15 @@ func (m *MockStore) Search(
 		allKeys = filtered
 	}
 
+	if filters.Owner != nil {
+		allKeys = slices.DeleteFunc(allKeys, func(k ApiKey) bool { return !filters.Owner.Owns(&k) })
+	}
+
+	if filters.IdentityFormat != nil && *filters.IdentityFormat != "" {
+		hasSubject := *filters.IdentityFormat == IdentityFormatSub
+		allKeys = slices.DeleteFunc(allKeys, func(k ApiKey) bool { return (k.Issuer != "") != hasSubject })
+	}
+
 	// Sort keys
 	sort.Slice(allKeys, func(i, j int) bool {
 		return compareKeys(allKeys[i], allKeys[j], sortParams.By, sortParams.Order)
@@ -584,6 +597,27 @@ func (m *MockStore) BulkRevoke(ctx context.Context, username, subscription, tena
 			k.metadata.Status = StatusRevoked
 			count++
 		}
+	}
+	return count, nil
+}
+
+func (m *MockStore) BulkRevokeOwned(ctx context.Context, owner Owner, tenant string, dryRun bool) (int, error) {
+	if owner.Username == "" {
+		return 0, errors.New("the owner needs a user name")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	count := 0
+	for _, k := range m.keys {
+		if !bulkRevokeMatch(k, "", "", tenant) || !owner.Owns(&ApiKey{Username: k.username, Issuer: k.metadata.Issuer}) {
+			continue
+		}
+		if !dryRun {
+			k.metadata.Status = StatusRevoked
+		}
+		count++
 	}
 	return count, nil
 }

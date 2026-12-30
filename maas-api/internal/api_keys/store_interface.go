@@ -44,6 +44,7 @@ type MetadataStore interface {
 	//   - userGroups: array of user's groups (used for authorization)
 	//   - ephemeral: marks the key as short-lived for programmatic use
 	//   - labels: caller-validated key/value metadata; this layer does not re-validate or enforce limits.
+	//   - origin: the display name of the user and the issuer of the token that created the key
 	//
 	// Note: keyPrefix is NOT stored (security - reduces brute-force attack surface).
 	AddKey(ctx context.Context,
@@ -57,7 +58,8 @@ type MetadataStore interface {
 		tenant string,
 		expiresAt *time.Time,
 		ephemeral bool,
-		labels map[string]string) error
+		labels map[string]string,
+		origin KeyOrigin) error
 
 	// AddKeyWithSubscriptionIdentity atomically validates an active identity and
 	// inserts a key bound to that incarnation and namespace.
@@ -70,6 +72,7 @@ type MetadataStore interface {
 		expiresAt *time.Time,
 		ephemeral bool,
 		labels map[string]string,
+		origin KeyOrigin,
 		maxObservationAge time.Duration,
 	) error
 
@@ -100,6 +103,10 @@ type MetadataStore interface {
 	// without mutating any data. At least one of username or subscription must be
 	// non-empty.
 	BulkRevoke(ctx context.Context, username, subscription, tenant string, dryRun bool) (int, error)
+
+	// BulkRevokeOwned is BulkRevoke for the keys of one owner. A user name alone
+	// also covers the keys of an owner of the other kind with the same name.
+	BulkRevokeOwned(ctx context.Context, owner Owner, tenant string, dryRun bool) (int, error)
 
 	// BulkRevokeBySubscriptions revokes or counts active keys for one user across
 	// the supplied subscriptions. The subscription list is an internal delegated

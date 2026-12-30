@@ -421,7 +421,7 @@ class TestGridInternalAPIKeyValidation:
 
         assert response["valid"] is True
         assert response["keyId"] == key.key_id
-        assert response["username"] == key.username
+        assert response["username"] == key.owner
         assert response["subscription"] == key.subscription
         assert "Engineering" in response["groups"]
         assert {

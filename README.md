@@ -14,7 +14,7 @@ Our goal is to create a comprehensive platform for **Models as a Service** with 
 ## 📋 Prerequisites
 
 - **OpenShift cluster** (4.19.9+) with kubectl/oc access
-- **Kuadrant v1.4.2+** (ODH) or **RHCL v1.3+** (RHOAI) - **Required for MaaS v0.1.0+**
+- **Kuadrant v1.4.2+** (ODH) or **RHCL v1.3+** (RHOAI) - **Required for MaaS v0.1.0+**; RHOAI 3.6 requires **RHCL v1.5.1+** (see [Version Compatibility](docs/content/install/prerequisites.md#version-compatibility))
 - **PostgreSQL database** (for production ODH/RHOAI deployments)
 
 ### ⚠️ Important Version Requirements

@@ -140,7 +140,7 @@ spec:
         display:
           name: "Tokens per type"
           description: >-
-            Total tokens split into prompt, completion, and cached, from
+            Total tokens split into prompt, completion, cached, and cache write, from
             successful requests (2xx) over the selected time window.
         plugin:
           kind: Table
@@ -166,11 +166,11 @@ spec:
                   unit: decimal
                   shortValues: true
         queries:
-          # One query, three aggregations unioned with `or`: each stamps a `type`
+          # One query, four aggregations unioned with `or`: each stamps a `type`
           # label via label_format and keeps it through sum by (type), so the
-          # result has three series ({type="prompt"}, {type="completion"},
-          # {type="cached"}) in a single value column. A window with no
-          # tokens_cached samples still gets a zero {type="cached"} row.
+          # result has four series ({type="prompt"}, {type="completion"},
+          # {type="cached"}, {type="cache_write"}) in a single value column. A window with no
+          # samples for a type still gets a zero row for it.
           # MergeSeries then renders one named row per type.
           - kind: TimeSeriesQuery
             spec:
@@ -189,6 +189,8 @@ spec:
                     | label_format type="prompt"
                     | unwrap tokens_prompt [$__range]))
                     or
+                    label_replace(vector(0), "type", "prompt", "", "")
+                    or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
                     subscription=~"$subscription", model=~"$model", response_type="hit"}
                     | label_format __ak_sel="${api_key:regexliteral}"
@@ -196,6 +198,8 @@ spec:
                     | __ak_keep="true"
                     | label_format type="completion"
                     | unwrap tokens_completion [$__range]))
+                    or
+                    label_replace(vector(0), "type", "completion", "", "")
                     or
                     sum by (type) (sum_over_time({service_name="models-as-a-service",
                     subscription=~"$subscription", model=~"$model", response_type="hit"}
@@ -206,6 +210,16 @@ spec:
                     | unwrap tokens_cached [$__range]))
                     or
                     label_replace(vector(0), "type", "cached", "", "")
+                    or
+                    sum by (type) (sum_over_time({service_name="models-as-a-service",
+                    subscription=~"$subscription", model=~"$model", response_type="hit"}
+                    | label_format __ak_sel="${api_key:regexliteral}"
+                    | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
+                    | __ak_keep="true"
+                    | label_format type="cache_write"
+                    | unwrap tokens_cache_write [$__range]))
+                    or
+                    label_replace(vector(0), "type", "cache_write", "", "")
 
     totalRequests:
       kind: Panel
@@ -417,6 +431,13 @@ spec:
                 format:
                   unit: decimal
                   shortValues: true
+              - name: "value #8"
+                header: "Cache write tokens"
+                align: "right"
+                enableSorting: true
+                format:
+                  unit: decimal
+                  shortValues: true
               - name: "value #2"
                 header: "Successful requests"
                 align: "right"
@@ -555,6 +576,23 @@ spec:
                     | __ak_keep="true"
                     | label_format cached_tokens=`{{ if and (eq .response_type "hit") .tokens_cached }}{{ .tokens_cached }}{{ else }}0{{ end }}`
                     | unwrap cached_tokens [$__range]))
+          # value #8 — cache write tokens (hit-only, mirrors the total-tokens query).
+          - kind: TimeSeriesQuery
+            spec:
+              plugin:
+                kind: LokiTimeSeriesQuery
+                spec:
+                  datasource:
+                    kind: LokiDatasource
+                    name: usage-logs-multi-tenancy
+                  query: >-
+                    sum by (model, subscription, key_name) (sum_over_time(
+                    {service_name="models-as-a-service", subscription=~"$subscription", subscription!="-", model=~"$model"}
+                    | label_format __ak_sel="${api_key:regexliteral}"
+                    | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
+                    | __ak_keep="true"
+                    | label_format cache_write_tokens=`{{ if and (eq .response_type "hit") .tokens_cache_write }}{{ .tokens_cache_write }}{{ else }}0{{ end }}`
+                    | unwrap cache_write_tokens [$__range]))
 
     accessLogs:
       kind: Panel
@@ -587,7 +625,7 @@ spec:
                     | label_format __ak_sel="${api_key:regexliteral}"
                     | label_format __ak_keep="{{if eq .__ak_sel \"(\\\\.\\\\*)\"}}true{{else if (count (printf \"^%s$\" .__ak_sel) .key_name)}}true{{else}}false{{end}}"
                     | __ak_keep="true"
-                    | line_format "{{default \"-\" .response_code}} | key={{default \"-\" .key_name}} | sub={{default \"-\" .subscription}} | model={{default \"-\" .model}} | tokens(prompt/completion/cached)={{default \"0\" .tokens_prompt}}/{{default \"0\" .tokens_completion}}/{{default \"0\" .tokens_cached}}"
+                    | line_format "{{default \"-\" .response_code}} | key={{default \"-\" .key_name}} | sub={{default \"-\" .subscription}} | model={{default \"-\" .model}} | tokens(prompt/completion/cached/cache_write)={{default \"0\" .tokens_prompt}}/{{default \"0\" .tokens_completion}}/{{default \"0\" .tokens_cached}}/{{default \"0\" .tokens_cache_write}}"
   layouts:
     - kind: Grid
       spec:

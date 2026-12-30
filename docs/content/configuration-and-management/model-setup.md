@@ -3,7 +3,7 @@
 This guide explains how to configure models for the MaaS platform. MaaS supports two model kinds:
 
 - **On-cluster models** (`LLMInferenceService`) - vLLM/KServe models running in your cluster
-- **External models** (`ExternalModel`) - Hosted providers like OpenAI, Anthropic, Azure OpenAI **(Tech Preview)**
+- **External models** (`ExternalProvider` and `ExternalModel`) - Hosted providers like OpenAI, Anthropic, Azure OpenAI **(Tech Preview)**
 
 !!! warning "Legacy tier annotations removed"
     The `alpha.maas.opendatahub.io/tiers` annotation for tier-based access control is **deprecated** and no longer documented here. Model access and rate limits are now managed exclusively through **MaaSAuthPolicy** and **MaaSSubscription** CRDs. If you are still using tier annotations, see the [Migration Guide: Tier-Based to Subscription Model](../migration/tier-to-subscription.md) for instructions on migrating to the subscription model.
@@ -70,17 +70,18 @@ External models route traffic to providers outside the cluster (OpenAI, Anthropi
 
 ### How It Works
 
-1. **Define ExternalModel CR** - Specify provider, endpoint, credentials, and target model
-2. **Register with MaaSModelRef** - Reference the ExternalModel by name
-3. **Controller creates routing** - Service, ServiceEntry, DestinationRule, HTTPRoute (owned by ExternalModel CR)
-4. **Apply policies** - MaaSAuthPolicy and MaaSSubscription work the same as on-cluster models
-5. **Traffic flows** - Requests route through the gateway → Inference Payload Processor (IPP) injects provider API key → external provider
+1. **Define an ExternalProvider** - Specify the provider type, endpoint, and credential Secret
+2. **Define an ExternalModel** - Specify the client-facing model name and its provider bindings
+3. **Register with MaaSModelRef** - Reference the ExternalModel by name
+4. **ai-gateway-controller creates routing** - Service, ServiceEntry, DestinationRule, HTTPRoute
+5. **Apply policies** - MaaSAuthPolicy and MaaSSubscription work the same as on-cluster models
+6. **Traffic flows** - Requests route through the gateway → Praxis selects the provider, injects its API key, and rewrites the request → external provider
 
-The **Inference Payload Processor** (ext-proc) handles provider-specific authentication and request/response translation.
+Both resources are in the `inference.opendatahub.io` API group. The `maas.opendatahub.io` ExternalModel is deprecated: see the [ExternalModel reference](../reference/crds/external-model.md#deprecated-maasopendatahubio-externalmodel).
 
 ### Setup
 
-For complete setup including IPP deployment, provider credentials, and examples, see [External Model Setup (Tech Preview)](../install/external-model-setup.md).
+For complete setup including provider credentials, API translation, and examples, see [External Model Setup (Tech Preview)](../install/external-model-setup.md). To serve an external model through a tenant Gateway other than the default one, see [Multi-Tenant Setup](../install/multi-tenant-setup.md#external-models).
 
 ---
 
@@ -91,7 +92,7 @@ For complete setup including IPP deployment, provider credentials, and examples,
 **LLMInferenceService with MaaS gateway:**
 
 ```yaml
-apiVersion: serving.kserve.io/v1alpha1
+apiVersion: serving.kserve.io/v1alpha2
 kind: LLMInferenceService
 metadata:
   name: qwen3-model
@@ -143,8 +144,8 @@ spec:
 
 See [External Model Setup (Tech Preview)](../install/external-model-setup.md) for complete examples including:
 
-- ExternalModel CR configuration
-- Provider-specific settings (OpenAI, Anthropic, Azure, Vertex AI, Bedrock)
+- ExternalProvider and ExternalModel configuration
+- Provider-specific settings (OpenAI, Anthropic, Azure OpenAI, AWS Bedrock)
 - Credential management
 - MaaSModelRef registration
 
@@ -172,8 +173,8 @@ curl -sS ${HOST}/maas-api/v1/models \
 
 ```bash
 # Check the backend resource
-kubectl get llminferenceservice <llmisvc-name> -n <namespace>  # On-cluster
-kubectl get externalmodel <external-name> -n <namespace>       # External
+kubectl get llminferenceservice <llmisvc-name> -n <namespace>                        # On-cluster
+kubectl get externalmodels.inference.opendatahub.io <external-name> -n <namespace>   # External
 
 # Check MaaSModelRef (both kinds)
 kubectl get maasmodelref <modelref-name> -n <namespace>
@@ -226,3 +227,4 @@ If `curl` returns `curl: (60) SSL certificate problem`, your cluster uses certif
 - [Model Listing Flow](model-listing-flow.md) - How models appear in the catalog
 - [External Model Setup](../install/external-model-setup.md) - Complete guide for external models
 - [MaaSModelRef CRD](../reference/crds/maas-model-ref.md) - CRD reference and field details
+- [ExternalModel and ExternalProvider CRDs](../reference/crds/external-model.md) - CRD reference and field details

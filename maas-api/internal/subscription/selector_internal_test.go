@@ -147,7 +147,7 @@ func TestFindModelRefAliasPair(t *testing.T) {
 	}
 }
 
-// The resolveModelAlias test doc and cases above cover the rewrite guard; this
+// The resolveModelRequest test doc and cases above cover the rewrite guard; this
 // test pins the pair fallback's fail-closed semantics for ambiguity.
 func TestFindModelRefAliasPairAmbiguous(t *testing.T) {
 	// One client-facing identity claimed by two distinct modelRefs in the
@@ -295,7 +295,7 @@ func modelRefWithAlias(name, ns, alias string) *unstructured.Unstructured {
 	return u
 }
 
-// resolveModelAlias must only rewrite a bare client-facing name when exactly
+// resolveModelRequest must only rewrite a bare client-facing name when exactly
 // one MaaSModelRef carries it. A shared model has one carrier per tenant in
 // the model's namespace, and distinct models may share a client-facing name
 // across namespaces; rewriting to an arbitrary carrier would fail every other
@@ -352,8 +352,8 @@ func TestResolveModelAliasAmbiguity(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := &Selector{modelLister: stubModelRefLister{items: tt.items}}
-			if got := s.resolveModelAlias(tt.requestedModel); got != tt.want {
-				t.Fatalf("resolveModelAlias(%q) = %q, want %q", tt.requestedModel, got, tt.want)
+			if got := resolveModelRequest(s.buildModelIndex(), tt.requestedModel).model; got != tt.want {
+				t.Fatalf("resolveModelRequest(%q) = %q, want %q", tt.requestedModel, got, tt.want)
 			}
 		})
 	}

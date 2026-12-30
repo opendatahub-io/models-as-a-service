@@ -3851,6 +3851,12 @@ func TestHTTPRouteChangedForModelRef(t *testing.T) {
 	pendingDetailed.Status.Parents[0].Conditions[0].Message = "waiting for controller"
 	pendingReworded := pendingDetailed.DeepCopy()
 	pendingReworded.Status.Parents[0].Conditions[0].Message = "controller is still waiting"
+	pendingListeners := pendingDetailed.DeepCopy()
+	second := parent(testGatewayName, istio, condition(accepted, metav1.ConditionUnknown))
+	second.ParentRef.SectionName = new(gatewayapiv1.SectionName("https"))
+	pendingListeners.Status.Parents = append(pendingListeners.Status.Parents, second)
+	firstReworded := pendingListeners.DeepCopy()
+	firstReworded.Status.Parents[0].Conditions[0].Message = "waiting for listener"
 	programmedNotReady := changed(func(r *gatewayapiv1.HTTPRoute) {
 		r.Status.Parents[0].Conditions[2].Status = metav1.ConditionFalse
 		r.Status.Parents[0].Conditions[2].Message = "controller pending"
@@ -3901,6 +3907,18 @@ func TestHTTPRouteChangedForModelRef(t *testing.T) {
 			name: "Programmed false message change passes",
 			old:  programmedNotReady,
 			new:  programmedReworded,
+			want: true,
+		},
+		{
+			name: "first pending acceptance for a Gateway on the route passes",
+			old:  noStatus,
+			new:  pendingDetailed,
+			want: true,
+		},
+		{
+			name: "the first pending listener supplies the model's message",
+			old:  pendingListeners,
+			new:  firstReworded,
 			want: true,
 		},
 		{
@@ -4366,6 +4384,50 @@ func TestGovernance_BothFailures(t *testing.T) {
 	}
 	assertCondition(t, got.Status.Conditions, "GovernanceAttached", metav1.ConditionFalse, string(maasv1alpha1.ReasonGovernanceParentMissing))
 	assertCondition(t, got.Status.Conditions, "RuntimeReady", metav1.ConditionFalse, "RuntimeHealthFailure")
+}
+
+func TestExternalModel_Reconcile_WaitingForRoute(t *testing.T) {
+	tenant := defaultTestAITenant().Name
+	for _, tc := range []struct {
+		name      string
+		namespace string
+		tenantRef string
+		wantRetry bool
+	}{
+		{"route watch covers the model", "user-ns", tenant, false},
+		{"route watch misses the model in another namespace", "other-ns", tenant, true},
+		{"claim watch misses the model until the Gateway serves the route", "user-ns", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := newExternalModel("shared", tc.namespace, "", "")
+			model.Spec.TenantRef = tc.tenantRef
+			em := newInferenceExternalModelCR("shared", tc.namespace, "provider")
+			gateway := types.NamespacedName{Name: testGatewayName, Namespace: testGatewayNamespace}
+			em.Object["status"] = map[string]any{"gateways": []any{newGatewayResult(gateway, metav1.ConditionTrue)}}
+			route := newHTTPRouteWithGateway("route-"+gateway.Name, "user-ns", gateway.Name, gateway.Namespace)
+			route.Status.Parents = nil
+			r, c := newTestReconcilerWithMapper(model, em, route)
+			key := client.ObjectKeyFromObject(model)
+			got, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(t.Context(), key, model); err != nil {
+				t.Fatal(err)
+			}
+			status := model.Status
+			if status.HTTPRouteName != route.Name || status.HTTPRouteNamespace != route.Namespace || status.HTTPRouteGatewayName != "" {
+				t.Fatalf("expected a route awaiting Gateway acceptance, got %+v", status)
+			}
+			want := ctrl.Result{}
+			if tc.wantRetry {
+				want.RequeueAfter = backendNotReadyRequeueInterval
+			}
+			if got != want {
+				t.Fatalf("Reconcile() = %+v, want %+v", got, want)
+			}
+		})
+	}
 }
 
 func TestExternalModel_Reconcile_GatewayStopsAcceptingReportsReason(t *testing.T) {

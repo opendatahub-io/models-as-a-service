@@ -251,6 +251,10 @@ EOF
       )
       ;;
     rhcl|"")
+      # RHOAI 3.6 needs RHCL 1.5.1+: the chart's default `stable` channel
+      # installs 1.4.x, and 1.5.0 cuts gateway requests after ~45 s
+      # (Kuadrant/kuadrant-operator#2398).
+      HELM_SETS+=(--set dependencies.rhcl.olm.channel=stable-1.5)
       ;;
   esac
 }

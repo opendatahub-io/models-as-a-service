@@ -1276,6 +1276,9 @@ func main() {
 	ctx, cancel := context.WithCancel(ctrl.SetupSignalHandler())
 
 	tlsConfig := mustLoadManagerTLSConfig(ctx, cfg)
+	// The config.openshift.io API distinguishes OpenShift from xKS, even
+	// when MAAS_PLATFORM_MANIFESTS overrides the default overlay.
+	isOCP := tlsConfig.available
 	profileTLSConfig := &tls.Config{}
 	tlsConfig.serverTLSOpt(profileTLSConfig)
 	nextProtosOpt := func(c *tls.Config) {
@@ -1336,6 +1339,7 @@ func main() {
 		TenantNamespace:                 maasSubscriptionNamespace,
 		GatewayName:                     gatewayName,
 		GatewayNamespace:                gatewayNamespace,
+		AITenantNamespace:               aitenantNamespace,
 		ClusterAudience:                 clusterAudience,
 		MetadataCacheTTL:                metadataCacheTTL,
 		AuthzCacheTTL:                   authzCacheTTL,
@@ -1347,6 +1351,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&maas.MaaSSubscriptionReconciler{
+		IsXKS:                              !isOCP,
 		Client:                             mgr.GetClient(),
 		Scheme:                             mgr.GetScheme(),
 		APIReader:                          mgr.GetAPIReader(),
@@ -1364,6 +1369,7 @@ func main() {
 	}
 	aitenantDeletionTimeout := parseAITenantDeletionTimeout()
 	if err := (&maas.AITenantReconciler{
+		IsXKS:             !isOCP,
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		APIReader:         mgr.GetAPIReader(),
@@ -1414,9 +1420,6 @@ func main() {
 
 	manifestPath := os.Getenv("MAAS_PLATFORM_MANIFESTS")
 	if manifestPath == "" {
-		// tlsConfig.available reflects whether config.openshift.io API exists,
-		// which is the authoritative signal for OCP vs vanilla Kubernetes.
-		isOCP := tlsConfig.available
 		manifestPath = tenantreconcile.ManifestPathForPlatform(isOCP)
 	}
 	if abs, err := filepath.Abs(manifestPath); err == nil {
@@ -1429,6 +1432,7 @@ func main() {
 		Scheme:                          mgr.GetScheme(),
 		ManifestPath:                    manifestPath,
 		AppNamespace:                    infraNamespace,
+		AITenantNamespace:               aitenantNamespace,
 		ControllerNamespace:             controllerNamespace,
 		TenantNamespace:                 maasSubscriptionNamespace,
 		GatewayName:                     gatewayName,
