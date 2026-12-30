@@ -5,7 +5,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/kustomize/api/resource"
 	kyaml "sigs.k8s.io/kustomize/kyaml/yaml"
 )
@@ -28,6 +32,34 @@ func TestManifestPathForPlatform(t *testing.T) {
 		path := ManifestPathForPlatform(true)
 		assert.Equal(t, "/custom/path", path)
 	})
+}
+
+// maas-api listens only after it has applied the database migrations. The startup probe has to reach
+// the port of the overlay, and a migration needs more time than the liveness probe gives it.
+func TestMaaSAPIStartupProbe(t *testing.T) {
+	const defaultProgressDeadline int32 = 600 // of Kubernetes, when the Deployment sets none
+	for _, overlay := range []string{"odh", "xks"} {
+		t.Run(overlay, func(t *testing.T) {
+			objects, err := RenderKustomize("../../../../maas-api/deploy/overlays/"+overlay, "opendatahub")
+			require.NoError(t, err)
+
+			var dep appsv1.Deployment
+			for _, o := range objects {
+				if o.GetKind() == "Deployment" && o.GetName() == MaaSAPIDeploymentName("") {
+					require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(o.Object, &dep))
+				}
+			}
+			require.Len(t, dep.Spec.Template.Spec.Containers, 1)
+			container := dep.Spec.Template.Spec.Containers[0]
+			require.NotNil(t, container.StartupProbe)
+
+			assert.Equal(t, container.LivenessProbe.HTTPGet, container.StartupProbe.HTTPGet)
+			startLimit := container.StartupProbe.PeriodSeconds * container.StartupProbe.FailureThreshold
+			assert.GreaterOrEqual(t, startLimit, int32(600))
+			assert.Greater(t, ptr.Deref(dep.Spec.ProgressDeadlineSeconds, defaultProgressDeadline), startLimit)
+			assert.Contains(t, container.Env, corev1.EnvVar{Name: "PGCONNECT_TIMEOUT", Value: "20"})
+		})
+	}
 }
 
 func TestRemapServiceMonitorServerName(t *testing.T) {

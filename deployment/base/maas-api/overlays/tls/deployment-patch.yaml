@@ -40,6 +40,11 @@ spec:
         - name: metrics-certs
           mountPath: /tmp/k8s-metrics-server/metrics-certs
           readOnly: true
+        startupProbe:
+          httpGet:
+            path: /health
+            port: https
+            scheme: HTTPS
         livenessProbe:
           httpGet:
             path: /health

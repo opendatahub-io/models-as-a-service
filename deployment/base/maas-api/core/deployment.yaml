@@ -4,6 +4,8 @@ metadata:
   name: maas-api
 spec:
   replicas: 1
+  # Longer than the startup probe allows, so that a slow migration isn't reported as a failed rollout.
+  progressDeadlineSeconds: 900
   template:
     spec:
       serviceAccountName: maas-api
@@ -35,6 +37,10 @@ spec:
           value: "9090"
         - name: METRICS_SECURE
           value: "false"
+        # Seconds for each database host. Without it, a host that doesn't answer blocks the start until
+        # the startup probe ends it, and maas-api can't report why. connect_timeout in the URL wins.
+        - name: PGCONNECT_TIMEOUT
+          value: "20"
         # METRICS_CERT_DIR defaults in Go (DefaultMetricsCertDir); set explicitly in overlays/tls.
         # Read-only Loki proxy (GET /v1/logs*). Unset (feature disabled) unless a
         # Loki read endpoint is available; the value must point at the Loki
@@ -57,6 +63,15 @@ spec:
           limits:
             memory: "256Mi"
             cpu: "500m"
+        # maas-api listens only after it has applied the database migrations. Up to 10 minutes,
+        # because a restart in the middle of a migration leaves the database dirty.
+        startupProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 120
         livenessProbe:
           httpGet:
             path: /health
