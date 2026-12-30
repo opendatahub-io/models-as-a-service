@@ -40,6 +40,8 @@ postgresql://USERNAME:PASSWORD@HOSTNAME:PORT/DATABASE?sslmode=require
 
 Percent-encode special characters in the username and password, for example `@` as `%40`, `/` as `%2F` and `#` as `%23`.
 
+Connect directly to PostgreSQL, or through a connection pooler in session mode. Behind a pooler in transaction mode, such as PgBouncer with `pool_mode = transaction`, `maas-api` can hang at startup, because the lock for its schema migrations belongs to a session.
+
 ### Optional PostgreSQL read replica
 
 `DB_CONNECTION_URL` always identifies the writable primary. To use a cluster-local
