@@ -28,10 +28,10 @@ list_migrations() {
   done
 }
 
-curl -fsSL --retry 3 "$catalog/$image/images?page_size=100&filter=architecture%3D%3Damd64" >"$work/images.json"
+curl -fsSL --retry 3 --max-time 60 "$catalog/$image/images?page_size=100&filter=architecture%3D%3Damd64" >"$work/images.json"
 jq -e '.total == (.data | length)' "$work/images.json" >/dev/null || fail "the catalog returned only some of the images"
 jq -r '.data[]
-  | (.parsed_data.labels[] | select(.name == "vcs-ref") | .value) as $commit
+  | ([.parsed_data.labels[]? | select(.name == "vcs-ref") | .value][0] // "none") as $commit
   | .repositories[].tags[]?.name
   | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$")) | ltrimstr("v")
   | select((split(".") | map(tonumber)) >= [3, 5, 0])
@@ -39,21 +39,34 @@ jq -r '.data[]
 [[ -s $work/releases ]] || fail "the catalog returned no releases"
 
 result=0
+# problem reports a release that can't be recorded. The loop goes on with the next one.
+problem() {
+  echo "$1: $2" >&2
+  result=1
+}
+
 while read -r version commit; do
-  status=$(curl -sSL --retry 3 -o "$work/source.tar.gz" -w '%{http_code}' "$source/$commit.tar.gz")
+  if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+    problem "$version" "the image doesn't name its commit"
+    continue
+  fi
+  status=$(curl -sSL --retry 3 --max-time 60 -o "$work/source.tar.gz" -w '%{http_code}' "$source/$commit.tar.gz") || status="no answer"
   if [[ $status == 404 && -f $version.txt ]]; then
     echo "$version: not compared, its commit isn't on GitHub"
     continue
   elif [[ $status == 404 ]]; then
-    echo "$version: its commit isn't on GitHub. Make the file from the source in registry.redhat.io/$image:v$version-source" >&2
-    result=1
+    problem "$version" "its commit isn't on GitHub. Make the file from the source in registry.redhat.io/$image:v$version-source"
     continue
   elif [[ $status != 200 ]]; then
-    fail "$version: GitHub returned $status for its source"
+    problem "$version" "GitHub returned $status for its source"
+    continue
   fi
 
   mkdir "$work/$version"
-  tar xzf "$work/source.tar.gz" -C "$work/$version" --strip-components=1 "models-as-a-service-$commit/maas-api/db/schema"
+  if ! tar xzf "$work/source.tar.gz" -C "$work/$version" --strip-components=1 "models-as-a-service-$commit/maas-api/db/schema"; then
+    problem "$version" "its source has no migrations"
+    continue
+  fi
   list_migrations "$work/$version/maas-api/db/schema" >"$work/$version.txt"
 
   if [[ ! -f $version.txt ]]; then
@@ -62,8 +75,7 @@ while read -r version commit; do
   elif diff -u "$version.txt" "$work/$version.txt"; then
     echo "$version: same"
   else
-    echo "$version: differs from the released source" >&2
-    result=1
+    problem "$version" "differs from the released source"
   fi
 done <"$work/releases"
 exit "$result"
