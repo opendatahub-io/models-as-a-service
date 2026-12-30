@@ -143,7 +143,7 @@ type AITenantReconciler struct {
 // +kubebuilder:rbac:groups=maas.opendatahub.io,resources=maastenantconfigs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=maas.opendatahub.io,resources=tenants,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles,verbs=get;list;watch;create;update;patch;delete
@@ -1306,6 +1306,10 @@ func (r *AITenantReconciler) reconcileAITenantDelete(ctx context.Context, aitena
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 
+	if err := r.deleteMaaSAPIRoute(ctx, aitenant); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if err := r.deleteAITenantScopedChildren(ctx, aitenant); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -1377,6 +1381,9 @@ func (r *AITenantReconciler) forceRemoveAITenantFinalizer(ctx context.Context, a
 	if _, err := r.deleteTenantConfig(ctx, aitenant); err != nil {
 		log.Error(err, "best-effort deleteTenantConfig failed during forced finalizer removal")
 	}
+	if err := r.deleteMaaSAPIRoute(ctx, aitenant); err != nil {
+		log.Error(err, "best-effort deleteMaaSAPIRoute failed during forced finalizer removal")
+	}
 	if err := r.deleteAITenantScopedChildren(ctx, aitenant); err != nil {
 		log.Error(err, "best-effort deleteAITenantScopedChildren failed during forced finalizer removal")
 	}
@@ -1402,6 +1409,34 @@ func (r *AITenantReconciler) forceRemoveAITenantFinalizer(ctx context.Context, a
 		log.Error(err, "best-effort deleteTenantAPIKeyRevocationJob failed during forced finalizer removal")
 	}
 	return ctrl.Result{}, nil
+}
+
+// deleteMaaSAPIRoute deletes the route before the claims are released. TenantReconciler does it
+// at the end of its own cleanup, which can be stuck, or skipped when MaasTenantConfig is gone
+// without it. A finalizer can keep the route on the Gateway after that. The deletion of the
+// tenant doesn't wait for it.
+func (r *AITenantReconciler) deleteMaaSAPIRoute(ctx context.Context, aitenant *maasv1alpha1.AITenant) error {
+	if aitenant.Namespace != r.aitenantNamespace() {
+		// The name of the route doesn't tell a misplaced AITenant from the tenant that owns it.
+		return nil
+	}
+	key := r.maasAPIRouteKey(aitenant.Name)
+	route := &gatewayapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+	if err := r.Delete(ctx, route); err != nil {
+		if isNotFoundError(err) {
+			return nil
+		}
+		return fmt.Errorf("delete HTTPRoute %s: %w", key, err)
+	}
+	if err := r.get(ctx, key, route); err != nil {
+		if isNotFoundError(err) {
+			return nil
+		}
+		return fmt.Errorf("get HTTPRoute %s after its deletion: %w", key, err)
+	}
+	oteljson.FromContext(ctx).Info("the maas-api HTTPRoute is still on its gateway while the claims of the AITenant are released",
+		"httpRoute", key, "finalizers", route.Finalizers)
+	return nil
 }
 
 func (r *AITenantReconciler) deleteTenantConfig(ctx context.Context, aitenant *maasv1alpha1.AITenant) (bool, error) {

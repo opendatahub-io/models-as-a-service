@@ -4077,6 +4077,96 @@ func TestAITenantReconcile_DeletionTimeoutDoesNotBypassAPIKeyCleanup(t *testing.
 	g.Expect(recorder.Events).To(BeEmpty())
 }
 
+func TestAITenantReconcile_DeletionRemovesRouteBeforeClaim(t *testing.T) {
+	errDelete := errors.New("api server unavailable")
+	for _, tt := range []struct {
+		name string
+		// timeout forces the deletion, which started 15 minutes ago.
+		timeout time.Duration
+		// configStuck keeps MaasTenantConfig in its own cleanup. Otherwise it is gone without one.
+		configStuck     bool
+		routeFinalizers []string
+		deleteErr       error
+		wantRoute       bool
+		wantErr         error
+	}{
+		{name: "normal, config is gone"},
+		{name: "forced, config is stuck", timeout: 10 * time.Minute, configStuck: true},
+		{name: "normal, route has a finalizer", routeFinalizers: []string{"example.com/keep"}, wantRoute: true},
+		{name: "forced, route has a finalizer", timeout: 10 * time.Minute, configStuck: true, routeFinalizers: []string{"example.com/keep"}, wantRoute: true},
+		{name: "normal, route can't be deleted", deleteErr: errDelete, wantRoute: true, wantErr: errDelete},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			tenant := deletedTestTenant("team-a", tenantreconcile.DefaultAITenantNamespace)
+			route := newHTTPRouteWithGateway("maas-api-route-team-a", "opendatahub", "team-a", claimTestGatewayNamespace)
+			route.Finalizers = tt.routeFinalizers
+			otherRoute := newHTTPRouteWithGateway("maas-api-route-team-b", "opendatahub", "team-b", claimTestGatewayNamespace)
+			claim := claimRecord("team-a", "team-a")
+			objects := []client.Object{tenant, route, otherRoute, claim}
+			if tt.configStuck {
+				config := &maasv1alpha1.MaasTenantConfig{ObjectMeta: metav1.ObjectMeta{
+					Name: maasv1alpha1.MaasTenantConfigInstanceName, Namespace: "ai-tenant-team-a", Finalizers: []string{tenantFinalizer},
+				}}
+				applyAITenantMetadata(config, tenant, config.Namespace)
+				objects = append(objects, config)
+			}
+			r := claimTestReconciler(t, objects...)
+			r.DeletionTimeout = tt.timeout
+			stored, ok := r.Client.(client.WithWatch)
+			g.Expect(ok).To(BeTrue())
+			r.Client = interceptor.NewClient(stored, interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == route.Name && tt.deleteErr != nil {
+					return tt.deleteErr
+				}
+				if obj.GetName() == claim.Name {
+					current := &gatewayapiv1.HTTPRoute{}
+					err := c.Get(ctx, client.ObjectKeyFromObject(route), current)
+					g.Expect(apierrors.IsNotFound(err) || !current.DeletionTimestamp.IsZero()).To(BeTrue(), "the claim is released before the route is deleted")
+				}
+				return c.Delete(ctx, obj, opts...)
+			}})
+			gone := func(obj client.Object) bool {
+				return apierrors.IsNotFound(stored.Get(t.Context(), client.ObjectKeyFromObject(obj), obj))
+			}
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tenant)})
+
+			if tt.wantErr != nil {
+				g.Expect(err).To(MatchError(tt.wantErr))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			g.Expect(gone(route)).To(Equal(!tt.wantRoute), "route is gone")
+			g.Expect(gone(claim)).To(Equal(tt.wantErr == nil), "claim is released")
+			g.Expect(gone(tenant)).To(Equal(tt.wantErr == nil), "AITenant is gone")
+			g.Expect(gone(otherRoute)).To(BeFalse(), "route of another tenant")
+		})
+	}
+}
+
+// An AITenant outside the AITenant namespace is never provisioned, but it gets the finalizer.
+func TestAITenantReconcile_DeletionOfMisplacedTenantKeepsRoute(t *testing.T) {
+	g := NewWithT(t)
+	misplaced := deletedTestTenant("team-a", "elsewhere")
+	route := newHTTPRouteWithGateway("maas-api-route-team-a", "opendatahub", "team-a", claimTestGatewayNamespace)
+	r := claimTestReconciler(t, misplaced, claimTestTenant("team-a", "team-a"), route)
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(misplaced)})
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(misplaced), misplaced))).To(BeTrue())
+	g.Expect(r.Get(t.Context(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+}
+
+func deletedTestTenant(name, namespace string) *maasv1alpha1.AITenant {
+	tenant := claimTestTenant(name, name)
+	tenant.Namespace = namespace
+	tenant.DeletionTimestamp = new(metav1.NewTime(time.Now().Add(-15 * time.Minute)))
+	tenant.Annotations = map[string]string{aitenantAPIKeysRevokedAnnotation: "true"}
+	return tenant
+}
+
 func TestAITenantReconcile_DeletionProceedsNormallyBeforeTimeout(t *testing.T) {
 	g := NewWithT(t)
 	s := aitenantTestScheme(t)
