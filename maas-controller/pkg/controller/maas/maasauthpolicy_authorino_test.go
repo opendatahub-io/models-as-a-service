@@ -17,7 +17,7 @@ import (
 	"github.com/opendatahub-io/models-as-a-service/maas-controller/pkg/platform/tenantreconcile"
 )
 
-// The cases run each request through newAuthorinoGateway and assert what other
+// The cases run each request through Authorino and assert what other
 // components get: the calls maas-api receives, the headers sent upstream, the identity
 // TokenRateLimitPolicy reads and the deny response. Every failure the harness reports
 // also fails the case.
@@ -950,6 +950,10 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 
 func TestGatewayAuthPolicyOnAuthorino(t *testing.T) {
 	variants := celPolicyVariants()
+	gateways := map[string]gatewayFactory{}
+	for name, variant := range variants {
+		gateways[name] = compileGateway(t, variant.spec(t))
+	}
 	for _, tc := range gatewayPolicyCases() {
 		for _, variantName := range tc.variants {
 			variant, ok := variants[variantName]
@@ -958,7 +962,7 @@ func TestGatewayAuthPolicyOnAuthorino(t *testing.T) {
 			}
 			t.Run(tc.name+"/"+variantName, func(t *testing.T) {
 				// given
-				gateway := newAuthorinoGateway(t, variant.spec(t), tc.maasAPI)
+				gateway := gateways[variantName](t, tc.maasAPI)
 
 				// when
 				outcome := gateway.evaluate(t, tc.request)
@@ -1068,6 +1072,8 @@ func assertDenyResponse(t *testing.T, outcome gatewayOutcome, wantBody, wantReas
 // which has no identity envelope. A tenant that uses the login name sends no issuer.
 func TestGatewayAuthPolicySendsKeyOwner(t *testing.T) {
 	variants := celPolicyVariants()
+	bySubject := compileGateway(t, variants["oidc-subject"].spec(t))
+	byLoginName := compileGateway(t, variants["oidc-no-audience"].spec(t))
 	withoutAudience := celTestOIDCClaims()
 	delete(withoutAudience, "aud")
 	issuer, ok := celTestOIDCClaims()["iss"].(string)
@@ -1085,8 +1091,8 @@ func TestGatewayAuthPolicySendsKeyOwner(t *testing.T) {
 		for name, claims := range map[string]map[string]any{"token with aud": celTestOIDCClaims(), "token without aud": withoutAudience} {
 			t.Run(path+"/"+name, func(t *testing.T) {
 				// when
-				subject := newAuthorinoGateway(t, variants["oidc-subject"].spec(t), nil).evaluate(t, oidcRequest(path, claims))
-				loginName := newAuthorinoGateway(t, variants["oidc-no-audience"].spec(t), nil).evaluate(t, oidcRequest(path, claims))
+				subject := bySubject(t, nil).evaluate(t, oidcRequest(path, claims))
+				loginName := byLoginName(t, nil).evaluate(t, oidcRequest(path, claims))
 
 				// then
 				if _, hasAudience := claims["aud"]; hasAudience {
@@ -1106,8 +1112,8 @@ func TestGatewayAuthPolicySendsKeyOwner(t *testing.T) {
 	}
 }
 
-// Every policy variant compiles on RHCL's Authorino. newAuthorinoGateway runs the same
-// check; this one fails fast, without starting Authorino.
+// Every policy variant compiles on RHCL's Authorino. compileGateway runs the same
+// check. This one fails fast, without starting Authorino.
 func TestGatewayAuthPolicyCELCompilesForRHCL(t *testing.T) {
 	for name, variant := range celPolicyVariants() {
 		t.Run(name, func(t *testing.T) {
