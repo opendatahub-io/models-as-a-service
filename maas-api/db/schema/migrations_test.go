@@ -1,7 +1,9 @@
 package schema_test
 
 import (
+	"flag"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -11,6 +13,8 @@ import (
 
 	"github.com/opendatahub-io/models-as-a-service/maas-api/db/schema"
 )
+
+var update = flag.Bool("update", false, "add the lines of new migrations to migrations.sum")
 
 // Two pull requests that add the same number conflict in migrations.sum. Without it git merges
 // both, and maas-api can't start.
@@ -22,8 +26,43 @@ func TestMigrationsSumMatchesFiles(t *testing.T) {
 
 	var list strings.Builder
 	require.NoError(t, schema.WriteList(&list, migrations))
+	if *update {
+		sum = []byte(withNewLines(string(sum), list.String()))
+		require.NoError(t, os.WriteFile("migrations.sum", sum, 0o600)) //nolint:gosec // The path is a constant.
+	}
 	assert.Equal(t, list.String(), string(sum),
-		"migrations.sum needs the expected lines. Add the line of a new migration at the end. Don't edit a merged migration, add a new one")
+		"Run make generate to add the line of a new migration. Don't edit a merged migration, add a new one. "+
+			"If yours isn't merged yet, delete its line first")
+}
+
+// withNewLines adds the lines of list whose number isn't in sum. It keeps every line of sum, so the
+// test still fails for an edited or a removed migration.
+func withNewLines(sum, list string) string {
+	lines := slices.Collect(strings.Lines(sum))
+	for line := range strings.Lines(list) {
+		number, _, _ := strings.Cut(line, " ")
+		if !slices.ContainsFunc(lines, func(l string) bool { return strings.HasPrefix(l, number+" ") }) {
+			lines = append(lines, line)
+		}
+	}
+	slices.Sort(lines)
+	return strings.Join(lines, "")
+}
+
+func TestWithNewLines(t *testing.T) {
+	tests := []struct {
+		name, sum, list, want string
+	}{
+		{"new migration", "0001 a aa\n", "0001 a aa\n0002 b bb\n", "0001 a aa\n0002 b bb\n"},
+		{"line lost in a merge", "0001 a aa\n0003 c cc\n", "0001 a aa\n0002 b bb\n0003 c cc\n", "0001 a aa\n0002 b bb\n0003 c cc\n"},
+		{"edited migration", "0001 a aa\n", "0001 a edited\n", "0001 a aa\n"},
+		{"removed migration", "0001 a aa\n0002 b bb\n", "0001 a aa\n", "0001 a aa\n0002 b bb\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, withNewLines(tt.sum, tt.list))
+		})
+	}
 }
 
 func TestMigrations(t *testing.T) {

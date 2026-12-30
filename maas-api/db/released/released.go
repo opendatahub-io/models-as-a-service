@@ -2,9 +2,10 @@
 // remembers only its number, so a released migration can't change anymore. The tests in this package
 // compare the files in db/schema with the record.
 //
-// Each release has a file <version>.txt with the output of maas-api --list-migrations. The files of
-// releases without that flag were made from the source of the image. A release branch needs only
-// the releases that can be upgraded to it. maas-api doesn't import this package.
+// Each release has a file <version>.txt in the format of db/schema/migrations.sum. make
+// record-releases adds the missing ones, from the commit that the released image was built from.
+// A release branch needs only the releases that can be upgraded to it. maas-api doesn't import this
+// package.
 package released
 
 import (
@@ -74,7 +75,7 @@ func Releases() ([]Release, error) {
 	return releases, nil
 }
 
-// ReadList reads the output of maas-api --list-migrations. Columns after the checksum are ignored.
+// ReadList reads what schema.WriteList writes. Columns after the checksum are ignored.
 func ReadList(r io.Reader) ([]schema.Migration, error) {
 	var migrations []schema.Migration
 	lines := bufio.NewScanner(r)
@@ -97,7 +98,7 @@ func ReadList(r io.Reader) ([]schema.Migration, error) {
 		return nil, fmt.Errorf("failed to read the list: %w", err)
 	}
 	if len(migrations) == 0 {
-		// The output of an image without the flag. An empty list would fit every other one.
+		// An empty list would fit every other one.
 		return nil, errors.New("the list is empty")
 	}
 	return migrations, nil

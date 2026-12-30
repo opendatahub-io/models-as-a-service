@@ -40,6 +40,7 @@ make -C maas-controller test                 # unit tests with -race
 ### maas-api (from maas-api/)
 
 ```bash
+make precommit   # adds new migrations to db/schema/migrations.sum, then lint and test
 make lint
 make test
 ```

@@ -146,7 +146,7 @@ func TestReadListRejects(t *testing.T) {
 	tests := []struct {
 		name, list, want string
 	}{
-		{"output of an image without the flag", "", "the list is empty"},
+		{"empty file", "", "the list is empty"},
 		{"missing checksum", "0001 a\n", "needs a number, a name and a checksum"},
 		{"other text", "flag provided but not defined\n", "doesn't start with a number"},
 		{"timestamp as number", "20261230 a aa\n", "value out of range"},

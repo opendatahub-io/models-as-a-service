@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Adds the file of each RHOAI release since 3.5.0 that has none, and compares the existing ones.
+# The labels of a released image name the commit it was built from. The Red Hat catalog returns them
+# without a login. Needs curl and jq.
+
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+image=rhoai/odh-maas-api-rhel9
+source=https://github.com/red-hat-data-services/models-as-a-service/archive
+catalog=https://catalog.redhat.com/api/containers/v1/repositories/registry/registry.access.redhat.com/repository
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+# list_migrations prints the migrations in a directory in the format of db/schema/migrations.sum.
+list_migrations() {
+  local file name checksum
+  for file in "$1"/*.up.sql; do
+    checksum=$(sha256sum <"$file")
+    name=$(basename "$file" .up.sql)
+    echo "${name%%_*} ${name#*_} ${checksum%% *}"
+  done
+}
+
+curl -fsSL --retry 3 "$catalog/$image/images?page_size=100&filter=architecture%3D%3Damd64" >"$work/images.json"
+jq -e '.total == (.data | length)' "$work/images.json" >/dev/null || fail "the catalog returned only some of the images"
+jq -r '.data[]
+  | (.parsed_data.labels[] | select(.name == "vcs-ref") | .value) as $commit
+  | .repositories[].tags[]?.name
+  | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$")) | ltrimstr("v")
+  | select((split(".") | map(tonumber)) >= [3, 5, 0])
+  | "\(.) \($commit)"' "$work/images.json" | sort -uV >"$work/releases"
+[[ -s $work/releases ]] || fail "the catalog returned no releases"
+
+result=0
+while read -r version commit; do
+  status=$(curl -sSL --retry 3 -o "$work/source.tar.gz" -w '%{http_code}' "$source/$commit.tar.gz")
+  if [[ $status == 404 && -f $version.txt ]]; then
+    echo "$version: not compared, its commit isn't on GitHub"
+    continue
+  elif [[ $status == 404 ]]; then
+    echo "$version: its commit isn't on GitHub. Make the file from the source in registry.redhat.io/$image:v$version-source" >&2
+    result=1
+    continue
+  elif [[ $status != 200 ]]; then
+    fail "$version: GitHub returned $status for its source"
+  fi
+
+  mkdir "$work/$version"
+  tar xzf "$work/source.tar.gz" -C "$work/$version" --strip-components=1 "models-as-a-service-$commit/maas-api/db/schema"
+  list_migrations "$work/$version/maas-api/db/schema" >"$work/$version.txt"
+
+  if [[ ! -f $version.txt ]]; then
+    cp "$work/$version.txt" "$version.txt"
+    echo "$version: added"
+  elif diff -u "$version.txt" "$work/$version.txt"; then
+    echo "$version: same"
+  else
+    echo "$version: differs from the released source" >&2
+    result=1
+  fi
+done <"$work/releases"
+exit "$result"
