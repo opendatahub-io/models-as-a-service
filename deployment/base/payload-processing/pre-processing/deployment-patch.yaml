@@ -35,5 +35,7 @@
       memory: "64Mi"
       cpu: "50m"
     limits:
-      memory: "256Mi"
+      # Request bodies stay in memory until the model finishes answering.
+      # A single gRPC message can be up to 32 MiB.
+      memory: "1Gi"
       cpu: "500m"

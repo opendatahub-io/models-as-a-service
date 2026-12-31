@@ -64,7 +64,9 @@ spec:
               memory: "128Mi"
               cpu: "100m"
             limits:
-              memory: "512Mi"
+              # Request bodies stay in memory until the model finishes answering.
+              # A single gRPC message can be up to 32 MiB.
+              memory: "1Gi"
               cpu: "1"
           livenessProbe:
             tcpSocket:
