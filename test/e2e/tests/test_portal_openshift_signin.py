@@ -83,6 +83,7 @@ pytestmark = [
         reason="MAAS_PORTAL is not true (consumer portal enablement is off)",
     ),
     pytest.mark.xdist_group("portal_openshift_signin"),
+    pytest.mark.smoke,
 ]
 
 DEFAULT_AITENANT_NAME = os.environ.get("DEFAULT_AITENANT_NAME", "models-as-a-service")
