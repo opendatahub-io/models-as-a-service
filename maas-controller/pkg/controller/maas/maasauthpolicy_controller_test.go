@@ -2371,6 +2371,47 @@ func TestSubscriptionInfoStringHeader(t *testing.T) {
 	}
 }
 
+// The rule covers both routes of maas-api for API keys, and nothing else.
+func TestBuildGatewayAuthPolicySpec_DenyAPIKeyManagementPaths(t *testing.T) {
+	const key, token = "sk-oai-key", "Bearer sha256~token"
+	bearerKey := map[string]any{"authorization": "Bearer " + key}
+	headerKey := map[string]any{"authorization": token, "x-api-key": key}
+	onlyHeaderKey := map[string]any{"x-api-key": key}
+	noKey := map[string]any{"authorization": token}
+
+	for _, xAPIKeyEnabled := range []bool{false, true} {
+		spec := celPolicyVariant{xAPIKeyEnabled: xAPIKeyEnabled}.spec(t)
+		resolve := resolveForGateway(t, nestedWhenPredicateRequired(t, &unstructured.Unstructured{Object: map[string]any{"spec": spec}},
+			"spec", "defaults", "rules", "authorization", "deny-api-key-management", "when"))
+		check := func(path string, headers map[string]any, want bool) {
+			t.Helper()
+			// Authorino skips a rule whose predicate can't be evaluated, as on false.
+			got, err := resolve(map[string]any{"request": map[string]any{"path": path, "headers": headers}})
+			if denied := err == nil && got == true; denied != want {
+				t.Errorf("x-api-key enabled=%v, %s with %v: denied = %v (%v), want %v", xAPIKeyEnabled, path, headers, denied, err, want)
+			}
+		}
+
+		for _, route := range []string{"/v1/api-keys", "/maas-api/v1/api-keys"} {
+			for _, suffix := range []string{"", "/", "?limit=1", "/search", "/search?limit=1", "/bulk-revoke", "/config", "/" + celTestKeyID} {
+				check(route+suffix, bearerKey, true)
+				check(route+suffix, headerKey, xAPIKeyEnabled)
+				check(route+suffix, onlyHeaderKey, xAPIKeyEnabled)
+				check(route+suffix, noKey, false)
+			}
+		}
+		for _, path := range []string{
+			"/v1/models", "/v1/subscriptions", "/v1/me", "/v1/logs", "/v1/chat/completions",
+			"/maas-api/v1/models", "/maas-api/v1/subscriptions", "/maas-api/v1/me", "/maas-api/v1/logs", "/maas-api/health",
+			celTestModelPath, "/llm/api-keys/v1/chat/completions", "/llm/model-a/v1/api-keys",
+		} {
+			check(path, bearerKey, false)
+			check(path, headerKey, false)
+			check(path, onlyHeaderKey, false)
+		}
+	}
+}
+
 func TestBuildGatewayAuthPolicySpec_DenyAPIKeyManagement(t *testing.T) {
 	obj := gatewayAuthPolicySpecTestObject(t, nil)
 
@@ -2385,8 +2426,8 @@ func TestBuildGatewayAuthPolicySpec_DenyAPIKeyManagement(t *testing.T) {
 		t.Fatalf("deny-api-key-management when[0] is not a map: %T", when[0])
 	}
 	predicate, ok := condition["predicate"].(string)
-	if !ok || !strings.Contains(predicate, `request.path == "/maas-api/v1/api-keys"`) ||
-		!strings.Contains(predicate, `request.path.startsWith("/maas-api/v1/api-keys/")`) {
+	if !ok || !strings.Contains(predicate, `request.path.startsWith("/v1/api-keys")`) ||
+		!strings.Contains(predicate, `request.path.startsWith("/maas-api/v1/api-keys")`) {
 		t.Fatalf("deny-api-key-management path predicate is incomplete: %q", predicate)
 	}
 	if !strings.Contains(predicate, "sk-oai-") {

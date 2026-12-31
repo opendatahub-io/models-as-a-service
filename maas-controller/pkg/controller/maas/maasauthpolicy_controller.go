@@ -1274,12 +1274,15 @@ func (r *MaaSAuthPolicyReconciler) buildGatewayAuthPolicySpec(oidc *oidcConfig, 
 	authorizationRules := map[string]any{
 		// API keys are inference credentials, not management credentials. Block the
 		// MaaS API key-management surface at the gateway before proxying the request.
+		// request.path includes the query, so the paths match by prefix, as in
+		// managementIdentityRoutePredicate. celPathModelIdentityAvailable takes no
+		// model from them.
 		"deny-api-key-management": map[string]any{
 			"when": []any{
 				map[string]any{
 					// Parenthesize celIsAPIKey: it contains || when x-api-key is enabled; without
 					// parens CEL binds && tighter than || and Bearer API keys match every path.
-					"predicate": `(` + celIsAPIKey + `) && (request.path == "/maas-api/v1/api-keys" || request.path.startsWith("/maas-api/v1/api-keys/"))`,
+					"predicate": `(` + celIsAPIKey + `) && (request.path.startsWith("/v1/api-keys") || request.path.startsWith("/maas-api/v1/api-keys"))`,
 				},
 			},
 			"metrics":  false,

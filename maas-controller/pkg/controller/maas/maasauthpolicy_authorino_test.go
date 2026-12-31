@@ -835,6 +835,16 @@ func gatewayPolicyCases() []gatewayPolicyCase {
 			wantDeniedBy:     "deny-api-key-management",
 		},
 		{
+			name:             "API key on the key-management API at the top level is denied",
+			variants:         everyVariant,
+			request:          apiKeyRequest("/v1/api-keys/search?limit=1"),
+			maasAPI:          maasAPIReplies{validateEndpoint: validKey},
+			wantMaaSAPICalls: []string{validateEndpoint},
+			wantDenyBody:     accessDenied,
+			wantReason:       "unauthorized",
+			wantDeniedBy:     "deny-api-key-management",
+		},
+		{
 			name:             "client-supplied identity header is denied",
 			variants:         everyVariant,
 			request:          clientIdentityHeaderRequest,
