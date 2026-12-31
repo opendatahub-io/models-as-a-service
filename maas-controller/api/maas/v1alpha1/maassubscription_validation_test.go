@@ -39,7 +39,8 @@ import (
 // Evaluates the CEL rules of the generated MaaSSubscription CRD the way the
 // API server does, so the rules are exercised without a cluster.
 func TestMaaSSubscriptionModelRefTokenBudgetRules(t *testing.T) {
-	limits := []any{map[string]any{"limit": int64(100), "window": "1m"}}
+	tokenLimits := []any{map[string]any{"limit": int64(100), "window": "1m"}}
+	requestLimits := []any{map[string]any{"limit": int64(1000), "window": "1h"}}
 
 	tests := []struct {
 		name    string
@@ -48,7 +49,11 @@ func TestMaaSSubscriptionModelRefTokenBudgetRules(t *testing.T) {
 	}{
 		{
 			name: "token rate limits only",
-			ref:  map[string]any{"tokenRateLimits": limits},
+			ref:  map[string]any{"tokenRateLimits": tokenLimits},
+		},
+		{
+			name: "request rate limits only",
+			ref:  map[string]any{"requestRateLimits": requestLimits},
 		},
 		{
 			name: "unlimited only",
@@ -56,22 +61,31 @@ func TestMaaSSubscriptionModelRefTokenBudgetRules(t *testing.T) {
 		},
 		{
 			name: "unlimited false with token rate limits",
-			ref:  map[string]any{"unlimited": false, "tokenRateLimits": limits},
+			ref:  map[string]any{"unlimited": false, "tokenRateLimits": tokenLimits},
+		},
+		{
+			name: "token and request rate limits together",
+			ref:  map[string]any{"tokenRateLimits": tokenLimits, "requestRateLimits": requestLimits},
 		},
 		{
 			name:    "neither set",
 			ref:     map[string]any{},
-			wantErr: "tokenRateLimits is required unless unlimited is true",
+			wantErr: "one of tokenRateLimits, requestRateLimits, or unlimited=true is required",
 		},
 		{
-			name:    "unlimited false without token rate limits",
+			name:    "unlimited false without limits",
 			ref:     map[string]any{"unlimited": false},
-			wantErr: "tokenRateLimits is required unless unlimited is true",
+			wantErr: "one of tokenRateLimits, requestRateLimits, or unlimited=true is required",
 		},
 		{
-			name:    "both set",
-			ref:     map[string]any{"unlimited": true, "tokenRateLimits": limits},
+			name:    "unlimited true with token rate limits",
+			ref:     map[string]any{"unlimited": true, "tokenRateLimits": tokenLimits},
 			wantErr: "tokenRateLimits must not be set when unlimited is true",
+		},
+		{
+			name:    "unlimited true with request rate limits",
+			ref:     map[string]any{"unlimited": true, "requestRateLimits": requestLimits},
+			wantErr: "requestRateLimits must not be set when unlimited is true",
 		},
 	}
 
