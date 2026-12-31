@@ -1,6 +1,8 @@
 package externalmodel
 
 import (
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -60,6 +62,15 @@ func buildServiceEntry(endpoint, name, namespace string, port int32, tls bool, l
 		},
 	}
 	return se
+}
+
+// isClusterLocalEndpoint reports whether endpoint is a Kubernetes Service
+// DNS name. Istio already discovers those Services. A MESH_EXTERNAL
+// ServiceEntry for the same host replaces that cluster, and the gateway
+// returns cluster_not_found.
+func isClusterLocalEndpoint(endpoint string) bool {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(endpoint)), ".")
+	return strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local")
 }
 
 // buildDestinationRule creates an Istio DestinationRule that configures TLS
