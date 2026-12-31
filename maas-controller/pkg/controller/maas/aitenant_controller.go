@@ -1770,11 +1770,11 @@ func apiKeyRevocationJob(jobName, ownerName, ownerNamespace, ownerUID, tenantNam
 							},
 							Resources: corev1.ResourceRequirements{
 								Requests: corev1.ResourceList{
-									corev1.ResourceMemory: resourceQuantity("16Mi"),
+									corev1.ResourceMemory: resourceQuantity(cleanupContainerMemoryRequest),
 									corev1.ResourceCPU:    resourceQuantity("10m"),
 								},
 								Limits: corev1.ResourceList{
-									corev1.ResourceMemory: resourceQuantity("32Mi"),
+									corev1.ResourceMemory: resourceQuantity(cleanupContainerMemoryLimit),
 									corev1.ResourceCPU:    resourceQuantity("50m"),
 								},
 							},
@@ -1825,6 +1825,15 @@ func jobFailed(job *batcv1.Job) bool {
 func boolPtr(v bool) *bool {
 	return &v
 }
+
+// cleanupContainerMemoryRequest and cleanupContainerMemoryLimit size the
+// ubi-minimal curl containers. The kernel charges about 0.5Mi per node CPU
+// to the pod cgroup, and runc is charged there during create. A 32Mi limit
+// is exhausted before curl starts.
+const (
+	cleanupContainerMemoryRequest = "128Mi"
+	cleanupContainerMemoryLimit   = "256Mi"
+)
 
 func resourceQuantity(value string) resource.Quantity {
 	return resource.MustParse(value)

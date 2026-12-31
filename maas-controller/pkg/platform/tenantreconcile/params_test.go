@@ -657,6 +657,28 @@ func TestAPIKeyCleanupCronJobUserPerPlatform(t *testing.T) {
 	}
 }
 
+// A 32Mi limit is consumed by runc and per-CPU cgroup accounting before curl
+// starts. The controller reapplies this manifest, so the shipped limit is what
+// stays on the CronJob.
+func TestAPIKeyCleanupCronJobMemoryFitsContainerCreate(t *testing.T) {
+	resources := renderPlatformOverlayResources(t, "odh", "tenant-ns")
+	cronJob := requireResource(t, resources, GVKCronJob, MaaSAPIKeyCleanupCronJobName(""))
+	containers, found, err := unstructured.NestedSlice(cronJob.Object, cronJobContainersPath...)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, containers, 1)
+	container, ok := containers[0].(map[string]any)
+	require.True(t, ok)
+	containerResources, ok := container["resources"].(map[string]any)
+	require.True(t, ok)
+	requests, ok := containerResources["requests"].(map[string]any)
+	require.True(t, ok)
+	limits, ok := containerResources["limits"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "128Mi", requests["memory"])
+	assert.Equal(t, "256Mi", limits["memory"])
+}
+
 // postRenderTenant renders overlay into maas-infra and post-renders it for the
 // default tenant (tenantID "") or the AITenant called tenantID.
 func postRenderTenant(t *testing.T, overlay, tenantID string) []unstructured.Unstructured {
