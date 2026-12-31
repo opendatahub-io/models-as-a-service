@@ -37,6 +37,7 @@ pytestmark = [
     pytest.mark.full_suite,
     pytest.mark.tenant_isolation,
     pytest.mark.xdist_group("tenant_isolation"),
+    pytest.mark.smoke,
 ]
 
 CONVERGENCE_TIMEOUT = 300

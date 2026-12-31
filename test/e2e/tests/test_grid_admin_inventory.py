@@ -35,6 +35,7 @@ pytestmark = [
         reason="EXTERNAL_OIDC is not true",
     ),
     pytest.mark.xdist_group("external"),
+    pytest.mark.smoke,
 ]
 
 

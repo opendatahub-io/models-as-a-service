@@ -57,7 +57,7 @@ log = logging.getLogger(__name__)
 # Own xdist group so these do not lengthen an existing one, and serial because
 # creating the MaaSAuthPolicy regenerates the shared gateway AuthPolicy. If the
 # second pass gets long, this could move to worker_tenant isolation instead.
-pytestmark = [pytest.mark.xdist_group("echo_io"), pytest.mark.serial]
+pytestmark = [pytest.mark.xdist_group("echo_io"), pytest.mark.serial, pytest.mark.smoke]
 
 # ~20k words / ~108KB. Comfortably inside the fixture's 131072-token context
 # window while still being far larger than any default buffer the request

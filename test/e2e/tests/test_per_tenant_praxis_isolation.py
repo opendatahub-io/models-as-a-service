@@ -58,7 +58,7 @@ from test_helper import (
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("tenant_ipp_praxis")
+pytestmark = [pytest.mark.xdist_group("tenant_ipp_praxis"), pytest.mark.smoke]
 
 GATEWAY_PROPAGATION_RETRIES = 6
 GATEWAY_PROPAGATION_DELAY = 5

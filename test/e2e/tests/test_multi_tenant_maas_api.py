@@ -36,7 +36,7 @@ from multitenancy_helpers import (
     wait_for_json,
 )
 
-pytestmark = pytest.mark.xdist_group("mt_lc_maas_api")
+pytestmark = [pytest.mark.xdist_group("mt_lc_maas_api"), pytest.mark.smoke]
 AUTHORINO_NAMESPACE = os.environ.get("AUTHORINO_NAMESPACE", "kuadrant-system")
 HTTPROUTE_RULE_AUTHCONFIG_ANNOTATION = "HTTPRouteRule.gateway.networking.k8s.io"
 AUTHCONFIG_QUIET_WINDOW = 15
