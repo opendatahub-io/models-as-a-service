@@ -49,6 +49,20 @@ lint: $(GOLANGCI_LINT) ## Executes golangci linters (use LINT_FIX=true to fix li
 	$(GOLANGCI_LINT) fmt
 	$(GOLANGCI_LINT) run $(if $(filter true,$(LINT_FIX)),--fix)
 
+.PHONY: generate
+generate: ## Add new migrations to db/schema/migrations.sum
+	go test ./db/schema -run '^TestMigrationsSumMatchesFiles$$' -update
+
+.PHONY: precommit
+precommit: generate lint test ## Prepare a commit: generate, lint and test
+
+# The tests read what generate writes, also with make -j.
+.NOTPARALLEL: precommit
+
+.PHONY: record-releases
+record-releases: ## Add the migrations of new RHOAI releases to db/released
+	$(PROJECT_DIR)/db/released/record.sh
+
 .PHONY: tidy
 tidy: ## Tidy Go modules
 	@echo "Tidying Go modules..."
@@ -70,7 +84,7 @@ binary: $(BUILD_DIR)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-SRC_DIRS := $(PROJECT_DIR)/cmd $(PROJECT_DIR)/internal
+SRC_DIRS := $(PROJECT_DIR)/cmd $(PROJECT_DIR)/db $(PROJECT_DIR)/internal
 PKGS := $(foreach d,$(SRC_DIRS),$(d)/...)
 TEST_FLAGS ?= -race -coverprofile=coverage.out
 
