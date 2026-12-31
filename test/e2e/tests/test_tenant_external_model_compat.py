@@ -62,7 +62,7 @@ from test_helper import RECONCILE_WAIT, _ns
 
 log = logging.getLogger(__name__)
 
-pytestmark = pytest.mark.xdist_group("tenant_ipp_ext_compat")
+pytestmark = [pytest.mark.xdist_group("tenant_ipp_ext_compat"), pytest.mark.smoke]
 
 # The switch to Praxis hands over without a gap (RHAI-48850): the default Deployment stays IPP
 # until a Praxis standby has taken the gateway and IPP has drained for 2 minutes.

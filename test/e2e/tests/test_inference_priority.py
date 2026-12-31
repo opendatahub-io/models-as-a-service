@@ -135,6 +135,7 @@ pytestmark = [
                        reason=f"{INFERENCE_OBJECTIVE_CRD} CRD not installed"),
     pytest.mark.xdist_group("inference_priority"),
     pytest.mark.serial,
+    pytest.mark.smoke,
 ]
 
 

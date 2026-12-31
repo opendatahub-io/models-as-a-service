@@ -36,6 +36,7 @@ pytestmark = [
     pytest.mark.xdist_group("api_json_bbr"),
     pytest.mark.serial,
     pytest.mark.full_suite,
+    pytest.mark.smoke,
 ]
 
 

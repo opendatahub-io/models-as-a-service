@@ -100,7 +100,7 @@ log = logging.getLogger(__name__)
 # namespace — the data plane whose pods provider switching must not restart.
 PROCESSING_DEPLOYMENT = "payload-processing"
 
-pytestmark = pytest.mark.xdist_group("external")
+pytestmark = [pytest.mark.xdist_group("external"), pytest.mark.smoke]
 
 # Bounded-sample size for equal-provider selection: large enough that a
 # working weighted round-robin reaches both providers with overwhelming

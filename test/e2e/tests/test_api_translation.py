@@ -42,7 +42,7 @@ from test_helper import (
 
 log = logging.getLogger(__name__)
 
-pytestmark = [pytest.mark.xdist_group("tenant_ipp"), pytest.mark.api_translation, pytest.mark.full_suite]
+pytestmark = [pytest.mark.xdist_group("tenant_ipp"), pytest.mark.api_translation, pytest.mark.full_suite, pytest.mark.smoke]
 
 
 DEFAULT_TENANT_NS = _ns()
