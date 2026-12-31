@@ -21,7 +21,7 @@ import (
 	"errors"
 	"fmt"
 
-	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/pkg/guardrail"
+	aiguardrail "github.com/opendatahub-io/ai-gateway-controller/ai-gateway-controller/pkg/guardrail"
 )
 
 var (
