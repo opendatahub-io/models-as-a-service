@@ -1,22 +1,26 @@
+# maas-controller on xKS (non-OpenShift Kubernetes) clusters: inherits
+# deployment/base/maas-controller/default and removes its OpenShift-specific
+# parts. Webhook and metrics TLS come from cert-manager instead of service-ca
+# (see cert-manager/ — the issuer is configured through the ISSUER_REF_*
+# params and provided by the installer).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-resources:
-  - ../../crd
-  - ../../rbac
-  - ../../manager
-  - ../../webhook
-  - cert-manager/
-  # monitoring is excluded on xKS (OpenShift-specific ServiceMonitor/PodMonitor)
+# Applies to the overlay-owned resources (Certificates, NetworkPolicy); the
+# base's resources carry the namespace from default/.
+namespace: opendatahub
 
-labels:
-  - pairs:
-      app.kubernetes.io/name: maas-controller
-      app.kubernetes.io/component: models-as-a-service
-      app.kubernetes.io/part-of: models-as-a-service
+resources:
+  - ../../default
+  - cert-manager/
+  - networkpolicy.yaml
 
 configMapGenerator:
+  # xKS-only settings, merged into the base's maas-parameters ConfigMap; the
+  # base params (images, namespace) are inherited, so image bumps only touch
+  # default/params.env.
   - name: maas-parameters
+    behavior: merge
     envs:
       - params.env
 
@@ -24,26 +28,6 @@ generatorOptions:
   disableNameSuffixHash: true
 
 replacements:
-  - source:
-      kind: ConfigMap
-      name: maas-parameters
-      fieldPath: data.maas-controller-image
-    targets:
-      - select:
-          kind: Deployment
-          name: maas-controller
-        fieldPaths:
-          - spec.template.spec.containers.[name=manager].image
-  - source:
-      kind: ConfigMap
-      name: maas-parameters
-      fieldPath: data.infrastructure-namespace
-    targets:
-      - select:
-          kind: Deployment
-          name: maas-controller
-        fieldPaths:
-          - spec.template.spec.containers.[name=manager].env.[name=INFRA_NAMESPACE].value
   - source:
       kind: ConfigMap
       name: maas-parameters
@@ -55,47 +39,9 @@ replacements:
         fieldPaths:
           - spec.template.spec.containers.[name=manager].env.[name=GATEWAY_NAMESPACE].value
 
-patches:
-  # Remove OCP service-serving cert annotation (cert-manager handles TLS on xKS)
-  - target:
-      kind: Service
-      name: maas-controller-webhook-service
-    patch: |
-      - op: remove
-        path: /metadata/annotations/service.beta.openshift.io~1serving-cert-secret-name
-      - op: remove
-        path: /metadata/annotations/service.beta.openshift.io~1inject-cabundle
-
-  # Replace OpenShift service-ca with the cert-manager metrics Certificate.
-  - target:
-      kind: Service
-      name: maas-controller-metrics
-    patch: |
-      - op: remove
-        path: /metadata/annotations/service.beta.openshift.io~1serving-cert-secret-name
-
-  # Replace OCP CA injection with cert-manager CA injection on webhook
-  - target:
-      kind: ValidatingWebhookConfiguration
-      name: maas-validating-webhook-configuration
-    patch: |
-      - op: remove
-        path: /metadata/annotations/service.beta.openshift.io~1inject-cabundle
-      - op: add
-        path: /metadata/annotations/cert-manager.io~1inject-ca-from
-        value: "$(NAMESPACE)/maas-controller-webhook-server"
-
-  # Set platform manifests path so maas-controller uses xKS tenant overlay
-  - target:
-      kind: Deployment
-      name: maas-controller
-    patch: |
-      - op: add
-        path: /spec/template/spec/containers/0/env/-
-        value:
-          name: MAAS_PLATFORM_MANIFESTS
-          value: /maas-api/deploy/overlays/xks
-
+# Variable substitution for the Certificate issuer/DNS names and the webhook
+# CA injection source (kustomize replacements cannot target fields created by
+# the patches below).
 vars:
   - name: NAMESPACE
     objref:
@@ -104,20 +50,6 @@ vars:
       name: maas-parameters
     fieldref:
       fieldpath: data.namespace
-  - name: ISSUER_REF_NAME
-    objref:
-      apiVersion: v1
-      kind: ConfigMap
-      name: maas-parameters
-    fieldref:
-      fieldpath: data.ISSUER_REF_NAME
-  - name: ISSUER_REF_KIND
-    objref:
-      apiVersion: v1
-      kind: ConfigMap
-      name: maas-parameters
-    fieldref:
-      fieldpath: data.ISSUER_REF_KIND
   - name: ISSUER_REF_GROUP
     objref:
       apiVersion: v1
@@ -125,6 +57,110 @@ vars:
       name: maas-parameters
     fieldref:
       fieldpath: data.ISSUER_REF_GROUP
+  - name: ISSUER_REF_KIND
+    objref:
+      apiVersion: v1
+      kind: ConfigMap
+      name: maas-parameters
+    fieldref:
+      fieldpath: data.ISSUER_REF_KIND
+  - name: ISSUER_REF_NAME
+    objref:
+      apiVersion: v1
+      kind: ConfigMap
+      name: maas-parameters
+    fieldref:
+      fieldpath: data.ISSUER_REF_NAME
 
 configurations:
   - params.yaml
+
+patches:
+  # OpenShift-only APIs do not exist on xKS.
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: ClusterRole
+      name: maas-controller-ocp-role
+    patch: |-
+      $patch: delete
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: maas-controller-ocp-role
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: ClusterRoleBinding
+      name: maas-controller-ocp-rolebinding
+    patch: |-
+      $patch: delete
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: maas-controller-ocp-rolebinding
+  # OpenShift cluster-monitoring scraping: no ServiceMonitor on xKS.
+  - target:
+      group: monitoring.coreos.com
+      version: v1
+      kind: ServiceMonitor
+      name: maas-controller-metrics
+    patch: |-
+      $patch: delete
+      apiVersion: monitoring.coreos.com/v1
+      kind: ServiceMonitor
+      metadata:
+        name: maas-controller-metrics
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: maas-controller-allow-monitoring
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: maas-controller-allow-monitoring
+  # The service-ca annotations are OpenShift-only; the cert-manager
+  # Certificates in cert-manager/ provision the Secrets instead.
+  - target:
+      version: v1
+      kind: Service
+      name: maas-controller-webhook-service
+    patch: |-
+      - op: remove
+        path: /metadata/annotations/service.beta.openshift.io~1serving-cert-secret-name
+      - op: remove
+        path: /metadata/annotations/service.beta.openshift.io~1inject-cabundle
+  - target:
+      version: v1
+      kind: Service
+      name: maas-controller-metrics
+    patch: |-
+      - op: remove
+        path: /metadata/annotations/service.beta.openshift.io~1serving-cert-secret-name
+  # Replace the OpenShift CA injection with cert-manager CA injection.
+  - target:
+      group: admissionregistration.k8s.io
+      version: v1
+      kind: ValidatingWebhookConfiguration
+      name: maas-validating-webhook-configuration
+    patch: |-
+      - op: remove
+        path: /metadata/annotations/service.beta.openshift.io~1inject-cabundle
+      - op: add
+        path: /metadata/annotations/cert-manager.io~1inject-ca-from
+        value: "$(NAMESPACE)/maas-controller-webhook-server"
+  # Use the xKS tenant overlay when the controller deploys maas-api.
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: maas-controller
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: MAAS_PLATFORM_MANIFESTS
+          value: /maas-api/deploy/overlays/xks

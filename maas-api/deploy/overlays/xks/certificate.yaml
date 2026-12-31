@@ -5,7 +5,7 @@ metadata:
 spec:
   secretName: maas-api-serving-cert
   issuerRef:
-    name: rhai-ca-issuer
+    name: opendatahub-ca-issuer
     kind: ClusterIssuer
     group: cert-manager.io
   duration: 2160h # 90 days

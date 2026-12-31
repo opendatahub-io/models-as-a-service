@@ -1,6 +1,11 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
+# Applies to all rendered resources: the webhook Service and its
+# clientConfig ship with a placeholder namespace and need the same target
+# as the rest of the tree.
+namespace: opendatahub
+
 resources:
   - ../crd
   - ../rbac
